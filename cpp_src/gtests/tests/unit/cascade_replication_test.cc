@@ -2,6 +2,8 @@
 #include <thread>
 #include "auth_tools.h"
 #include "cascade_replication_api.h"
+#include "client/cororeindexer.h"
+#include "cluster/config.h"
 #include "cluster/consts.h"
 #include "core/system_ns_names.h"
 #include "gtests/tests/gtest_cout.h"
@@ -204,7 +206,7 @@ TEST_F(CascadeReplicationApi, MasterSlaveSlave2) {
 
 		std::vector<std::vector<int>> results;
 		for (size_t i = 0; i < clusterConfig.size(); i++) {
-			results.push_back(std::vector<int>());
+			results.emplace_back();
 			ns1.GetData(cluster.Get(i), results.back());
 		}
 
@@ -294,7 +296,7 @@ TEST_F(CascadeReplicationApi, MasterSlaveSlaveReload) {
 	Query qr = Query(ns1.nsName_).Sort("id", SortOrder::Desc);
 
 	for (size_t i = 0; i < cluster.Size(); ++i) {
-		results.push_back(std::vector<int>());
+		results.emplace_back();
 		ns1.GetData(cluster.Get(i), results.back());
 	}
 
@@ -351,7 +353,7 @@ TEST_F(CascadeReplicationApi, TransactionTest) {
 
 	std::vector<std::vector<int>> results;
 	for (size_t i = 0; i < cluster.Size(); i++) {
-		results.push_back(std::vector<int>());
+		results.emplace_back();
 		ns1.GetData(cluster.Get(i), results.back());
 	}
 
@@ -584,7 +586,7 @@ TEST_F(CascadeReplicationApi, NodeWithMasterAndSlaveNs1) {
 	}
 	{
 		std::vector<int> results_data;
-		results_data.reserve(2 * n);
+		results_data.reserve(2 * size_t(n));
 		for (unsigned int i = 0; i < n; i++) {
 			results_data.push_back(c1 + i);
 		}
@@ -648,7 +650,7 @@ TEST_F(CascadeReplicationApi, NodeWithMasterAndSlaveNs2) {
 	}
 	{
 		std::vector<int> results_data;
-		results_data.reserve(2 * n);
+		results_data.reserve(2 * size_t(n));
 		for (unsigned int i = 0; i < n; i++) {
 			results_data.push_back(c1 + i);
 		}
@@ -701,7 +703,7 @@ TEST_F(CascadeReplicationApi, NodeWithMasterAndSlaveNs3) {
 
 	std::vector<int> results_m;
 	testns4.GetData(slave, results_m);
-	ASSERT_TRUE(results_m.size() == n * 2);
+	ASSERT_TRUE(results_m.size() == size_t(n) * 2);
 	ValidateNsList(master, {testns1.nsName_, testns2.nsName_});
 	ValidateNsList(slave, {testns3.nsName_, testns4.nsName_});
 }
@@ -1001,7 +1003,7 @@ TEST_F(CascadeReplicationApi, ConcurrentForceSync) {
 	std::vector<ServerControl> nodes;
 	auto createFollower = [&kBaseDbPath, &kDbName, &nodes, &kNsList, &ports](const ServerPtr& leader) {
 		size_t id = nodes.size();
-		nodes.push_back(ServerControl());
+		nodes.emplace_back();
 		nodes.back().InitServer(ServerControlConfig(id, ports.defaultRpcPort + id, ports.defaultHttpPort + id,
 													kBaseDbPath + "/slave" + std::to_string(id), kDbName));
 		AsyncReplicationConfigTest::NsSet nsSet;
@@ -1018,7 +1020,7 @@ TEST_F(CascadeReplicationApi, ConcurrentForceSync) {
 	// Create leader
 	ServerPtr leader;
 	{
-		nodes.push_back(ServerControl());
+		nodes.emplace_back();
 		nodes.back().InitServer(ServerControlConfig(0, ports.defaultRpcPort, ports.defaultHttpPort, kBaseDbPath + "/master", kDbName));
 		AsyncReplicationConfigTest::NsSet nsSet;
 		for (size_t i = 0; i < kNsSyncCount; ++i) {
@@ -1070,7 +1072,7 @@ TEST_F(CascadeReplicationApi, ConcurrentForceSync) {
 	for (size_t i = 0; i < kNsSyncCount; ++i) {
 		std::vector<std::vector<int>> results;
 		for (size_t j = 0; j < nodes.size(); j++) {
-			results.push_back(std::vector<int>());
+			results.emplace_back();
 			WaitSync(nodes[0].Get(), nodes[j].Get(), kNsList[i]);
 			testNsList[i].GetData(nodes[j].Get(), results.back());
 		}
@@ -1095,10 +1097,21 @@ TEST_F(CascadeReplicationApi, ConcurrentForceSync) {
 }
 #endif	// !defined(REINDEX_WITH_TSAN)
 
+static void AwaitReplicationRole(const ServerControl::Interface::Ptr& node, std::string_view ns, ClusterOperationStatus::Role role) {
+	SCOPED_TRACE(std::string(ns));
+	const auto deadline{std::chrono::steady_clock::now() + std::chrono::seconds{15}};
+	auto actualRole{node->GetState(ns).role};
+	while (actualRole != role && std::chrono::steady_clock::now() < deadline) {
+		std::this_thread::sleep_for(std::chrono::milliseconds{10});
+		actualRole = node->GetState(ns).role;
+	}
+	ASSERT_EQ(actualRole, role);
+}
+
 TEST_F(CascadeReplicationApi, WriteIntoSlaveNsAfterReconfiguration) {
 	// Check if it is possible to write in slave's ns after removing this ns from replication ns list
 	const std::string kBaseDbPath(fs::JoinPath(GetDefaults().baseTestsetDbPath, "WriteIntoSlaveNsAfterReconfiguration/node_"));
-	const unsigned int n = 5;
+	constexpr size_t n = 5;
 	const int kServerId = 5;
 	const std::string kNs1 = "ns1";
 	const std::string kNs2 = "ns2";
@@ -1131,13 +1144,13 @@ TEST_F(CascadeReplicationApi, WriteIntoSlaveNsAfterReconfiguration) {
 		auto config = cluster.Get(0)->GetServerConfig(ServerControl::ConfigType::Namespace);
 		config.namespaces = {kNs2};
 		cluster.Get(0)->SetReplicationConfig(config);
-		cluster.Get(1)->ResetReplicationRole(kNs1);
 		// Await for replicator startup
 		testns1.AddRows(cluster.Get(0), 100, n);
 		testns2.AddRows(cluster.Get(0), 100, n);
 		WaitSync(cluster.Get(0), cluster.Get(1), kNs2);
 	}
 
+	ASSERT_NO_FATAL_FAILURE(AwaitReplicationRole(cluster.Get(1), kNs1, ClusterOperationStatus::Role::None));
 	item = createItem(cluster.Get(1), kNs1, manualItemId);
 	err = cluster.Get(1)->api.reindexer->Upsert(kNs1, item);
 	ASSERT_TRUE(err.ok()) << err.what();
@@ -1190,6 +1203,413 @@ TEST_F(CascadeReplicationApi, WriteIntoSlaveNsAfterReconfiguration) {
 	validateItemsCount(cluster.Get(0), kNs2, 3 * n);
 	validateItemsCount(cluster.Get(1), kNs1, 3 * n);
 	validateItemsCount(cluster.Get(1), kNs2, 3 * n);
+}
+
+static void CheckReplicationWriteAccess(const ServerControl::Interface::Ptr& node, std::string_view ns, bool writable) {
+	SCOPED_TRACE(std::string(ns));
+	const auto expectedRole = writable ? ClusterOperationStatus::Role::None : ClusterOperationStatus::Role::SimpleReplica;
+	ASSERT_NO_FATAL_FAILURE(AwaitReplicationRole(node, ns, expectedRole));
+	auto item = node->api.NewItem(ns);
+	const auto parseError{item.FromJSON(R"json({"id":1000})json")};
+	ASSERT_TRUE(parseError.ok()) << parseError.what();
+	const auto err = node->api.reindexer->Upsert(ns, item);
+	ASSERT_EQ(err.code(), writable ? errOK : errWrongReplicationData) << err.what();
+	if (!writable) {
+		EXPECT_EQ(err.whatStr(), fmt::format("Can't modify replica's ns '{}' without origin LSN", ns));
+	}
+}
+
+TEST_F(CascadeReplicationApi, AutomaticRoleResetWhenNamespacesNarrowedOnMultipleNodes) {
+	const std::string dbPath =
+		fs::JoinPath(GetDefaults().baseTestsetDbPath, "AutomaticRoleResetWhenNamespacesNarrowedOnMultipleNodes/node_");
+	const std::string ns1 = "ns1";
+	const std::string ns2 = "ns2";
+	const std::string ns3 = "ns3";
+	auto cluster =
+		CreateConfiguration({FollowerConfig{-1}, FollowerConfig{0, std::vector{ns1, ns2, ns3}}, FollowerConfig{0, std::vector{ns1, ns2}},
+							 FollowerConfig{0, std::vector{ns2, ns3}}, FollowerConfig{1}},
+							20, dbPath, {ns1, ns2, ns3});
+	TestNamespace1 first{cluster.Get(0), ns1};
+	TestNamespace1 second{cluster.Get(0), ns2};
+	TestNamespace1 third{cluster.Get(0), ns3};
+	first.AddRows(cluster.Get(0), 0, 5);
+	second.AddRows(cluster.Get(0), 0, 5);
+	third.AddRows(cluster.Get(0), 0, 5);
+	for (const auto& ns : {ns1, ns2, ns3}) {
+		WaitSync(cluster.Get(0), cluster.Get(1), ns);
+		WaitSync(cluster.Get(1), cluster.Get(4), ns);
+	}
+	for (const auto& ns : {ns1, ns2}) {
+		WaitSync(cluster.Get(0), cluster.Get(2), ns);
+	}
+	for (const auto& ns : {ns2, ns3}) {
+		WaitSync(cluster.Get(0), cluster.Get(3), ns);
+	}
+	ASSERT_NO_FATAL_FAILURE(CheckReplicationWriteAccess(cluster.Get(1), ns2, false));
+	ASSERT_NO_FATAL_FAILURE(CheckReplicationWriteAccess(cluster.Get(2), ns1, false));
+
+	auto config = cluster.Get(0)->GetServerConfig(ServerControl::ConfigType::Namespace);
+	ASSERT_EQ(config.nodes.size(), 3);
+	config.nodes[0].nsList = AsyncReplicationConfigTest::NsSet{ns1};
+	config.nodes[1].nsList = AsyncReplicationConfigTest::NsSet{ns2};
+	cluster.Get(0)->SetReplicationConfig(config);
+
+	ASSERT_NO_FATAL_FAILURE(CheckReplicationWriteAccess(cluster.Get(1), ns1, false));
+	ASSERT_NO_FATAL_FAILURE(CheckReplicationWriteAccess(cluster.Get(1), ns2, true));
+	ASSERT_NO_FATAL_FAILURE(CheckReplicationWriteAccess(cluster.Get(1), ns3, true));
+	ASSERT_NO_FATAL_FAILURE(CheckReplicationWriteAccess(cluster.Get(2), ns1, true));
+	ASSERT_NO_FATAL_FAILURE(CheckReplicationWriteAccess(cluster.Get(2), ns2, false));
+	ASSERT_NO_FATAL_FAILURE(CheckReplicationWriteAccess(cluster.Get(3), ns2, false));
+	ASSERT_NO_FATAL_FAILURE(CheckReplicationWriteAccess(cluster.Get(3), ns3, false));
+
+	// Resetting the intermediate node must not release replicas farther down the cascade.
+	for (const auto& ns : {ns1, ns2, ns3}) {
+		ASSERT_NO_FATAL_FAILURE(CheckReplicationWriteAccess(cluster.Get(4), ns, false));
+	}
+	ASSERT_NO_FATAL_FAILURE(second.AddRows(cluster.Get(1), 20, 5));
+	ASSERT_NO_FATAL_FAILURE(third.AddRows(cluster.Get(1), 20, 5));
+
+	first.AddRows(cluster.Get(0), 10, 5);
+	second.AddRows(cluster.Get(0), 10, 5);
+	third.AddRows(cluster.Get(0), 10, 5);
+	WaitSync(cluster.Get(0), cluster.Get(1), ns1);
+	WaitSync(cluster.Get(0), cluster.Get(2), ns2);
+	WaitSync(cluster.Get(0), cluster.Get(3), ns2);
+	WaitSync(cluster.Get(0), cluster.Get(3), ns3);
+	for (const auto& ns : {ns1, ns2, ns3}) {
+		SCOPED_TRACE(ns);
+		ASSERT_NO_FATAL_FAILURE(WaitSync(cluster.Get(1), cluster.Get(4), ns));
+		const int firstId{ns == ns1 ? 10 : 20};
+		for (int id = firstId; id < firstId + 5; ++id) {
+			EXPECT_EQ(cluster.Get(4)->api.Select(Query(ns).Where("id", CondEq, id)).Count(), 1) << "id=" << id;
+		}
+	}
+}
+
+TEST_F(CascadeReplicationApi, AutomaticRoleResetWhenSomeNodesRemoved) {
+	const std::string dbPath = fs::JoinPath(GetDefaults().baseTestsetDbPath, "AutomaticRoleResetWhenSomeNodesRemoved/node_");
+	const std::string ns1 = "ns1";
+	const std::string ns2 = "ns2";
+	const std::string foreignNs = "foreign_ns";
+	const std::string followerOnlyNs{"follower_only"};
+	auto cluster = CreateConfiguration(
+		{FollowerConfig{-1}, FollowerConfig{0}, FollowerConfig{0, std::vector{ns1}}, FollowerConfig{0}, FollowerConfig{-1}}, 20, dbPath,
+		{});
+	TestNamespace1 first{cluster.Get(0), ns1};
+	TestNamespace1 second{cluster.Get(0), ns2};
+	TestNamespace1 foreign{cluster.Get(4), foreignNs};
+	first.AddRows(cluster.Get(0), 0, 5);
+	second.AddRows(cluster.Get(0), 0, 5);
+	foreign.AddRows(cluster.Get(4), 0, 5);
+
+	cluster.Get(4)->AddFollower(cluster.Get(1), std::vector{foreignNs});
+	for (size_t node : {1, 3}) {
+		WaitSync(cluster.Get(0), cluster.Get(node), ns1);
+		WaitSync(cluster.Get(0), cluster.Get(node), ns2);
+	}
+	WaitSync(cluster.Get(0), cluster.Get(2), ns1);
+	WaitSync(cluster.Get(4), cluster.Get(1), foreignNs);
+	ASSERT_NO_FATAL_FAILURE(CheckReplicationWriteAccess(cluster.Get(1), ns1, false));
+	ASSERT_NO_FATAL_FAILURE(CheckReplicationWriteAccess(cluster.Get(2), ns1, false));
+
+	auto config = cluster.Get(0)->GetServerConfig(ServerControl::ConfigType::Namespace);
+	ASSERT_EQ(config.nodes.size(), 3);
+	ASSERT_TRUE(config.namespaces.empty());
+	// A follower-only namespace must be preserved even with this leader's server_id.
+	TestNamespace1 followerOnly{cluster.Get(1), followerOnlyNs};
+	net::ev::dynamic_loop loop;
+	loop.spawn([&loop, &config] {
+		client::CoroReindexer client;
+		auto err{client.Connect(config.nodes[0].dsn, loop)};
+		ASSERT_TRUE(err.ok()) << err.what();
+		err = client.WithEmitterServerId(config.serverId)
+				  .SetClusterOperationStatus("follower_only",
+											 ClusterOperationStatus{{config.serverId, ClusterOperationStatus::Role::SimpleReplica}});
+		ASSERT_TRUE(err.ok()) << err.what();
+		client.Stop();
+	});
+	loop.run();
+	ASSERT_NO_FATAL_FAILURE(CheckReplicationWriteAccess(cluster.Get(1), followerOnlyNs, false));
+	config.nodes.erase(config.nodes.begin(), config.nodes.begin() + 2);
+	cluster.Get(0)->SetReplicationConfig(config);
+
+	// One removed node used [*], the other had an explicit namespace list.
+	ASSERT_NO_FATAL_FAILURE(CheckReplicationWriteAccess(cluster.Get(1), ns1, true));
+	ASSERT_NO_FATAL_FAILURE(CheckReplicationWriteAccess(cluster.Get(1), ns2, true));
+	ASSERT_NO_FATAL_FAILURE(CheckReplicationWriteAccess(cluster.Get(2), ns1, true));
+	ASSERT_NO_FATAL_FAILURE(CheckReplicationWriteAccess(cluster.Get(3), ns1, false));
+	ASSERT_NO_FATAL_FAILURE(CheckReplicationWriteAccess(cluster.Get(3), ns2, false));
+	ASSERT_NO_FATAL_FAILURE(CheckReplicationWriteAccess(cluster.Get(1), foreignNs, false));
+	ASSERT_NO_FATAL_FAILURE(CheckReplicationWriteAccess(cluster.Get(1), followerOnlyNs, false));
+
+	first.AddRows(cluster.Get(0), 10, 5);
+	second.AddRows(cluster.Get(0), 10, 5);
+	foreign.AddRows(cluster.Get(4), 10, 5);
+	WaitSync(cluster.Get(0), cluster.Get(3), ns1);
+	WaitSync(cluster.Get(0), cluster.Get(3), ns2);
+	WaitSync(cluster.Get(4), cluster.Get(1), foreignNs);
+}
+
+TEST_F(CascadeReplicationApi, AutomaticWildcardResetContinuesAfterTokenErrors) {
+	const auto dbPath = fs::JoinPath(GetDefaults().baseTestsetDbPath, "AutomaticWildcardResetContinuesAfterTokenErrors/");
+	const std::vector<std::string> namespaces{"first", "second", "third"};
+	// Keep the denied token in place until each asynchronous reset finishes and its cluster is destroyed.
+	for (const auto& denied : namespaces) {
+		SCOPED_TRACE(denied);
+		auto cluster = CreateConfiguration({FollowerConfig{-1}, FollowerConfig{0}}, 20, dbPath + denied + "/node_", {});
+		for (const auto& ns : namespaces) {
+			TestNamespace1 data{cluster.Get(0), ns};
+			data.AddRows(cluster.Get(0), 0, 5);
+			ASSERT_NO_FATAL_FAILURE(WaitSync(cluster.Get(0), cluster.Get(1), ns));
+		}
+		cluster.Get(1)->UpdateConfigReplTokens(NsNamesHashMapT<std::string>{{NamespaceName{denied}, "wrong-token"}});
+		auto config = cluster.Get(0)->GetServerConfig(ServerControl::ConfigType::Namespace);
+		config.nodes.clear();
+		cluster.Get(0)->SetReplicationConfig(config);
+		for (const auto& ns : namespaces) {
+			if (ns != denied) {
+				ASSERT_NO_FATAL_FAILURE(AwaitReplicationRole(cluster.Get(1), ns, ClusterOperationStatus::Role::None));
+			}
+		}
+		EXPECT_EQ(cluster.Get(1)->GetState(denied).role, ClusterOperationStatus::Role::SimpleReplica);
+	}
+}
+
+static void SynchronizeReplicationRoles(const ServerControl::Interface::Ptr& leader) {
+	constexpr std::string_view action{R"({"type":"action","action":{"command":"synchronize_replication_roles"}})"};
+	ASSERT_NO_FATAL_FAILURE(leader->api.UpsertJSON(kConfigNamespace, action));
+}
+
+TEST_F(CascadeReplicationApi, SynchronizeReplicationRolesViaConfigAction) {
+	const auto dbPath = fs::JoinPath(GetDefaults().baseTestsetDbPath, "SynchronizeReplicationRolesViaConfigAction/node_");
+	const std::string active{"active"}, removed{"removed"};
+	auto cluster = CreateConfiguration({FollowerConfig{-1}, FollowerConfig{0}, FollowerConfig{0}}, 20, dbPath, {active, removed});
+	TestNamespace1 activeNs{cluster.Get(0), active};
+	TestNamespace1 removedNs{cluster.Get(0), removed};
+	activeNs.AddRows(cluster.Get(0), 0, 5);
+	removedNs.AddRows(cluster.Get(0), 0, 5);
+	for (size_t node : {1, 2}) {
+		ASSERT_NO_FATAL_FAILURE(WaitSync(cluster.Get(0), cluster.Get(node), active));
+		ASSERT_NO_FATAL_FAILURE(WaitSync(cluster.Get(0), cluster.Get(node), removed));
+	}
+	// Leave obsolete follower roles behind by making both automatic resets fail.
+	cluster.Get(1)->UpdateConfigReplTokens(NsNamesHashMapT<std::string>{{NamespaceName{removed}, "wrong-token"}});
+	cluster.ShutdownServer(2);
+	auto config = cluster.Get(0)->GetServerConfig(ServerControl::ConfigType::Namespace);
+	config.namespaces = {active};
+	cluster.Get(0)->SetReplicationConfig(config);
+	ASSERT_NO_FATAL_FAILURE(CheckReplicationWriteAccess(cluster.Get(1), removed, false));
+	ApplyConfig(cluster.Get(1), R"({"type":"replication","replication":{"server_id":21,"cluster_id":2,
+		"admissible_replication_tokens":[]}})");
+
+	constexpr std::string_view action = R"({"type":"action","action":{"command":"synchronize_replication_roles"}})";
+	// The unavailable node must not prevent the action from releasing the reachable follower.
+	ASSERT_NO_FATAL_FAILURE(cluster.Get(0)->api.UpsertJSON(kConfigNamespace, action));
+	ASSERT_NO_FATAL_FAILURE(CheckReplicationWriteAccess(cluster.Get(1), removed, true));
+	ASSERT_NO_FATAL_FAILURE(CheckReplicationWriteAccess(cluster.Get(1), active, false));
+	ASSERT_NO_FATAL_FAILURE(cluster.Get(0)->api.UpsertJSON(kConfigNamespace, action));
+
+	auto item = cluster.Get(1)->api.NewItem(kConfigNamespace);
+	ASSERT_TRUE(item.FromJSON(action).ok());
+	const auto err = cluster.Get(1)->api.reindexer->Upsert(kConfigNamespace, item);
+	EXPECT_EQ(err.code(), errLogic) << err.what();
+	EXPECT_STREQ(err.what(), "Replication roles can only be synchronized on async replication leader");
+}
+
+TEST_F(CascadeReplicationApi, SynchronizeReplicationRolesForMixedConfiguration) {
+	const std::string dbPath{fs::JoinPath(GetDefaults().baseTestsetDbPath, "SynchronizeReplicationRolesForMixedConfiguration/node_")};
+	const std::string active{"active"}, removed{"removed"}, foreign{"foreign"}, local{"local"};
+	auto cluster{CreateConfiguration({FollowerConfig{-1}, FollowerConfig{0}, FollowerConfig{0, std::vector{active, removed}},
+									  FollowerConfig{0, std::vector<std::string>{}}, FollowerConfig{-1}, FollowerConfig{1}},
+									 20, dbPath, {active, removed})};
+	// The intermediate node forwards replication while keeping its incoming follower roles on reconfiguration.
+	auto intermediateConfig{cluster.Get(1)->GetServerConfig(ServerControl::ConfigType::Namespace)};
+	intermediateConfig.role = "follower";
+	cluster.Get(1)->SetReplicationConfig(intermediateConfig);
+	TestNamespace1 activeNs{cluster.Get(0), active};
+	TestNamespace1 removedNs{cluster.Get(0), removed};
+	TestNamespace1 foreignNs{cluster.Get(4), foreign};
+	TestNamespace1 localNs{cluster.Get(2), local};
+	activeNs.AddRows(cluster.Get(0), 0, 5);
+	removedNs.AddRows(cluster.Get(0), 0, 5);
+	foreignNs.AddRows(cluster.Get(4), 0, 5);
+	localNs.AddRows(cluster.Get(2), 0, 5);
+	const auto foreignToken{randStringAlph(20)};
+	cluster.Get(4)->UpdateConfigReplTokens(foreignToken);
+	cluster.Get(1)->UpdateConfigReplTokens(NsNamesHashMapT<std::string>{{NamespaceName{foreign}, foreignToken}});
+	cluster.Get(4)->AddFollower(cluster.Get(1), std::vector{foreign});
+	for (size_t node : {1, 2, 3}) {
+		ASSERT_NO_FATAL_FAILURE(WaitSync(cluster.Get(0), cluster.Get(node), active));
+		ASSERT_NO_FATAL_FAILURE(WaitSync(cluster.Get(0), cluster.Get(node), removed));
+	}
+	ASSERT_NO_FATAL_FAILURE(WaitSync(cluster.Get(4), cluster.Get(1), foreign));
+	ASSERT_NO_FATAL_FAILURE(WaitSync(cluster.Get(1), cluster.Get(5), removed));
+	auto config{cluster.Get(0)->GetServerConfig(ServerControl::ConfigType::Namespace)};
+	config.namespaces.clear();
+	cluster.Get(0)->SetReplicationConfig(config);
+	ASSERT_NO_FATAL_FAILURE(SynchronizeReplicationRoles(cluster.Get(0)));
+	for (size_t node : {1, 2, 3}) {
+		EXPECT_EQ(cluster.Get(node)->GetState(active).role, ClusterOperationStatus::Role::SimpleReplica);
+		EXPECT_EQ(cluster.Get(node)->GetState(removed).role, ClusterOperationStatus::Role::SimpleReplica);
+	}
+	for (size_t node : {1, 2}) {
+		cluster.Get(node)->UpdateConfigReplTokens(NsNamesHashMapT<std::string>{{NamespaceName{removed}, "wrong-token"}});
+	}
+	config.namespaces = {active};
+	config.nodes[1].nsList = AsyncReplicationConfigTest::NsSet{active};
+	cluster.Get(0)->SetReplicationConfig(config);
+	for (size_t node : {1, 2}) {
+		ASSERT_NO_FATAL_FAILURE(WaitSync(cluster.Get(0), cluster.Get(node), active));
+		ASSERT_NO_FATAL_FAILURE(CheckReplicationWriteAccess(cluster.Get(node), removed, false));
+	}
+	ApplyConfig(cluster.Get(1), fmt::format(R"({{"type":"replication","replication":{{"server_id":21,"cluster_id":2,
+		"admissible_replication_tokens":[{{"token":"{}","namespaces":["foreign"]}}]}}}})",
+											foreignToken));
+	ApplyConfig(cluster.Get(2), R"({"type":"replication","replication":{"server_id":22,"cluster_id":2,
+		"admissible_replication_tokens":[]}})");
+
+	ASSERT_NO_FATAL_FAILURE(SynchronizeReplicationRoles(cluster.Get(0)));
+	for (size_t node : {1, 2}) {
+		ASSERT_NO_FATAL_FAILURE(CheckReplicationWriteAccess(cluster.Get(node), removed, true));
+		ASSERT_NO_FATAL_FAILURE(CheckReplicationWriteAccess(cluster.Get(node), active, false));
+	}
+	ASSERT_NO_FATAL_FAILURE(CheckReplicationWriteAccess(cluster.Get(3), active, false));
+	ASSERT_NO_FATAL_FAILURE(CheckReplicationWriteAccess(cluster.Get(3), removed, false));
+	ASSERT_NO_FATAL_FAILURE(CheckReplicationWriteAccess(cluster.Get(1), foreign, false));
+	ASSERT_NO_FATAL_FAILURE(CheckReplicationWriteAccess(cluster.Get(2), local, true));
+	ASSERT_NO_FATAL_FAILURE(CheckReplicationWriteAccess(cluster.Get(5), removed, false));
+	ASSERT_NO_FATAL_FAILURE(WaitSync(cluster.Get(1), cluster.Get(5), removed));
+
+	// Repeating the command leaves already released namespaces and other leaders alone.
+	ASSERT_NO_FATAL_FAILURE(SynchronizeReplicationRoles(cluster.Get(0)));
+	for (size_t node : {1, 2}) {
+		ASSERT_NO_FATAL_FAILURE(CheckReplicationWriteAccess(cluster.Get(node), removed, true));
+		ASSERT_NO_FATAL_FAILURE(CheckReplicationWriteAccess(cluster.Get(node), active, false));
+	}
+	ASSERT_NO_FATAL_FAILURE(CheckReplicationWriteAccess(cluster.Get(1), foreign, false));
+	activeNs.AddRows(cluster.Get(0), 10, 5);
+	ASSERT_NO_FATAL_FAILURE(WaitSync(cluster.Get(0), cluster.Get(1), active));
+	ASSERT_NO_FATAL_FAILURE(WaitSync(cluster.Get(0), cluster.Get(2), active));
+	ASSERT_NO_FATAL_FAILURE(WaitSync(cluster.Get(0), cluster.Get(3), active));
+	removedNs.AddRows(cluster.Get(0), 10, 5);
+	ASSERT_NO_FATAL_FAILURE(WaitSync(cluster.Get(0), cluster.Get(3), removed));
+	foreignNs.AddRows(cluster.Get(4), 10, 5);
+	ASSERT_NO_FATAL_FAILURE(WaitSync(cluster.Get(4), cluster.Get(1), foreign));
+}
+
+TEST_F(CascadeReplicationApi, SynchronizeReplicationRolesWithUnavailableNodes) {
+	const std::string dbPath{fs::JoinPath(GetDefaults().baseTestsetDbPath, "SynchronizeReplicationRolesWithUnavailableNodes/node_")};
+	const std::string active{"active"}, removed{"removed"};
+	auto cluster{CreateConfiguration({FollowerConfig{-1}, FollowerConfig{0}, FollowerConfig{0}, FollowerConfig{0}, FollowerConfig{0}}, 20,
+									 dbPath, {active, removed})};
+	TestNamespace1 activeNs{cluster.Get(0), active};
+	TestNamespace1 removedNs{cluster.Get(0), removed};
+	activeNs.AddRows(cluster.Get(0), 0, 5);
+	removedNs.AddRows(cluster.Get(0), 0, 5);
+	for (size_t node = 1; node < cluster.Size(); ++node) {
+		ASSERT_NO_FATAL_FAILURE(WaitSync(cluster.Get(0), cluster.Get(node), active));
+		ASSERT_NO_FATAL_FAILURE(WaitSync(cluster.Get(0), cluster.Get(node), removed));
+	}
+	for (size_t node = 1; node < cluster.Size(); ++node) {
+		cluster.ShutdownServer(node);
+	}
+	auto config{cluster.Get(0)->GetServerConfig(ServerControl::ConfigType::Namespace)};
+	config.namespaces = {active};
+	cluster.Get(0)->SetReplicationConfig(config);
+	for (size_t node : {1, 3}) {
+		cluster.InitServer(node, dbPath + std::to_string(node), "db", true);
+		ASSERT_NO_FATAL_FAILURE(WaitSync(cluster.Get(0), cluster.Get(node), active));
+		ASSERT_NO_FATAL_FAILURE(CheckReplicationWriteAccess(cluster.Get(node), removed, false));
+	}
+	ASSERT_NO_FATAL_FAILURE(SynchronizeReplicationRoles(cluster.Get(0)));
+	for (size_t node : {1, 3}) {
+		ASSERT_NO_FATAL_FAILURE(CheckReplicationWriteAccess(cluster.Get(node), removed, true));
+		ASSERT_NO_FATAL_FAILURE(CheckReplicationWriteAccess(cluster.Get(node), active, false));
+	}
+	for (size_t node : {2, 4}) {
+		cluster.InitServer(node, dbPath + std::to_string(node), "db", true);
+		ASSERT_NO_FATAL_FAILURE(WaitSync(cluster.Get(0), cluster.Get(node), active));
+		ASSERT_NO_FATAL_FAILURE(CheckReplicationWriteAccess(cluster.Get(node), removed, false));
+	}
+
+	// A retry also releases namespaces on the recovered nodes.
+	ASSERT_NO_FATAL_FAILURE(SynchronizeReplicationRoles(cluster.Get(0)));
+	activeNs.AddRows(cluster.Get(0), 10, 5);
+	for (size_t node = 1; node < cluster.Size(); ++node) {
+		ASSERT_NO_FATAL_FAILURE(CheckReplicationWriteAccess(cluster.Get(node), removed, true));
+		ASSERT_NO_FATAL_FAILURE(CheckReplicationWriteAccess(cluster.Get(node), active, false));
+		ASSERT_NO_FATAL_FAILURE(WaitSync(cluster.Get(0), cluster.Get(node), active));
+	}
+}
+
+TEST_F(CascadeReplicationApi, AutomaticRoleResetWhenWildcardReplacedWithExplicitNamespaces) {
+	const std::string dbPath =
+		fs::JoinPath(GetDefaults().baseTestsetDbPath, "AutomaticRoleResetWhenWildcardReplacedWithExplicitNamespaces/node_");
+	const std::string ns1 = "ns1";
+	const std::string ns2 = "ns2";
+	const std::string ns3 = "ns3";
+	auto cluster = CreateConfiguration({FollowerConfig{-1}, FollowerConfig{0}, FollowerConfig{0}, FollowerConfig{0, std::vector{ns1, ns3}}},
+									   20, dbPath, {});
+	TestNamespace1 first{cluster.Get(0), ns1};
+	TestNamespace1 second{cluster.Get(0), ns2};
+	TestNamespace1 third{cluster.Get(0), ns3};
+	first.AddRows(cluster.Get(0), 0, 5);
+	second.AddRows(cluster.Get(0), 0, 5);
+	third.AddRows(cluster.Get(0), 0, 5);
+	for (size_t node : {1, 2}) {
+		for (const auto& ns : {ns1, ns2, ns3}) {
+			WaitSync(cluster.Get(0), cluster.Get(node), ns);
+		}
+		ASSERT_NO_FATAL_FAILURE(CheckReplicationWriteAccess(cluster.Get(node), ns3, false));
+	}
+	WaitSync(cluster.Get(0), cluster.Get(3), ns1);
+	WaitSync(cluster.Get(0), cluster.Get(3), ns3);
+
+	auto config = cluster.Get(0)->GetServerConfig(ServerControl::ConfigType::Namespace);
+	ASSERT_TRUE(config.namespaces.empty());
+	// Automatic reset must leave namespaces absent on the leader unchanged, even if leader IDs match.
+	TestNamespace1 orphan{cluster.Get(1), "orphan"};
+	TestNamespace1 foreign{cluster.Get(1), "foreign"};
+	net::ev::dynamic_loop loop;
+	loop.spawn([&] {
+		client::CoroReindexer client;
+		auto err{client.Connect(config.nodes[0].dsn, loop)};
+		ASSERT_TRUE(err.ok()) << err.what();
+		err = client.WithEmitterServerId(config.serverId)
+				  .SetClusterOperationStatus("orphan",
+											 ClusterOperationStatus{{config.serverId, ClusterOperationStatus::Role::SimpleReplica}});
+		ASSERT_TRUE(err.ok()) << err.what();
+		constexpr int kForeignLeaderId = 99;
+		err = client.WithEmitterServerId(kForeignLeaderId)
+				  .SetClusterOperationStatus("foreign",
+											 ClusterOperationStatus{{kForeignLeaderId, ClusterOperationStatus::Role::SimpleReplica}});
+		ASSERT_TRUE(err.ok()) << err.what();
+		client.Stop();
+	});
+	loop.run();
+	config.namespaces = {ns1, ns2};
+	cluster.Get(0)->SetReplicationConfig(config);
+
+	for (size_t node : {1, 2}) {
+		ASSERT_NO_FATAL_FAILURE(CheckReplicationWriteAccess(cluster.Get(node), ns1, false));
+		ASSERT_NO_FATAL_FAILURE(CheckReplicationWriteAccess(cluster.Get(node), ns2, false));
+		ASSERT_NO_FATAL_FAILURE(CheckReplicationWriteAccess(cluster.Get(node), ns3, true));
+	}
+	ASSERT_NO_FATAL_FAILURE(CheckReplicationWriteAccess(cluster.Get(1), "orphan", false));
+	ASSERT_NO_FATAL_FAILURE(CheckReplicationWriteAccess(cluster.Get(1), "foreign", false));
+	// A node's own namespace list overrides the changed global list.
+	ASSERT_NO_FATAL_FAILURE(CheckReplicationWriteAccess(cluster.Get(3), ns1, false));
+	ASSERT_NO_FATAL_FAILURE(CheckReplicationWriteAccess(cluster.Get(3), ns3, false));
+
+	first.AddRows(cluster.Get(0), 10, 5);
+	second.AddRows(cluster.Get(0), 10, 5);
+	third.AddRows(cluster.Get(0), 10, 5);
+	for (size_t node : {1, 2}) {
+		WaitSync(cluster.Get(0), cluster.Get(node), ns1);
+		WaitSync(cluster.Get(0), cluster.Get(node), ns2);
+	}
+	WaitSync(cluster.Get(0), cluster.Get(3), ns1);
+	WaitSync(cluster.Get(0), cluster.Get(3), ns3);
 }
 
 static void AwaitReplicationSyncsSettle(const ServerControl::Interface::Ptr& node, std::string_view statsType,

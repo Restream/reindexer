@@ -26,6 +26,8 @@ template <typename Mutex>
 void Connection<Mutex>::restart(socket&& s) {
 	assertrx(!sock_.valid());
 	sock_ = std::move(s);
+	// A reused connection is attached before it gets the new socket, so attach() keeps the address of the previous client
+	clientAddr_ = sock_.addr();
 	wrBuf_.clear();
 	rdBuf_.clear();
 	shrinkRdBufIfNeeded();
@@ -124,7 +126,9 @@ void Connection<Mutex>::callback(ev::io& /*watcher*/, int revents) {
 		write_cb();
 	}
 
-	update_cur_events(ev::READ | (wrBuf_.size() ? ev::WRITE : 0));
+	// A closing connection does not read any more, so it only waits until the rest of the response is written.
+	// Otherwise the unread data in the socket would wake the loop again and again
+	update_cur_events(closeConn_ ? ev::WRITE : (ev::READ | (wrBuf_.size() ? ev::WRITE : 0)));
 }
 
 template <typename Mutex>
@@ -190,6 +194,11 @@ typename Connection<Mutex>::ReadResT Connection<Mutex>::read_cb() {
 			continue;
 		}
 
+		if (nread == 0 && wrBuf_.size()) {
+			// The client has finished sending, but the response is not written yet: the connection is closed after it is written
+			closeConn_ = true;
+			return ReadResT::Default;
+		}
 		if ((nread < 0 && !socket::would_block(err)) || nread == 0) {
 			// Setting SO_LINGER with 0 timeout to avoid TIME_WAIT state on client
 			sock_.setLinger0();
@@ -201,8 +210,12 @@ typename Connection<Mutex>::ReadResT Connection<Mutex>::read_cb() {
 			}
 			rdBuf_.advance_head(nread);
 			if (!closeConn_) {
-				if (onRead() == ReadResT::Rebalanced) {
+				const auto res = onRead();
+				if (res == ReadResT::Rebalanced) {
 					return ReadResT::Rebalanced;
+				}
+				if (res == ReadResT::Yield) {
+					return ReadResT::Default;
 				}
 			}
 		}

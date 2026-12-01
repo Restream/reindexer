@@ -155,7 +155,7 @@ TEST(LruCache, StressTest) {
 	PRINTF("preparing queries for caching ...\n");
 	for (auto i = 0; i < nsCount; i++) {
 		auto idx = std::to_string(i);
-		qs.emplace_back(Query("namespace" + idx));
+		qs.emplace_back("namespace" + idx);
 	}
 
 	size_t threadsCount = 8;

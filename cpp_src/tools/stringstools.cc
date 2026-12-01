@@ -26,7 +26,7 @@ static std::string_view urldecode2(char* buf, std::string_view str) {
 	char* dst = buf;
 
 	for (size_t l = 0; l < str.length(); l++) {
-		if (l + 2 < str.length() && (*src == '%') && ((a = src[1]) && (b = src[2])) && (isxdigit(a) && isxdigit(b))) {
+		if (l + 2 < str.length() && (*src == '%') && ((a = src[1]) != '\0') && ((b = src[2]) != '\0') && (isxdigit(a) && isxdigit(b))) {
 			if (a >= 'a') {
 				a -= 'a' - 'A';
 			}
@@ -722,12 +722,15 @@ ComparationResult collateCompare<CollateNumeric>(std::string_view lhs, std::stri
 	if (numl == numr) {
 		const auto lStrLen = lhs.size() - (posl ? (posl - lhs.data()) : 0);
 		const auto rStrLen = rhs.size() - (posr ? (posr - rhs.data()) : 0);
-		auto minlen = std::min(lStrLen, rStrLen);
-		assertrx_dbg((posl && posr) || !minlen);
-		auto res = strncmp(posl, posr, minlen);
-
-		if (res != 0) {
-			return res < 0 ? ComparationResult::Lt : ComparationResult::Gt;
+		const auto minlen = std::min(lStrLen, rStrLen);
+		// strncmp is undefined for a null pointer even when the length is zero.
+		// strntoll leaves the end pointer unset for an empty string, so the suffix length is zero and the pointer stays null.
+		if (minlen != 0) {
+			assertrx_dbg(posl && posr);
+			const auto res = strncmp(posl, posr, minlen);
+			if (res != 0) {
+				return res < 0 ? ComparationResult::Lt : ComparationResult::Gt;
+			}
 		}
 
 		return lStrLen > rStrLen ? ComparationResult::Gt : (lStrLen < rStrLen ? ComparationResult::Lt : ComparationResult::Eq);

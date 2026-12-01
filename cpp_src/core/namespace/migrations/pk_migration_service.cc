@@ -1,5 +1,6 @@
 #include "pk_migration_service.h"
 #include "core/id_type.h"
+#include "core/namespace/item_storage_writer.h"
 #include "core/namespace/namespaceimpl.h"
 #include "core/storage/storage_prefixes.h"
 #include "tools/logger.h"
@@ -7,16 +8,6 @@
 
 namespace reindexer {
 namespace migrations {
-
-namespace {
-constexpr std::string_view kStoragePkMigrationStatusPrefix = "pk_migration_status";
-
-void serializeItemPk(const ConstPayload& pl, const FieldsSet& pk, WrSerializer& buf) {
-	buf.Reset();
-	buf << kRxStorageItemPrefix;
-	pl.SerializeFields(buf, pk);
-}
-}  // namespace
 
 bool PKMigrationService::migrateItem(size_t id, const FieldsSet& newPk, WrSerializer& pkBuf, WrSerializer& itemBuf) noexcept {
 	const auto rowId = IdType::FromNumber(id);
@@ -47,6 +38,11 @@ bool PKMigrationService::MigrateToNewPK(const FieldsSet& pk) noexcept {
 	try {
 		logFmt(LogInfo, "Migrating '{}' items to new PK.", nsImpl_.name_);
 
+		// Snapshot DDL may reach this without reading the old status. Remove legacy slots before writing the incomplete marker.
+		const auto record = nsImpl_.sysRecordsStorage().Read(SysRecordsStorage::Key::PkMigrationStatus);
+		if (!record.status.ok() && record.status.code() != errNotFound) {
+			throw record.status;
+		}
 		writeStatus(MigrationStatus_False);
 
 		// Flushing all the items waiting in queue.
@@ -71,12 +67,11 @@ bool PKMigrationService::MigrateToNewPK(const FieldsSet& pk) noexcept {
 
 		// Same reasoning as the flush above, but for RemoveSync(): it can degrade to async too
 		nsImpl_.storage_.Flush(StorageFlushOpts{});
+		writeStatus(status);
 	} catch (const std::exception& ex) {
 		logFmt(LogError, "Migrating '{}' to new PK failed: {}", nsImpl_.name_, ex.what());
 		status = MigrationStatus_False;
 	}
-
-	writeStatus(status);
 
 	logFmt(((status == MigrationStatus_False) ? LogError : LogInfo), "Migrating '{}' to new PK finished with status: {}", nsImpl_.name_,
 		   static_cast<bool>(status));
@@ -156,9 +151,9 @@ bool PKMigrationService::removeObsoletePkRecords(const FieldsSet& pk) {
 	WrSerializer buf;
 
 	const bool fullyIterated = iterateOverStorageItems(pk, [&](const ItemImpl& item, AsyncStorage::Cursor& cursor, const StorageOpts&) {
-		serializeItemPk(item.GetConstPayload(), pk, buf);
-		if (buf.Slice() != cursor->Key()) {
-			candidates.emplace_back(std::string(cursor->Key()), std::string(buf.Slice()));
+		const auto expectedKey = ItemStorageWriter::EncodeKey(item.GetConstPayload(), pk, buf);
+		if (expectedKey != cursor->Key()) {
+			candidates.emplace_back(std::string(cursor->Key()), std::string(expectedKey));
 		}
 	});
 
@@ -232,27 +227,21 @@ bool PKMigrationService::iterateOverStorageItems(const FieldsSet& pk, Fn&& onRea
 
 reindexer::Error PKMigrationService::readStatus(MigrationStatus& status) noexcept {
 	try {
-		std::string content;
-		Error err{nsImpl_.loadLatestSysRecord(kStoragePkMigrationStatusPrefix, version_, content)};
-		if (err.ok()) {
-			Serializer ser{content.data(), content.size()};
+		auto record = nsImpl_.sysRecordsStorage().Read(SysRecordsStorage::Key::PkMigrationStatus);
+		if (record.status.ok()) {
+			Serializer ser{record.content.data(), record.content.size()};
 			status = static_cast<MigrationStatus>(ser.GetUInt8());
 		}
-		return err;
+		return record.status;
 	} catch (std::exception& ex) {
 		return ex;
 	}
 }
 
-void PKMigrationService::writeStatus(MigrationStatus status) noexcept {
-	try {
-		WrSerializer ser;
-		ser.PutUInt64(version_);
-		ser.PutUInt8(static_cast<bool>(status));
-		nsImpl_.writeSysRecToStorage(ser.Slice(), kStoragePkMigrationStatusPrefix, version_, true);
-	} catch (const std::exception& ex) {
-		logFmt(LogError, "Failed to write PK migration status: {}", ex.what());
-	}
+void PKMigrationService::writeStatus(MigrationStatus status) {
+	WrSerializer ser;
+	ser.PutUInt8(bool(status));
+	nsImpl_.sysRecordsStorage().Write(ser.Slice(), SysRecordsStorage::Key::PkMigrationStatus);
 }
 
 }  // namespace migrations

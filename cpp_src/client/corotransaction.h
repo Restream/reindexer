@@ -16,6 +16,7 @@ class CoroClientConnection;
 
 namespace client {
 
+class InternalRdxContext;
 class Namespace;
 class RPCClient;
 class Item;
@@ -61,9 +62,9 @@ private:
 	friend class ReindexerImpl;
 	friend class Transaction;
 	explicit CoroTransaction(Error status) noexcept : i_(std::move(status)) {}
-	CoroTransaction(RPCClient* rpcClient, int64_t txId, std::chrono::milliseconds requestTimeout, std::chrono::milliseconds execTimeout,
-					std::shared_ptr<Namespace>&& ns, int emitterServerId) noexcept
-		: i_(rpcClient, txId, requestTimeout, execTimeout, std::move(ns), emitterServerId) {}
+	CoroTransaction(RPCClient* rpcClient, int64_t txId, std::chrono::milliseconds requestTimeout, std::shared_ptr<Namespace>&& ns,
+					const InternalRdxContext& ctx) noexcept
+		: i_(rpcClient, txId, requestTimeout, std::move(ns), ctx) {}
 
 	Error addTxItem(Item&& item, ItemModifyMode mode, lsn_t lsn);
 	Error addTxItemRaw(std::string_view cjson, ItemModifyMode mode, lsn_t lsn);
@@ -77,8 +78,8 @@ private:
 	void setStatus(Error&& status) noexcept { i_.status_ = std::move(status); }
 
 	struct [[nodiscard]] Impl {
-		Impl(RPCClient* rpcClient, int64_t txId, std::chrono::milliseconds requestTimeout, std::chrono::milliseconds execTimeout,
-			 std::shared_ptr<Namespace>&& ns, int emitterServerId) noexcept;
+		Impl(RPCClient* rpcClient, int64_t txId, std::chrono::milliseconds requestTimeout, std::shared_ptr<Namespace>&& ns,
+			 const InternalRdxContext& ctx) noexcept;
 		Impl(Error&& status) noexcept;
 		Impl(Impl&&) noexcept;
 		Impl& operator=(Impl&&) noexcept;
@@ -93,6 +94,7 @@ private:
 		std::shared_ptr<Namespace> ns_;
 		steady_clock_w::time_point sessionTs_;
 		int emitterServerId_ = -1;
+		int shardId_ = ShardingKeyType::NotSetShard;
 	};
 
 	Impl i_;

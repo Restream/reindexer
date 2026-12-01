@@ -320,7 +320,7 @@ nsConfig[0].CacheTag = "*"
 nsConfig[0].MaxCacheItems = 10000
 nsConfig[0].HitToCache = 0
 item := reindexer.DBConfigItem{
-	Type:      "caches",
+	Type:      "embedders",
 	Embedders: &nsConfig,
 }
 err := DB.Upsert(reindexer.ConfigNamespaceName, item)

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <limits>
 #include <string_view>
 #include <variant>
 #include <vector>
@@ -101,7 +102,14 @@ public:
 			basics_.loop += lap();
 		}
 	}
-	void AddIterations(int iters) noexcept { iters_ += iters; }
+	void AddIterations(int iters) noexcept {
+		// The planning budget is often INT_MAX and is summed across re-evaluations. Saturate so the explain counter stays in int.
+		if (iters > 0 && iters_ > std::numeric_limits<int>::max() - iters) {
+			iters_ = std::numeric_limits<int>::max();
+		} else {
+			iters_ += iters;
+		}
+	}
 	void StartSort() noexcept {
 		if (enabled_) [[unlikely]] {
 			sort_start_point_ = Clock::now();

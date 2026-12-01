@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <deque>
 #include <optional>
 #include <thread>
@@ -16,6 +17,10 @@ namespace reindexer {
 namespace updates {
 
 enum class [[nodiscard]] ReplicationResult { None, Approved, Error };
+enum class [[nodiscard]] EmitterResult : uint8_t { Pending, Applied, Failed };
+
+constexpr std::string_view kNotReplicatedToEmitterMsg = "Update was not replicated to the emitter node";
+constexpr std::string_view kNotEnoughReplicasMsg = "Unable to send update to enough amount of replicas";
 
 #define uq_rtfmt(f, ...) return fmt::format("[updates:{}] " f, logModuleName(), __VA_ARGS__)
 
@@ -43,7 +48,13 @@ public:
 
 		struct [[nodiscard]] Value {
 			struct [[nodiscard]] Counters {
-				uint64_t replicatedToEmitter : 1;
+				EmitterResult GetEmitterResult() const noexcept { return EmitterResult(emitterResult); }
+				void SetEmitterResult(EmitterResult res) noexcept { emitterResult = uint64_t(res); }
+				bool IsResultReady() const noexcept { return GetEmitterResult() != EmitterResult::Pending && consensusDecided; }
+
+				uint64_t emitterResult : 2;
+				// Approves or errors have reached the consensus. Stored, since the queue does not know the consensus size
+				uint64_t consensusDecided : 1;
 				uint64_t requireResult : 1;
 				uint64_t replicas : 16;
 				uint64_t approves : 16;
@@ -59,47 +70,62 @@ public:
 			UpdatesStatus replicated(uint32_t consensusCnt, uint32_t requiredReplicas, bool isEmitter, Error&& err) {
 				auto expected = replication_.load(std::memory_order_acquire);
 				Counters repl;
-				UpdatesStatus status;
-				bool error = false;
 				do {
-					status = UpdatesStatus();
 					repl = expected;
-					repl.replicatedToEmitter = repl.replicatedToEmitter || isEmitter;
 					assertrx_dbg(repl.approves < kMaxApproves);
 					assertrx_dbg(repl.errors < kMaxErrors);
 					assertrx_dbg(repl.replicas < kMaxReplicas);
 					if (err.ok()) {
 						++repl.approves;
-						if (repl.requireResult) {
-							status.requireResult = (repl.approves == consensusCnt && repl.replicatedToEmitter) ||
-												   (isEmitter && repl.approves >= consensusCnt) ||
-												   (isEmitter && repl.errors >= consensusCnt);
-						}
 					} else {
 						++repl.errors;
-						error = true;
-						if (repl.requireResult) {
-							status.requireResult = (repl.errors == consensusCnt && repl.replicatedToEmitter) ||
-												   (isEmitter && repl.errors >= consensusCnt) ||
-												   (isEmitter && repl.approves >= consensusCnt);
-						}
 					}
+					if (isEmitter && repl.GetEmitterResult() == EmitterResult::Pending) {
+						repl.SetEmitterResult(err.ok() ? EmitterResult::Applied : EmitterResult::Failed);
+					}
+					repl.consensusDecided = (repl.approves >= consensusCnt || repl.errors >= consensusCnt);
 					if (++repl.replicas == requiredReplicas) {
-						status.requireErasure = true;
-						if (!repl.replicatedToEmitter) {
+						if (repl.GetEmitterResult() == EmitterResult::Pending) {
 							std::this_thread::sleep_for(std::chrono::seconds(2));
 						}
-						assertf(repl.replicatedToEmitter, "Required replicas: {}", requiredReplicas);
+						assertf(repl.GetEmitterResult() != EmitterResult::Pending, "Required replicas: {}", requiredReplicas);
 					}
 				} while (!replication_.compare_exchange_strong(expected, repl, std::memory_order_acquire));
+				UpdatesStatus status;
+				status.requireResult = repl.requireResult && repl.IsResultReady() && !expected.IsResultReady();
+				status.requireErasure = (repl.replicas == requiredReplicas);
 				status.hasEnoughApproves = (repl.approves >= consensusCnt);
-				// NOLINTNEXTLINE (bugprone-throw-keyword-missing)
-				status.result = error ? std::move(err) : Error();
+				if (status.requireResult) {
+					status.result = resultOf(repl, consensusCnt, std::move(err));
+				}
 				return status;
 			}
+			static Error resultOf(const Counters& repl, uint32_t consensusCnt, Error&& err) noexcept {
+				if (repl.approves >= consensusCnt && repl.GetEmitterResult() == EmitterResult::Applied) {
+					return Error();
+				}
+				if (!err.ok()) {
+					return std::move(err);
+				}
+				if (repl.GetEmitterResult() == EmitterResult::Failed) {
+					return Error(errUpdateReplication, kNotReplicatedToEmitterMsg);
+				}
+				return Error(errUpdateReplication, kNotEnoughReplicasMsg);
+			}
+			bool blocksDrop() const noexcept {
+				const auto repl = GetCounters();
+				if (!repl.requireResult) {
+					return false;
+				}
+				if (!repl.consensusDecided) {
+					return true;
+				}
+				return onResult_ && repl.GetEmitterResult() != EmitterResult::Pending;
+			}
+
 			U data_;
 			// steady_clock_w::time_point deadline;  // TODO: Implement deadline logic
-			std::atomic<Counters> replication_ = Counters{0, 0, 0, 1, 0};
+			std::atomic<Counters> replication_{};
 			std::function<void(Error&&)>* onResult_ = nullptr;
 
 			friend UpdatesQueue;
@@ -162,17 +188,23 @@ public:
 			assertrx(!isFull());
 			auto count = count_.load(std::memory_order_relaxed);
 			totalSizeBytes_ += sizeBytes;
-			bool hasEmitterID = val.HasEmitterID();
+			const auto emitterResult = val.HasEmitterID() ? EmitterResult::Pending : EmitterResult::Applied;
 			data_[count].data_ = std::move(val);
+			// The leader's own approve is counted from the start
+			data_[count].replication_.store({.emitterResult = uint64_t(emitterResult),
+											 .consensusDecided = 0,
+											 .requireResult = !skipResultCounting,
+											 .replicas = 0,
+											 .approves = 1,
+											 .errors = 0},
+											std::memory_order_relaxed);
 			if constexpr (skipResultCounting) {
-				data_[count].replication_.store({hasEmitterID ? 0u : 1u, 0u, 0, 1, 0}, std::memory_order_relaxed);
 				assert(!onRes);
 				(void)onRes;
 				data_[count].onResult_ = nullptr;
 				count_.fetch_add(1, std::memory_order_release);
 				addSentResult();
 			} else {
-				data_[count].replication_.store({hasEmitterID ? 0u : 1u, 1u, 0, 1, 0}, std::memory_order_relaxed);
 				data_[count].onResult_ = onRes;
 				count_.fetch_add(1, std::memory_order_release);
 			}
@@ -183,6 +215,7 @@ public:
 			++resultsSent_;
 		}
 		bool isAllResultsSent() const noexcept { return resultsSent_ == count_.load(std::memory_order_relaxed); }
+		bool isDroppable() const noexcept { return isFull() && (isAllResultsSent() || std::ranges::none_of(data_, &Value::blocksDrop)); }
 		void markInvalidated() noexcept { isInvalidated_.store(true, std::memory_order_relaxed); }
 
 		Value data_[kBatch];
@@ -261,11 +294,7 @@ public:
 				lastUpdateId += queue_.back()->ID() + queue_.back()->Count();
 			}
 			for (auto& chunk : queue_) {
-				for (size_t i = 0; i < chunk->Count(); ++i) {
-					auto e = invalidationErr_;
-					onResult(chunk->value(i), std::move(e));
-					chunk->markInvalidated();
-				}
+				invalidateChunk(*chunk, invalidationErr_);
 			}
 			if (lastUpdateId >= 0) {
 				stats_.OnUpdatesDrop(lastUpdateId, dataSize_);
@@ -495,17 +524,19 @@ private:
 		return idx;
 	}
 	void dropOverflowingUpdates(std::deque<UpdatePtr>& dropped) {
-		if (MaxDataSize && dataSize_ > MaxDataSize && queue_.size() > 1 && queue_.front()->isAllResultsSent()) {
+		if (MaxDataSize && dataSize_ > MaxDataSize && queue_.size() > 1 && queue_.front()->isDroppable()) {
 			int64_t lastChunckId = -1;
 			uint64_t droppedUpdatesSize = 0;
 			std::swap(dropped, queue_);
+			// Results of the droppable chunk await the emitter only
+			const Error overflowErr(errUpdateReplication, "{}: updates queue overflow", kNotReplicatedToEmitterMsg);
 			uint64_t firstUnskipableIdx = 0;
 			for (; firstUnskipableIdx < dropped.size(); ++firstUnskipableIdx) {
 				auto& upd = dropped[firstUnskipableIdx];
-				if (!upd->isAllResultsSent() || !upd->isFull()) {
+				if (!upd->isDroppable()) {
 					break;
 				}
-				upd->markInvalidated();
+				invalidateChunk(*upd, overflowErr);
 				lastChunckId = upd->ID();
 				droppedUpdatesSize += upd->TotalSizeBytes();
 			}
@@ -524,6 +555,16 @@ private:
 				dataSize_ -= droppedUpdatesSize;
 			}
 		}
+	}
+	void invalidateChunk(UpdateT& chunk, const Error& err) {
+		if (!chunk.isAllResultsSent()) {
+			for (uint16_t i = 0; i < chunk.Count(); ++i) {
+				if (auto& value = chunk.value(i); value.onResult_) {
+					onResult(value, Error(err));
+				}
+			}
+		}
+		chunk.markInvalidated();
 	}
 	uint64_t getNextUpdateID() const noexcept { return queue_.size() ? queue_.back()->NextUpdateID() : nextChunkID_; }
 	template <typename F>

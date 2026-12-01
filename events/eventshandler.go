@@ -209,20 +209,27 @@ func (subs *streamsArray) removeStream(ctx context.Context, eh *EventsHandler, s
 		}
 		s.removed = true
 		eh.subsCnt -= 1
-		eh.cv.Broadcast()
+		eh.notifyStreams()
 		return err
 	}
 	return fmt.Errorf("events stream with id %d was not found", stream.id)
 }
 
+func (eh *EventsHandler) notifyStreams() {
+	eh.cv.L.Lock()
+	eh.cv.Broadcast()
+	eh.cv.L.Unlock()
+}
+
 func (eh *EventsHandler) awaitEvent() {
-	// Condvar does not work with shared mutex by itself
 	eh.cv.L.Lock()
 	defer eh.cv.L.Unlock()
+
+	// Publish the waiter before a writer can change the state we just checked.
+	atomic.AddInt64(&eh.waitersCnt, 1)
 	eh.mtx.RUnlock()
 	eh.activeSubs.mtx.RUnlock()
 
-	atomic.AddInt64(&eh.waitersCnt, 1)
 	eh.cv.Wait()
 	atomic.AddInt64(&eh.waitersCnt, -1)
 }
@@ -289,7 +296,7 @@ func (q *eventsQueue) removeRef(node *eventsQueueNode) *eventsQueueNode {
 	return node
 }
 
-// This method is executed in the single goroutine
+// OnEvent may run concurrently with other calls to OnEvent and OnError.
 func (eh *EventsHandler) OnEvent(e bindings.RawBuffer) (ret error) {
 	defer func() {
 		if rec := recover(); rec != nil {
@@ -308,25 +315,11 @@ func (eh *EventsHandler) OnEvent(e bindings.RawBuffer) (ret error) {
 
 	// TODO: Implement size limitations #1725
 
-	notify, ret := eh.pushEventToQueue(nil, e)
-	if ret != nil {
-		return
-	}
-	if notify {
-		eh.cv.Broadcast()
-	}
-	return
+	return eh.pushEventToQueue(nil, e)
 }
 
 func (eh *EventsHandler) OnError(e error) error {
-	notify, err := eh.pushEventToQueue(e, nil)
-	if err != nil {
-		return err
-	}
-	if notify {
-		eh.cv.Broadcast()
-	}
-	return nil
+	return eh.pushEventToQueue(e, nil)
 }
 
 type EventSerializationOpts struct {
@@ -395,55 +388,39 @@ func parseEvent(rbuf bindings.RawBuffer, event *eventWrapper) error {
 	return nil
 }
 
-func (eh *EventsHandler) pushEventToQueue(e error, rbuf bindings.RawBuffer) (notify bool, err error) {
-	if eh.nextEventID%kEventsPerNode != 0 {
-		// Tail can not be nil here
-		node := eh.queue.tail
-		node.events[node.cnt] = eventWrapper{}
-		if e != nil {
-			node.events[node.cnt].err = e
-			node.events[node.cnt].streamsMask = 0xFFFFFFFF
-		} else {
-			err = parseEvent(rbuf, &node.events[node.cnt])
-			if err != nil {
-				return
-			}
-		}
-
-		eh.mtx.Lock()
-		defer eh.mtx.Unlock()
-		if eh.subsCnt != 0 {
-			notify = atomic.LoadInt64(&eh.waitersCnt) > 0
-			node.cnt += 1
-			eh.nextEventID += 1
-		}
-	} else {
-		// Create new node
-		node := &eventsQueueNode{firstID: eh.nextEventID, cnt: 1, next: nil, prev: nil, refs: 0}
-		if e != nil {
-			node.events[0].err = e
-			node.events[0].streamsMask = 0xFFFFFFFF
-		} else {
-			err = parseEvent(rbuf, &node.events[0])
-			if err != nil {
-				return
-			}
-		}
-
-		eh.mtx.Lock()
-		defer eh.mtx.Unlock()
-		if eh.subsCnt != 0 {
-			notify = atomic.LoadInt64(&eh.waitersCnt) > 0
-			node.refs = eh.subsCnt
-			if eh.queue.tail != nil {
-				if eh.queue.tail.refs != 0 {
-					eh.queue.tail.next = node
-					node.prev = eh.queue.tail
-				}
-			}
-			eh.queue.tail = node
-			eh.nextEventID += 1
-		}
+func (eh *EventsHandler) pushEventToQueue(e error, rbuf bindings.RawBuffer) error {
+	var event eventWrapper
+	if e != nil {
+		event.err = e
+		event.streamsMask = ^uint32(0)
+	} else if err := parseEvent(rbuf, &event); err != nil {
+		return err
 	}
-	return
+
+	eh.mtx.Lock()
+	if eh.subsCnt == 0 {
+		eh.mtx.Unlock()
+		return nil
+	}
+
+	node := eh.queue.tail
+	if eh.nextEventID%kEventsPerNode == 0 {
+		next := &eventsQueueNode{firstID: eh.nextEventID, refs: eh.subsCnt}
+		if node != nil && node.refs != 0 {
+			node.next = next
+			next.prev = node
+		}
+		eh.queue.tail = next
+		node = next
+	}
+	node.events[node.cnt] = event
+	node.cnt++
+	eh.nextEventID++
+	notify := atomic.LoadInt64(&eh.waitersCnt) > 0
+	eh.mtx.Unlock()
+
+	if notify {
+		eh.notifyStreams()
+	}
+	return nil
 }

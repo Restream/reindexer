@@ -85,6 +85,10 @@ public:
 
 	ExprScalar ExecuteScalar(ExprEvalContext& ctx, const ExprFunction& func) const override {
 		assertrx_throw(func.stringArgs.size() == 1);
+		if (const auto it = std::ranges::find(ctx.functionFieldBindings, &func, &ExprFunctionFieldBinding::function);
+			it != ctx.functionFieldBindings.end()) {
+			return ExprScalar::FromInt(functions::FlatArrayLen::Evaluate(ctx.dataExtractor, it->fields));
+		}
 		functions::FlatArrayLen fn{func.stringArgs.front().value};
 		return ExprScalar::FromInt(static_cast<int64_t>(fn.Evaluate(ctx.dataExtractor, PayloadTypeOf(ctx.ns))));
 	}

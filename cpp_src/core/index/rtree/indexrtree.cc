@@ -25,15 +25,16 @@ SelectKeyResults IndexRTree<KeyEntryT, Splitter, MaxEntries, MinEntries>::Select
 																					SortType sortId, const Index::SelectContext& selectCtx,
 																					const RdxContext& rdxCtx) {
 	const auto indexWard(rdxCtx.BeforeIndexWork());
+
+	if (condition != CondDWithin) [[unlikely]] {
+		throw Error(errQueryExec, "Only DWithin condition is available for RTree index");
+	}
+
 	if (selectCtx.opts.forceComparator) {
 		return IndexStore<typename Map::key_type>::SelectKey(keys, condition, sortId, selectCtx, rdxCtx);
 	}
 
 	SelectKeyResult res;
-
-	if (condition != CondDWithin) [[unlikely]] {
-		throw Error(errQueryExec, "Only DWithin condition is available for RTree index");
-	}
 	if (keys.size() != 2) [[unlikely]] {
 		throw Error(errQueryExec, "DWithin condition expects two arguments");
 	}

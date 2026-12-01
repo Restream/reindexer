@@ -115,6 +115,16 @@ struct [[nodiscard]] ApplyNewShardingCfgRecord {
 	const int64_t sourceId;
 };
 
+struct [[nodiscard]] AsyncReplicationCfgRecord {
+	AsyncReplicationCfgRecord(std::string&& c, int64_t s) noexcept : config(std::move(c)), sourceId(s) {}
+	AsyncReplicationCfgRecord(const AsyncReplicationCfgRecord&) = delete;
+	AsyncReplicationCfgRecord& operator=(const AsyncReplicationCfgRecord&) = delete;
+	size_t Size() const noexcept { return sizeof(AsyncReplicationCfgRecord) + config.size(); }
+
+	const std::string config;
+	const int64_t sourceId;
+};
+
 struct [[nodiscard]] ResetShardingCfgRecord {
 	ResetShardingCfgRecord(int64_t s) noexcept : sourceId(s) {}
 	ResetShardingCfgRecord(const ResetShardingCfgRecord&) = delete;
@@ -164,6 +174,7 @@ enum class [[nodiscard]] URType : int {
 	ResetCandidateConfig = 36,
 	RollbackCandidateConfig = 37,
 	DeleteMeta = 38,
+	ApplyAsyncReplicationConfig = 39,
 };
 
 struct [[nodiscard]] UpdateRecord {
@@ -174,7 +185,7 @@ struct [[nodiscard]] UpdateRecord {
 	using ImplT = const intrusive_atomic_rc_wrapper<
 		std::variant<ItemReplicationRecord, IndexReplicationRecord, MetaReplicationRecord, QueryReplicationRecord, SchemaReplicationRecord,
 					 AddNamespaceReplicationRecord, RenameNamespaceReplicationRecord, NodeNetworkCheckRecord, TagsMatcherReplicationRecord,
-					 SaveNewShardingCfgRecord, ApplyNewShardingCfgRecord, ResetShardingCfgRecord>>;
+					 SaveNewShardingCfgRecord, ApplyNewShardingCfgRecord, ResetShardingCfgRecord, AsyncReplicationCfgRecord>>;
 	struct [[nodiscard]] UpdatesDropT {};
 
 	UpdateRecord() = default;
@@ -203,7 +214,8 @@ struct [[nodiscard]] UpdateRecord {
 		return type_ == URType::AddNamespace || type_ == URType::DropNamespace || type_ == URType::CloseNamespace ||
 			   type_ == URType::RenameNamespace || type_ == URType::ResyncNamespaceGeneric || type_ == URType::ResyncNamespaceLeaderInit ||
 			   type_ == URType::SaveShardingConfig || type_ == URType::ApplyShardingConfig || type_ == URType::ResetOldShardingConfig ||
-			   type_ == URType::RollbackCandidateConfig || type_ == URType::ResetCandidateConfig;
+			   type_ == URType::RollbackCandidateConfig || type_ == URType::ResetCandidateConfig ||
+			   type_ == URType::ApplyAsyncReplicationConfig;
 	}
 	bool IsRequiringTmUpdate() const noexcept {
 		return type_ == URType::IndexAdd || type_ == URType::SetSchema || type_ == URType::IndexDrop || type_ == URType::IndexUpdate ||
@@ -261,6 +273,7 @@ struct [[nodiscard]] UpdateRecord {
 			case URType::ResetOldShardingConfig:
 			case URType::ResetCandidateConfig:
 			case URType::RollbackCandidateConfig:
+			case URType::ApplyAsyncReplicationConfig:
 			default:
 				return false;
 		}

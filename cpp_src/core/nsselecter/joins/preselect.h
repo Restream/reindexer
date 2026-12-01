@@ -1,8 +1,10 @@
 #pragma once
 
 #include <optional>
-#include "core/namespace/namespaceimpl.h"
+#include "core/cjson/tagsmatcher.h"
+#include "core/namespace/namespacename.h"
 #include "core/nsselecter/selectiteratorcontainer.h"
+#include "core/payload/payloadiface.h"
 #include "core/queryresults/itemref.h"
 
 namespace reindexer::joins {
@@ -29,7 +31,8 @@ struct [[nodiscard]] PreSelect {
 
 	class [[nodiscard]] Values : public ItemRefVector {
 	public:
-		Values(const PayloadType& pt, const TagsMatcher& tm) noexcept : payloadType{pt}, tagsMatcher{tm} {}
+		Values(const PayloadType& pt, const TagsMatcher& tm, const NamespaceName& name) noexcept
+			: payloadType{pt}, tagsMatcher{tm}, nsName{name} {}
 		Values(Values&& other) noexcept
 			: ItemRefVector(std::move(other)),
 			  // NOLINTNEXTLINE (bugprone-use-after-move)
@@ -37,7 +40,11 @@ struct [[nodiscard]] PreSelect {
 			  // NOLINTNEXTLINE (bugprone-use-after-move)
 			  tagsMatcher(std::move(other.tagsMatcher)),
 			  // NOLINTNEXTLINE (bugprone-use-after-move)
-			  locked_(other.locked_) {
+			  nsName(std::move(other.nsName)),
+			  // NOLINTNEXTLINE (bugprone-use-after-move)
+			  locked_(other.locked_),
+			  // NOLINTNEXTLINE (bugprone-use-after-move)
+			  preselectAllowed_(other.preselectAllowed_) {
 			// NOLINTNEXTLINE (bugprone-use-after-move)
 			other.locked_ = false;
 		}

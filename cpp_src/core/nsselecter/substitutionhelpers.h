@@ -1,7 +1,13 @@
 #pragma once
 
-#include "core/index/index.h"
-#include "core/namespace/namespaceimpl.h"
+#include <array>
+#include <limits>
+#include <span>
+#include <vector>
+#include "core/namespace/namespace_metadata_view.h"
+#include "core/payload/fieldsset.h"
+#include "core/payload/payloadtype.h"
+#include "tools/errors.h"
 #include "tools/logger.h"
 
 namespace reindexer {
@@ -33,33 +39,32 @@ public:
 		h_vector<uint16_t, 8> entries;
 	};
 
-	CompositeSearcher(const NamespaceImpl& ns) noexcept : ns_(ns) {}
+	explicit CompositeSearcher(NamespaceMetadataView metadata) noexcept : metadata_{metadata} {}
 
 	void Add(int field, const std::vector<int>& composites, unsigned entry) {
 		assertrx_throw(entry < std::numeric_limits<uint16_t>::max());
-		const auto compositesBeg = ns_.indexes().firstCompositePos();
-		const auto compositesEnd = compositesBeg + ns_.indexes().compositeIndexesSize();
+		const auto [compositesBeg, compositesEnd] = metadata_.GetCompositeIndexesRange();
 		for (auto composite : composites) {
 			if (composite < compositesBeg || composite >= compositesEnd) [[unlikely]] {
 				// TODO: this may be removed later (somewhere around v3.31/v3.32) after some extra investigations (relates to #1830)
 				logFmt(LogError,
 					   "<assertion failed>: Unexpected composite index identifier during substitution attempt: {}. Composites range is "
 					   "[{}, {});\n(field: {}; {})",
-					   composite, compositesBeg, compositesEnd, field, ns_.payloadType().Field(field).ToString());
+					   composite, compositesBeg, compositesEnd, field, metadata_.GetPayloadType().Field(field).ToString());
 				assertrx_dbg(false);
 				continue;
 			}
-			auto compositePtr = ns_.indexes()[composite].get();
-			const auto idxType = compositePtr->Type();
+			const auto indexMetadata = metadata_.GetIndexMetadata(composite);
+			const auto idxType = indexMetadata.Type();
 			if (idxType != IndexCompositeBTree && idxType != IndexCompositeHash) {
 				continue;
 			}
-			if (auto& idxFields = compositePtr->Fields(); !idxFields.contains(field)) {
+			if (auto& idxFields = indexMetadata.Fields(); !idxFields.contains(field)) {
 				// TODO: this may be removed later (somewhere around v3.31/v3.32) after some extra investigations (relates to #1830)
 				logFmt(LogError,
 					   "<assertion failed>: Unexpected field {} in composite index {}:{} during substitution attempt. Actual composite "
 					   "fields: {}",
-					   field, composite, compositePtr->Name(), idxFields.ToString(DumpWithMask_False));
+					   field, composite, indexMetadata.Name(), idxFields.ToString(DumpWithMask_False));
 				assertrx_dbg(false);
 				continue;
 			}
@@ -82,7 +87,7 @@ public:
 		unsigned maxSize = 0;
 		for (int i = 0; i < int(d_.size()); ++i) {
 			auto& data = d_[i];
-			const auto& idxFields = ns_.indexes()[data.idx]->Fields();
+			const auto& idxFields = metadata_.GetIndexFields(data.idx);
 			// If all of the composite fields were found in query
 			const auto dfCnt = data.fields.count();
 			if (dfCnt == idxFields.size() && idxFields.contains(data.fields)) {
@@ -152,7 +157,7 @@ private:
 	}
 
 	h_vector<IndexData, 6> d_;
-	const NamespaceImpl& ns_;
+	NamespaceMetadataView metadata_;
 };
 
 // EntriesRange - query entries range. [from; to)

@@ -40,7 +40,7 @@ jobs:
   build:
     strategy:
       matrix:
-        os: [ubuntu-22.04, ubuntu-24.04, macos-15]
+        os: [ubuntu-24.04, ubuntu-26.04, macos-26]
         include:
           - os: ubuntu-latest
             sanitizer: ASAN
@@ -68,7 +68,6 @@ jobs:
           fi
       - name: Build Reindexer
         run: |
-          export CPLUS_INCLUDE_PATH=$GITHUB_WORKSPACE/grpc/third_party/abseil-cpp
           mkdir build && cd build
           if [[ $OS == ubuntu-latest ]]; then
             if [[ $SANITIZER == 'ASAN' ]]; then
@@ -84,7 +83,7 @@ jobs:
           make -j4
           STRIP=/bin/true cpack
       - name: 'C++ tests'
-        if: ${{ matrix.os == 'macos-15' }}
+        if: ${{ matrix.os == 'macos-26' }}
         run: |
           echo "Running C++ tests in this job: GitHub Actions has problems transferring artifacts on macOS runners"
           cd build
@@ -104,7 +103,7 @@ jobs:
   test:
     strategy:
       matrix:
-        os: [ubuntu-22.04, ubuntu-24.04, macos-15]
+        os: [ubuntu-24.04, ubuntu-26.04, macos-26]
         test: ['C++', 'GO']
         include:
           - os: ubuntu-latest
@@ -127,29 +126,30 @@ jobs:
       SANITIZER: ${{matrix.sanitizer}}
     steps:
       - name: Checkout repository
-        if: ${{ matrix.os != 'macos-15' || matrix.test == 'GO' }}
+        if: ${{ matrix.os != 'macos-26' || matrix.test == 'GO' }}
         uses: actions/checkout@v6
       - name: Install Go
         uses: actions/setup-go@v6
-        if: ${{ matrix.os == 'macos-15' && matrix.test == 'GO' }}
+        if: ${{ matrix.os == 'macos-26' && matrix.test == 'GO' }}
         with:
           go-version: '1.26.x'
           check-latest: true
       - name: Download ${{matrix.os}}${{matrix.sanitizer}} Artifacts
-        if: ${{ matrix.os != 'macos-15' || matrix.test == 'GO' }}
+        if: ${{ matrix.os != 'macos-26' || matrix.test == 'GO' }}
         uses: actions/download-artifact@v8
         with:
           name: ${{matrix.os}}${{matrix.sanitizer}}
       - name: 'Untar Artifacts'
-        if: ${{ matrix.os != 'macos-15' || matrix.test == 'GO' }}
+        if: ${{ matrix.os != 'macos-26' || matrix.test == 'GO' }}
         run: tar -xvf artifacts.tar
       - name: Prepare Environment
-        if: ${{ matrix.os != 'macos-15' || matrix.test == 'GO' }}
+        if: ${{ matrix.os != 'macos-26' || matrix.test == 'GO' }}
         env:
           OS: ${{matrix.os}}
         run: |
           if [[ $OS == ubuntu* ]]; then
             sudo ./dependencies.sh
+            ./.github/workflows/install_grpc.sh
           else
             ./dependencies.sh
           fi
@@ -159,7 +159,7 @@ jobs:
             ./.github/workflows/install_gtest_parallel.sh
           fi
       - name: Tests
-        if: ${{ matrix.os != 'macos-15' || matrix.test == 'GO' }}
+        if: ${{ matrix.os != 'macos-26' || matrix.test == 'GO' }}
         run: |
           if [[ $TEST == 'GO' ]]; then
             if [[ $SANITIZER == 'ASAN' ]]; then
@@ -183,7 +183,7 @@ jobs:
   test-pyreindexer:
     strategy:
       matrix:
-        os: [ubuntu-22.04, ubuntu-24.04]
+        os: [ubuntu-24.04, ubuntu-26.04]
       fail-fast: false
     runs-on: ${{matrix.os}}
     timeout-minutes: 10

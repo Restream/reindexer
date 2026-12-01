@@ -60,7 +60,7 @@ private:
 	std::atomic_int64_t updateSortedContextMemory_{0};
 	mutable std::atomic_uint32_t running_{0};
 	mutable mutex idleMtx_;
-	mutable contexted_cond_var idleCond_;
+	mutable contexted_mutex_cond_var idleCond_;
 	Config cfg_;
 };
 

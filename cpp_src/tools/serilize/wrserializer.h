@@ -197,6 +197,7 @@ public:
 			}
 			return *this;
 		}
+		// NOLINTNEXTLINE(bugprone-unsafe-to-allow-exceptions) tryAppendEnd suppresses exceptions during stack unwinding.
 		~VStringHelper() noexcept(false) { serialize_helpers::tryAppendEnd(*this); }
 		void End();
 

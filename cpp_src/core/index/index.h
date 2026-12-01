@@ -2,6 +2,10 @@
 
 #include <cstdint>
 #include <limits>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
 #include <vector>
 #include "core/definitions/indexdef.h"
 #include "core/definitions/indexopts.h"
@@ -19,6 +23,7 @@
 
 namespace reindexer {
 
+class IndexingCondition;
 class RdxContext;
 class StringsHolder;
 struct NamespaceCacheConfigData;
@@ -80,11 +85,44 @@ public:
 
 	Index(const IndexDef& idef, PayloadType&& payloadType, FieldsSet&& fields);
 	Index& operator=(const Index&) = delete;
-	virtual ~Index() = default;
+	virtual ~Index();
 	virtual Variant Upsert(const Variant& key, IdType id, bool& clearCache) = 0;
 	virtual void Upsert(VariantArray& result, const VariantArray& keys, IdType id, bool& clearCache) = 0;
 	virtual void Delete(const Variant& key, IdType id, reindexer::MustExist mustExist, StringsHolder&, bool& clearCache) = 0;
 	virtual void Delete(const VariantArray& keys, IdType id, reindexer::MustExist mustExist, StringsHolder&, bool& clearCache) = 0;
+	// For indexes with indexing_condition: the caller evaluates the condition on the resulting item and passes the verdict,
+	// while the index stores the values independently and uses the verdict to control search membership.
+	// An existing row must already be placed according to the verdict: only Reconcile() changes its membership.
+	void Upsert(VariantArray& result, const VariantArray& keys, IdType id, MatchesCondition matches, bool& clearCache) {
+		if (!HasIndexingCondition()) {
+			assertrx_dbg(matches);
+			Upsert(result, keys, id, clearCache);
+			return;
+		}
+		upsertConditional(result, keys, id, matches, clearCache);
+	}
+	Variant Upsert(const Variant& key, IdType id, MatchesCondition matches, bool& clearCache) {
+		if (!HasIndexingCondition()) {
+			assertrx_dbg(matches);
+			return Upsert(key, id, clearCache);
+		}
+		VariantArray keys, result;
+		keys.emplace_back(key);
+		upsertConditional(result, keys, id, matches, clearCache);
+		return result.empty() ? Variant{} : result[0];
+	}
+	// Brings the row in line with the verdict when the index keys are unchanged, but the item could have crossed the condition.
+	// Returns true if the result holds new references for the payload
+	virtual bool Reconcile(VariantArray& /*result*/, const VariantArray& /*keys*/, IdType, MatchesCondition, StringsHolder&,
+						   bool& /*clearCache*/) {
+		assertrx(0);
+		std::abort();
+	}
+	// Composite version: also refreshes the stored key independently of search membership.
+	virtual void Reconcile(const Variant& /*key*/, IdType, MatchesCondition, StringsHolder&, bool& /*clearCache*/) {
+		assertrx(0);
+		std::abort();
+	}
 	virtual bool RefreshCompositeKey(const Variant& key, IdType id) noexcept = 0;
 	virtual void HashTablesStats(std::vector<char>& stats) const { stats.resize(0); }
 	virtual void ReserveHashTables(const std::vector<char>& /*stats*/) {}
@@ -124,6 +162,10 @@ public:
 
 	virtual size_t Size() const noexcept { return 0; }
 	virtual std::unique_ptr<Index> Clone(size_t newCapacity, IndexCloneKind kind) const = 0;
+	// Prepares new fulltext membership without changing the source index or the strings referenced by payloads.
+	virtual std::unique_ptr<Index> PrepareIndexingConditionUpdate(std::span<const MatchesCondition>) const { throw_as_assert; }
+	// Called only after all throwing DDL preparation has finished, immediately before installing the prepared index.
+	virtual void CommitIndexingConditionUpdate(Index& /*source*/) noexcept { assertrx(false); }
 	virtual bool IsOrdered() const noexcept { return false; }
 	virtual bool IsFulltext() const noexcept { return false; }
 	virtual bool IsUuid() const noexcept { return false; }
@@ -174,6 +216,13 @@ public:
 	}
 	virtual bool EnablePreselectBeforeFt() const { return false; }
 
+	[[nodiscard]] bool HasIndexingCondition() const noexcept { return static_cast<bool>(indexingCondition_); }
+	// MatchesCondition_True for indexes without indexing_condition
+	MatchesCondition EvaluateCondition(const ConstPayload& pl) const;
+	[[nodiscard]] const std::string& IndexingConditionStr() const& noexcept { return indexingConditionSource_; }
+	[[nodiscard]] const IndexingCondition* GetIndexingCondition() const noexcept { return indexingCondition_.get(); }
+	void SetIndexingCondition(IndexingCondition cond, std::string source);
+
 	PerfStatCounterMT& GetSelectPerfCounter() { return selectPerfCounter_; }
 	PerfStatCounterMT& GetCommitPerfCounter() { return commitPerfCounter_; }
 	PerfStatCounterMT& GetCleanPerfCounter() { return cleanPerfCounter_; }
@@ -196,6 +245,11 @@ public:
 
 protected:
 	Index(const Index& other, IndexCloneKind kind);
+
+	virtual void upsertConditional(VariantArray& /*result*/, const VariantArray& /*keys*/, IdType, MatchesCondition, bool& /*clearCache*/) {
+		assertrx(0);
+		std::abort();
+	}
 
 	// Index type. Can be one of enum IndexType
 	IndexType type_;
@@ -222,6 +276,8 @@ protected:
 	// Count of sorted indexes in namespace to reserve additional space in idsets
 	unsigned sortedIdxCount_ = 0;
 	bool isBuilt_{false};
+	std::unique_ptr<IndexingCondition> indexingCondition_;
+	std::string indexingConditionSource_;
 
 private:
 	template <typename S>

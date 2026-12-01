@@ -1,9 +1,9 @@
 #pragma once
 
-#include <exception>
 #include "core/type_consts.h"
 #include "estl/h_vector.h"
 #include "tools/assertrx.h"
+#include "tools/scope_guard.h"
 
 /// @namespace reindexer
 /// The base namespace
@@ -21,9 +21,15 @@ protected:
 	template <typename Formatter>
 	class [[nodiscard]] Guard {
 	public:
-		Guard(Formatter& f, IndentType indentT) noexcept : formatter_(f), indentType_(indentT) {}
+		Guard(Formatter& f, IndentType indentT) noexcept : formatter_(f), indentType_(indentT) {
+			assertrx_dbg(indentType_ == No || !formatter_.stackUnwinding_());
+		}
+		Guard(const Guard&) = delete;
+		Guard& operator=(const Guard&) = delete;
+
+		// NOLINTNEXTLINE(bugprone-unsafe-to-allow-exceptions) Finalization is skipped during stack unwinding.
 		~Guard() noexcept(false) {
-			if (std::uncaught_exceptions() == 0) {
+			if (indentType_ != No && !formatter_.stackUnwinding_()) {
 				switch (indentType_) {
 					case Block:
 						formatter_.endBlock();
@@ -73,6 +79,7 @@ protected:
 
 private:
 	h_vector<IndentType, 32> indents_;
+	StackUnwinding stackUnwinding_;
 };
 
 class [[nodiscard]] SingleLineSqlFormatter : private SqlFormatterBase {
@@ -123,6 +130,7 @@ class [[nodiscard]] PrettySqlFormatter : private SqlFormatterBase {
 		bool first_{true};
 		bool orStarted_{false};
 		const bool needEncloseOR_;
+		StackUnwinding stackUnwinding_;
 	};
 
 public:

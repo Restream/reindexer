@@ -173,7 +173,7 @@ void CGOCtxPoolApi::multiThreadTest(size_t threadsCount, MultiThreadTestMode mod
 	reindexer::mutex mtx;
 	std::atomic<uint32_t> awaitCount{0};
 	for (size_t i = 0; i < threadsCount; ++i) {
-		threads.emplace_back(std::thread([this, &pool, &cond, &mtx, &awaitCount, mode]() {
+		threads.emplace_back([this, &pool, &cond, &mtx, &awaitCount, mode]() {
 			static const size_t kCtxCount = kCtxPoolSize * 2;
 			std::vector<IRdxCancelContext*> ctxPtrs(kCtxCount);
 			reindexer::unique_lock lck(mtx);
@@ -204,7 +204,7 @@ void CGOCtxPoolApi::multiThreadTest(size_t threadsCount, MultiThreadTestMode mod
 					EXPECT_TRUE(pool->removeContext(i + 1));
 				}
 			}
-		}));
+		});
 	}
 
 	while (awaitCount.load(std::memory_order_relaxed) < threadsCount) {
@@ -255,7 +255,7 @@ TEST_F(CGOCtxPoolApi, ConcurrentCancel) {
 		reindexer::mutex mtx;
 		std::atomic<uint32_t> awaitCount{0};
 		for (size_t i = 0; i < kGetThreadsCount; ++i) {
-			threads.emplace_back(std::thread([i, &pool, &cond, &mtx, &awaitCount]() {
+			threads.emplace_back([i, &pool, &cond, &mtx, &awaitCount]() {
 				size_t threadID = i;
 				reindexer::unique_lock lck(mtx);
 				awaitCount.fetch_add(1, std::memory_order_relaxed);
@@ -274,11 +274,11 @@ TEST_F(CGOCtxPoolApi, ConcurrentCancel) {
 					}
 					EXPECT_TRUE(pool->removeContext(i + 1));
 				}
-			}));
+			});
 		}
 
 		for (size_t i = 0; i < kCancelThreadsCount; ++i) {
-			threads.emplace_back(std::thread([i, &pool, &cond, &mtx, &awaitCount]() {
+			threads.emplace_back([i, &pool, &cond, &mtx, &awaitCount]() {
 				size_t threadID = i;
 				reindexer::unique_lock lck(mtx);
 				awaitCount.fetch_add(1, std::memory_order_acq_rel);
@@ -290,7 +290,7 @@ TEST_F(CGOCtxPoolApi, ConcurrentCancel) {
 						std::this_thread::yield();
 					}
 				}
-			}));
+			});
 		}
 
 		while (awaitCount.load(std::memory_order_acquire) < kCancelThreadsCount + kGetThreadsCount) {
@@ -329,7 +329,7 @@ TEST_F(CGOCtxPoolApi, GeneralConcurrencyCheck) {
 		reindexer::mutex mtx;
 		std::atomic<uint32_t> awaitCount{0};
 		for (size_t i = 0; i < kGetThreadsCount; ++i) {
-			threads.emplace_back(std::thread([&pool, &cond, &mtx, &awaitCount]() {
+			threads.emplace_back([&pool, &cond, &mtx, &awaitCount]() {
 				reindexer::unique_lock lck(mtx);
 				awaitCount.fetch_add(1, std::memory_order_relaxed);
 				cond.wait(lck);
@@ -338,11 +338,11 @@ TEST_F(CGOCtxPoolApi, GeneralConcurrencyCheck) {
 				for (uint64_t i = 1; i <= kCtxCount; ++i) {
 					std::ignore = pool->getContext(i);
 				}
-			}));
+			});
 		}
 
 		for (size_t i = 0; i < kCancelThreadsCount; ++i) {
-			threads.emplace_back(std::thread([&pool, &cond, &mtx, &awaitCount]() {
+			threads.emplace_back([&pool, &cond, &mtx, &awaitCount]() {
 				reindexer::unique_lock lck(mtx);
 				awaitCount.fetch_add(1, std::memory_order_relaxed);
 				cond.wait(lck);
@@ -351,11 +351,11 @@ TEST_F(CGOCtxPoolApi, GeneralConcurrencyCheck) {
 				for (uint64_t i = 1; i <= kCtxCount; ++i) {
 					std::ignore = pool->cancelContext(i, CancelType::Explicit);
 				}
-			}));
+			});
 		}
 
 		for (size_t i = 0; i < kRemoveThreadsCount; ++i) {
-			threads.emplace_back(std::thread([&pool, &cond, &mtx, &awaitCount]() {
+			threads.emplace_back([&pool, &cond, &mtx, &awaitCount]() {
 				reindexer::unique_lock lck(mtx);
 				awaitCount.fetch_add(1, std::memory_order_relaxed);
 				cond.wait(lck);
@@ -364,7 +364,7 @@ TEST_F(CGOCtxPoolApi, GeneralConcurrencyCheck) {
 				for (uint64_t i = 1; i <= kCtxCount; ++i) {
 					std::ignore = pool->removeContext(i);
 				}
-			}));
+			});
 		}
 
 		while (awaitCount.load(std::memory_order_acquire) < kRemoveThreadsCount + kCancelThreadsCount + kGetThreadsCount) {

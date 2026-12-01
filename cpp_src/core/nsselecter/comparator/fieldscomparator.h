@@ -82,25 +82,6 @@ private:
 	bool compare(const LArr& lhs, const RArr& rhs) const;
 	bool compare(const PayloadValue& item, const Context&) const;
 	void validateTypes(KeyValueType lType, KeyValueType rType) const;
-	inline static bool compareTypes(KeyValueType lType, KeyValueType rType) noexcept {
-		if (lType.IsSame(rType)) {
-			return true;
-		}
-		return lType.EvaluateOneOf(
-			[&](concepts::OneOf<KeyValueType::Int, KeyValueType::Int64, KeyValueType::Double, KeyValueType::Float> auto) noexcept {
-				return rType.EvaluateOneOf(
-					[](concepts::OneOf<KeyValueType::Int, KeyValueType::Int64, KeyValueType::Double, KeyValueType::Float> auto) noexcept {
-						return true;
-					},
-					[](concepts::OneOf<KeyValueType::Bool, KeyValueType::String, KeyValueType::Null, KeyValueType::Undefined,
-									   KeyValueType::Composite, KeyValueType::Tuple, KeyValueType::Uuid,
-									   KeyValueType::FloatVector> auto) noexcept { return false; });
-			},
-			[](concepts::OneOf<KeyValueType::Bool, KeyValueType::String, KeyValueType::Null, KeyValueType::Undefined,
-							   KeyValueType::Composite, KeyValueType::Tuple, KeyValueType::Uuid, KeyValueType::FloatVector> auto) noexcept {
-				return false;
-			});
-	}
 
 	std::string name_;
 	int totalCalls_{0};

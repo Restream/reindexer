@@ -79,6 +79,15 @@ int64_t ConvertTime(int64_t t, TimeUnit from, TimeUnit to) {
 	return fromNanoseconds(to, nanoseconds);
 }
 
+NowTimes MakeNowTimes(int64_t nowNsec) {
+	NowTimes nowTimes;
+	nowTimes[static_cast<size_t>(TimeUnit::sec)] = ConvertTime(nowNsec, TimeUnit::nsec, TimeUnit::sec);
+	nowTimes[static_cast<size_t>(TimeUnit::msec)] = ConvertTime(nowNsec, TimeUnit::nsec, TimeUnit::msec);
+	nowTimes[static_cast<size_t>(TimeUnit::usec)] = ConvertTime(nowNsec, TimeUnit::nsec, TimeUnit::usec);
+	nowTimes[static_cast<size_t>(TimeUnit::nsec)] = nowNsec;
+	return nowTimes;
+}
+
 int64_t getTimeNow(TimeUnit unit) {
 	const auto tm = system_clock_w::now();
 	const auto duration = tm.time_since_epoch();

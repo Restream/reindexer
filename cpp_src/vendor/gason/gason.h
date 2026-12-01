@@ -307,6 +307,16 @@ enum JsonErrno {
 
 const char* jsonStrError(int err) noexcept;
 
+// Error of JsonParser::Parse with the parser's status
+class ParseException : public Exception {
+public:
+	ParseException(const std::string& what, JsonErrno code) : Exception(what), code_(code) {}
+	JsonErrno Code() const noexcept { return code_; }
+
+private:
+	JsonErrno code_;
+};
+
 class JsonAllocator {
 	struct Zone {
 		Zone* next;
@@ -337,7 +347,9 @@ bool isHomogeneousArray(const JsonValue& v) noexcept;
 class JsonParser {
 public:
 	JsonParser(LargeStringStorageT* strings = nullptr) : largeStrings_(strings ? strings : &internalLargeStrings_) {}
-	// Inplace parse. Buffer pointed by str will be changed
+	// Inplace parse. Buffer pointed by str will be changed.
+	// With non-null 'length', parses one value and returns its length, leaving trailing data unchecked.
+	// Otherwise, only whitespace and NUL bytes may follow the value.
 	JsonNode Parse(std::span<char> str, size_t* length = nullptr) &;
 	// Copy str. Buffer pointed by str will be copied
 	JsonNode Parse(std::string_view str, size_t* length = nullptr) &;

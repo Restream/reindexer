@@ -56,7 +56,7 @@ void OptimizeFunctionEntries(const Q& query, std::optional<Q>& queryCopy, functi
 
 	ConstQueryImpl queryImpl = Impl(query);
 	for (const auto& ue : queryImpl.UpdateFields()) {
-		if (ue.IsExpression()) {
+		if (ue.Expression() && ue.Expression()->UsesNow()) {
 			if (!nowCalledOnce) {
 				precomputedValues.Put(functions::Now(TimeUnit::nsec));
 				nowCalledOnce = true;
@@ -69,7 +69,9 @@ void OptimizeFunctionEntries(const Q& query, std::optional<Q>& queryCopy, functi
 			i,
 			Skip<QueryEntriesBracket, QueryEntry, BetweenFieldsQueryEntry, JoinQueryEntry, AlwaysTrue, AlwaysFalse, SubQueryEntry,
 				 SubQueryFieldEntry, MultiDistinctQueryEntry, KnnQueryEntry>{},
-			[&](const QueryArithmeticEntry& qe) noexcept { arithmeticUsesNow |= qe.UsesNow(); },
+			[&](const concepts::OneOf<QueryArithmeticEntry, SubQueryArithmeticEntry> auto& qe) noexcept {
+				arithmeticUsesNow |= qe.UsesNow();
+			},
 			[&](const QueryFunctionEntry& qe) {
 				std::visit(overloaded{[&](const functions::Now& now) {
 										  if (auto v = computeNowOnce(now); v.has_value()) {
@@ -108,12 +110,12 @@ void OptimizeFunctionEntries(const Q& query, std::optional<Q>& queryCopy, functi
 		}
 		QueryImpl queryCopyImpl = Impl(*queryCopy);
 		for (auto& [i, entry] : optimizedEntries) {
-			size_t inserted = std::visit(
+			const size_t inserted = std::visit(
 				overloaded{[&](QueryEntry& qe) { return queryCopyImpl.template ReplaceQueryEntry<QueryEntry>(i, std::move(qe)); },
 						   [&](SubQueryEntry& sqe) { return queryCopyImpl.template ReplaceQueryEntry<SubQueryEntry>(i, std::move(sqe)); }},
 				entry);
 			if (inserted != 1) {
-				throw Error(errLogic, "Failed to optimize QueryFunctionEntry: wrong number of inserted entries {}", inserted);
+				throw Error(errLogic, "Failed to optimize query entry: wrong number of inserted entries {}", inserted);
 			}
 		}
 	}

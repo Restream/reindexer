@@ -716,6 +716,35 @@ void QueriesApi::CheckStandardQueries(SortOrder sortOrder, const std::string& so
 		TEST_COUT << "AGE: " << randomAge << "; GENRE: " << randomGenre << "; GENRE RANGE: [" << randomGenreLower << ", "
 				  << randomGenreUpper << ']' << std::endl;
 
+		// NOT of an empty ALLSET is true and has to stay the left side of the following OR.
+		// Otherwise the OR has no left operand, or the query silently keeps only the right condition.
+		const VariantArray emptyAllSet;
+		ExecuteAndVerify(TestQuery(default_namespace)
+							 .Distinct(distinct)
+							 .Not()
+							 .Where(kFieldNamePackages, CondAllSet, emptyAllSet)
+							 .Or()
+							 .Where(kFieldNameId, CondEq, rand() % 1000));
+		ExecuteAndVerify(TestQuery(default_namespace)
+							 .Distinct(distinct)
+							 .Not()
+							 .Where(kFieldNamePackages, CondAllSet, emptyAllSet)
+							 .Or()
+							 .Where(kFieldNameRate, CondLt, 0.5));
+		ExecuteAndVerify(TestQuery(default_namespace)
+							 .Distinct(distinct)
+							 .Not()
+							 .Where(kFieldNamePackages, CondAllSet, emptyAllSet)
+							 .Or()
+							 .InnerJoin(Query(joinNs), kFieldNameId, CondEq, kFieldNameId));
+		ExecuteAndVerify(TestQuery(default_namespace)
+							 .Distinct(distinct)
+							 .Where(kFieldNameYear, CondGt, 2000)
+							 .Not()
+							 .Where(kFieldNamePackages, CondAllSet, emptyAllSet)
+							 .Or()
+							 .Where(kFieldNameRate, CondLt, 0.5));
+
 		ExecuteAndVerify(TestQuery(default_namespace).Distinct(distinct).Sort(sortIdx, sortOrder).Limit(1));
 		ExecuteAndVerify(
 			TestQuery(default_namespace).Distinct(distinct).Where(kFieldNameGenre, CondEq, randomGenre).Sort(sortIdx, sortOrder));

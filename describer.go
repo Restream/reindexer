@@ -107,8 +107,10 @@ type EmbedderInfo struct {
 	Status EmbedderStatus `json:"status"`
 }
 
-// TextIndexStats fulltext-specific dictionary, typo and virtual document statistics from '#memstats'
+// TextIndexStats fulltext-specific item, dictionary, typo and virtual document statistics from '#memstats'
 type TextIndexStats struct {
+	// Number of items represented in the fulltext index, counting identical texts separately
+	IndexedItemsCount int64 `json:"indexed_items_count"`
 	// Number of live virtual documents currently stored in the fulltext index
 	TotalVdocs int64 `json:"total_vdocs"`
 	// Number of removed virtual-document slots waiting for reuse
@@ -158,7 +160,8 @@ type TextIndexMemoryStats struct {
 	PendingVdocsSize int64 `json:"pending_vdocs_size"`
 	// Estimated deduplication set key bytes; excludes hash table overhead.
 	VdocSetSize int64 `json:"vdoc_set_size"`
-	// Accounted term boosts, synonym and variant helpers, stemmer language strings and field word-count sums.
+	// Accounted term boosts, synonym and variant helpers, stemmer language strings, field word-count sums
+	// and containers holding strings of documents excluded by indexing_condition. Excludes the strings themselves.
 	AuxiliarySize int64 `json:"auxiliary_size"`
 }
 
@@ -238,10 +241,13 @@ type NamespaceMemStat struct {
 		UpdatedUnixNano int64 `json:"updated_unix_nano"`
 		// Cluster info
 		ClusterizationStatus struct {
-			// Current leader server ID (for RAFT-cluster only)
+			// LeaderID identifies the async or RAFT leader of a replica namespace.
 			LeaderID int `json:"leader_id"`
 			// Current role in cluster: cluster_replica, simple_replica or none
 			Role string `json:"role"`
+			// IsPrimary is false on a RAFT member when an external async source owns this namespace. Clients can only
+			// read the namespace, including on the secondary leader.
+			IsPrimary bool `json:"is_primary"`
 		} `json:"clusterization_status"`
 	} `json:"replication,omitempty"`
 	// Indexes memory statistic
@@ -276,7 +282,7 @@ type NamespaceMemStat struct {
 		TrackedUpdatesOverflow int64 `json:"tracked_updates_overflow"`
 		// Shows whether KNN/fulltext indexing structure is fully built. If this field is nil, index does not require any specific build steps
 		IsBuilt *bool `json:"is_built,omitempty"`
-		// Fulltext-specific dictionary, typo and virtual document statistics. Present only for text indexes
+		// Fulltext-specific item, dictionary, typo and virtual document statistics. Present only for text indexes
 		TextIndexStats *TextIndexStats `json:"text_index_stats,omitempty"`
 		// Shows whether HNSW-index quantized. If this field is nil, index does not support quantization
 		IsQuantized *bool `json:"is_quantized,omitempty"`
@@ -338,7 +344,7 @@ type PerfStat struct {
 	// Maximum latency value
 	MaxLatencyUs int64 `json:"max_latency_us"`
 	// Standard deviation of latency values
-	LatencyStddev int64 `json:"latency_stddev"`
+	LatencyStddev float64 `json:"latency_stddev"`
 }
 
 // TxPerfStat is information about transactions performance statistics
@@ -533,6 +539,14 @@ type ReplicationSyncStat struct {
 	MaxTimeUs int64 `json:"max_time_us"`
 }
 
+// ReplicationError is the error of the replication statistic
+type ReplicationError struct {
+	// Error code. 0 - no error
+	Code int `json:"code"`
+	// Error message
+	Message string `json:"message"`
+}
+
 // ReplicationStat replication statistic
 type ReplicationStat struct {
 	// Replication type: either "async" or "cluster"
@@ -550,16 +564,23 @@ type ReplicationStat struct {
 		// Total initial sync time
 		TotalTimeUs int64 `json:"total_time_us"`
 	} `json:"initial_sync"`
+	// Number of the online updates' drops on the updates queue overflow. The nodes are resynchronized after the drop
+	UpdateDrops int64 `json:"update_drops"`
 	// Count of online updates, awaiting replication
 	PendingUpdatesCount int64 `json:"pending_updates_count"`
 	// Total allocated online updates count (including those, which already were replicated, but was not deallocated yet)
 	AllocatedUpdatesCount int64 `json:"allocated_updates_count"`
 	// Total allocated online updates size in bytes
 	AllocatedUpdatesSize int64 `json:"allocated_updates_size"`
-	// Info about each node
+	// Replication log level: "none", "error", "warning", "info", "trace"
+	LogLevel string `json:"log_level"`
+	// ReplicationNodeStat lists outgoing targets in async statistics and RAFT members in cluster statistics.
 	ReplicationNodeStat []struct {
-		// Node's DSN
+		// The node's DSN. For a target RAFT cluster, this is the DSN of its current leader. The field is empty
+		// until the source validates that leader.
 		DSN string `json:"dsn"`
+		// DSNs of all members of the target RAFT cluster. Present only for cluster targets in async statistics.
+		DSNs []string `json:"dsns,omitempty"`
 		// Node's server ID
 		ServerID int `json:"server_id"`
 		// Online updates, awaiting replication to this node
@@ -568,12 +589,33 @@ type ReplicationStat struct {
 		Status string `json:"status"`
 		// Replication role: "none", "follower", "leader", "candidate"
 		Role string `json:"role"`
-		// Node's sync state: "none", "syncing", "awaiting_resync", "online_replication", "initial_leader_sync"
+		// Node's sync state:
+		// "none" - unknown;
+		// "syncing" - namespaces are being synchronized (WAL or force sync);
+		// "awaiting_resync" - the next synchronization attempt is awaited (before the first one or after an error);
+		// "online_replication" - namespaces are synchronized, updates are replicated online;
+		// "initial_leader_sync" - RAFT leader synchronizes its namespaces with the cluster after the elections;
+		// "suspended" - this node has paused outgoing replication to the target (for example, after losing RAFT leadership)
 		SyncState string `json:"sync_state"`
-		// Shows synchronization state for raft-cluster node (false if node is outdated)
+		// True when this RAFT member is synchronized with the cluster.
 		IsSynchronized bool `json:"is_synchronized"`
-		// Number of namespaces in initial synchronization queue
+		// Number of namespaces still waiting for synchronization to finish on this node.
 		QueuedNamespaceSyncs int64 `json:"queued_namespace_syncs"`
+		// Last replication error of the node
+		LastError ReplicationError `json:"last_error"`
+		// Namespaces, which are configured for this node
+		Namespaces []string `json:"namespaces"`
+		// AsyncReplicationConfig reports the shared async configuration status of a RAFT member in cluster
+		// statistics. The leader refreshes follower entries when it sends the configuration.
+		AsyncReplicationConfig *struct {
+			// SourceID identifies the configuration supplied by apply_async_replication_config. A value of -1 means the
+			// member has no configuration source from an action. A nil pointer means the leader has no confirmed source
+			// ID for that member.
+			SourceID *int64 `json:"source_id,omitempty"`
+			// ApplyError reports errors sending or applying the shared configuration on a follower. For the leader, it
+			// reports an error applying the latest configuration after an election.
+			ApplyError ReplicationError `json:"apply_error"`
+		} `json:"async_replication_config,omitempty"`
 	} `json:"nodes"`
 }
 
@@ -582,6 +624,7 @@ type ReplicationStat struct {
 type QueryPerfStat struct {
 	Query string `json:"query"`
 	PerfStat
+	LongestQuery string `json:"longest_query"`
 }
 
 // DBConfigItem is structure stored in system '#config` namespace
@@ -734,18 +777,21 @@ type DBNamespacesConfig struct {
 
 // DBAsyncReplicationNode
 type DBAsyncReplicationNode struct {
-	// Node's DSN. It must to have cproto format (e.g. 'cproto://<ip>:<port>/<db>')
-	DSN string `json:"dsn"`
+	// DSN of a single target node. Set exactly one of DSN and DSNs. Both accept cproto:// and cprotos://.
+	DSN string `json:"dsn,omitempty"`
+	// One DSN per member of the target RAFT cluster (at least three in total).
+	DSNs []string `json:"dsns,omitempty"`
 	// List of namespaces to replicate on this specific node. If nil, list from main replication config will be used
 	Namespaces []string `json:"namespaces"`
 }
 
-// DBAsyncReplicationConfig is part of reindexer configuration contains async replication options
+// DBAsyncReplicationConfig configures outgoing asynchronous replication. In a multi-node RAFT cluster,
+// the leader distributes all settings except Role.
 type DBAsyncReplicationConfig struct {
-	// Replication role. One of: none, leader, follower
+	// Role is local to the node. When the async replicator starts, "leader" clears the replica role of local
+	// namespaces outside the RAFT configuration. With "none" or "follower", the namespaces keep their roles.
+	// All three settings allow outgoing replication. An empty Nodes list stops it.
 	Role string `json:"role"`
-	// Replication mode for mixed 'sync cluster + async replication' configs. One of: default, from_sync_leader
-	ReplicationMode string `json:"replication_mode,omitempty"`
 	// force resync on logic error conditions
 	ForceSyncOnLogicError bool `json:"force_sync_on_logic_error,omitempty"`
 	// force resync on wrong data hash conditions
@@ -765,32 +811,36 @@ type DBAsyncReplicationConfig struct {
 	// Delay between write operation and replication. Larger values here will leader to higher replication latency and buffering,"
 	// but also will provide more effective network batching and CPU utilization
 	OnlineUpdatesDelayMSec int `json:"online_updates_delay_msec,omitempty"`
-	// Replication log level on replicator's startup. Possible values: none, error, warning, info, trace ('info' is default)
+	// LogLevel sets the startup log level for async replication. Values are "none", "error", "warning", "info"
+	// and "trace".
 	LogLevel string `json:"log_level,omitempty"`
-	// List of namespaces for replication. If empty, all namespaces. All replicated namespaces will become read only for slave
+	// Namespaces is the default list for targets without their own namespace list. An empty list selects all user namespaces.
 	Namespaces []string `json:"namespaces"`
 	// Replication token of the current node that it sends to the follower for verification
 	SelfReplicationToken string `json:"self_replication_token,omitempty"`
-	// Reconnect interval after replication error (ms)
+	// RetrySyncInterval is the delay in milliseconds before retrying a failed synchronization (default 20000).
 	RetrySyncInterval int `json:"retry_sync_interval_msec,omitempty"`
-	// List of follower-nodes for async replication
+	// Nodes lists single-node and RAFT cluster targets. In a multi-node RAFT cluster, only the elected leader
+	// sends updates. It must complete its initial RAFT sync first.
 	Nodes []DBAsyncReplicationNode `json:"nodes"`
 }
 
 type AdmissibleToken struct {
 	// Admissible token
 	Token string `json:"token"`
-	// Namespaces which can only be replicated by a leader with the same token
+	// Namespaces lists the namespaces for which an async source must present this token.
+	// Use "*" to set the default for namespaces without an explicit rule.
 	Namespaces []string `json:"namespaces,omitempty"`
 }
 
-// DBReplicationConfig is part of reindexer configuration contains general node settings for replication
+// DBReplicationConfig holds node settings shared by asynchronous and RAFT replication.
 type DBReplicationConfig struct {
-	// Server ID - must be unique for each node (available values: 0-999)
+	// Node ID for replication (0-999). Prefer distinct IDs across the setup. IDs must be unique within each RAFT cluster.
 	ServerID int `json:"server_id"`
-	// Cluster ID - must be same for client and for master
+	// All nodes connected by asynchronous or RAFT replication must use the same cluster ID.
 	ClusterID int `json:"cluster_id"`
-	//  Lists of namespaces with their admissible tokens
+	// AdmissibleTokens lists the tokens accepted from async sources for each namespace.
+	// On a target RAFT cluster, configure the same rules on every member. Internal RAFT replication bypasses this check.
 	AdmissibleTokens []AdmissibleToken `json:"admissible_replication_tokens,omitempty"`
 }
 

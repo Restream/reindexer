@@ -5,7 +5,6 @@
 #include "core/formatters/tokenizer_range.h"
 #include "core/item_tree/data_extractor.h"
 #include "core/namespace/namespaceimpl.h"
-#include "core/payload/payloadiface.h"
 #include "estl/tokenizer.h"
 #include "tools/frozen_str_tools.h"
 #include "tools/jsontools.h"
@@ -49,12 +48,6 @@ FunctionVariant Function::FromSQL(std::string_view name, Tokenizer& tokenizer) {
 		default:
 			throw Error(errParseSQL, "Function '{}' is not supported", name);
 	}
-}
-
-FunctionVariant Function::FromExpression(std::string_view expr) {
-	Tokenizer tokenizer{expr};
-	auto name{tokenizer.NextToken()};
-	return FromSQL(name.Text(), tokenizer);
 }
 
 FunctionVariant Function::FromJSON(const gason::JsonNode& node) {
@@ -127,7 +120,7 @@ std::string Function::ToString() const {
 		if (i) {
 			ser << ',';
 		}
-		ser << FieldNames()[i];
+		PrintFieldName(ser, FieldNames()[i]);
 	}
 	ser << ')';
 	return std::string{ser.Slice()};
@@ -135,7 +128,7 @@ std::string Function::ToString() const {
 
 FlatArrayLen FlatArrayLen::FromSQL(Tokenizer& tokenizer) {
 	auto tok = tokenizer.NextToken();
-	if (tok.Text() != "(") {
+	if (!isSymbol(tok, "(")) {
 		const auto range = tokenizer.Where(tok);
 		throw SqlParserError(range, "Expected '(' after function  name, but found '{}', {}", tok.Text(), range);
 	}
@@ -146,7 +139,7 @@ FlatArrayLen FlatArrayLen::FromSQL(Tokenizer& tokenizer) {
 	}
 	std::string field{tok.Text()};
 	tok = tokenizer.NextToken();
-	if (tok.Text() != ")") {
+	if (!isSymbol(tok, ")")) {
 		const auto range = tokenizer.Where(tok);
 		throw SqlParserError(range, "Expected ')' in function call, but found '{}', {}", tok.Text(), range);
 	}
@@ -171,36 +164,25 @@ size_t FlatArrayLen::Evaluate(const IItemValuesExtractor& de, const PayloadType&
 	return de.GetFieldSize(fieldName);
 }
 
-bool FlatArrayLen::Compare(CondType condition, const h_vector<int, 1>& expectedSize, size_t fieldSize) const {
-	const int size{static_cast<int>(fieldSize)};
+void FlatArrayLen::VerifyCondition(CondType condition) {
 	switch (condition) {
 		case CondGt:
-			return (expectedSize.size() == 1 && size > expectedSize[0]);
 		case CondGe:
-			return (expectedSize.size() == 1 && size >= expectedSize[0]);
 		case CondLt:
-			return (expectedSize.size() == 1 && size < expectedSize[0]);
 		case CondLe:
-			return (expectedSize.size() == 1 && size <= expectedSize[0]);
 		case CondRange:
-			return (expectedSize.size() == 2 && size >= expectedSize[0] && size <= expectedSize[1]);
 		case CondSet:
 		case CondEq:
-			for (const auto& s : expectedSize) {
-				if (size == s) {
-					return true;
-				}
-			}
-			return false;
+			return;
 		case CondAny:
 		case CondEmpty:
 		case CondLike:
 		case CondDWithin:
 		case CondKnn:
 		case CondAllSet:
-			throw Error(errQueryExec, "Condition {} is not supported by flat_array_len()", CondTypeToStrShort(condition));
+			break;
 	}
-	return false;
+	throw Error(errQueryExec, "Condition {} is not supported by flat_array_len()", CondTypeToStrShort(condition));
 }
 
 Now::Now(ParsedFunction&& parsedFunction) : Function(FunctionNow) {
@@ -216,7 +198,7 @@ Now::Now(ParsedFunction&& parsedFunction) : Function(FunctionNow) {
 Now Now::FromSQL(Tokenizer& tokenizer) {
 	std::string timeUnit;
 	auto tok = tokenizer.NextToken();
-	if (tok.Text() != "(") {
+	if (!isSymbol(tok, "(")) {
 		const auto range = tokenizer.Where(tok);
 		throw SqlParserError(range, "Expected '(' after function  name, but found '{}', {}", tok.Text(), range);
 	}
@@ -225,7 +207,7 @@ Now Now::FromSQL(Tokenizer& tokenizer) {
 		timeUnit = tok.Text();
 		tok = tokenizer.NextToken();
 	}
-	if (tok.Text() != ")") {
+	if (!isSymbol(tok, ")")) {
 		const auto range = tokenizer.Where(tok);
 		throw SqlParserError(range, "Expected ')' in function call, but found '{}', {}", tok.Text(), range);
 	}
@@ -254,10 +236,9 @@ Serial::Serial(ParsedFunction&& parsedFunction) : Serial(std::move(parsedFunctio
 
 template <typename UpdatesContainer>
 int64_t Serial::Evaluate(NamespaceImpl& ns, UpdatesContainer& replUpdates, const NsContext& ctx) const {
-	int indexField{0};
 	std::string_view fieldName{comparisonField_};
-	if (ns.tryGetIndexByNameOrJsonPath(comparisonField_, indexField)) {
-		fieldName = ns.indexes()[indexField]->Name();
+	if (const auto indexField = ns.tryGetIndexByNameOrJsonPath(comparisonField_)) {
+		fieldName = ns.indexes()[*indexField]->Name();
 	}
 	return ns.GetSerial(fieldName, comparisonField_, replUpdates, ctx);
 }

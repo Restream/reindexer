@@ -1,5 +1,6 @@
 #pragma once
 
+#include <concepts>
 #include <variant>
 #include "core/namespace/namespace.h"
 #include "core/namespace/namespaceimpl.h"
@@ -298,9 +299,9 @@ private:
 	template <typename LockerT>
 	static bool selectSubQuery(ConstQueryImpl subQuery, ConstQueryImpl mainQuery, LockerT&, FtFunctionsHolder&,
 							   std::vector<SubQueryExplain>&, const RdxContext&);
-	template <typename LockerT>
+	template <typename LockerT, std::invocable<> MakeExplainFieldOrKeys>
 	static VariantArray selectSubQuery(ConstQueryImpl subQuery, ConstQueryImpl mainQuery, LockerT&, LocalQueryResults&, FtFunctionsHolder&,
-									   std::variant<std::string, size_t> fieldOrKeys, std::vector<SubQueryExplain>&, const RdxContext&);
+									   MakeExplainFieldOrKeys&& explainFieldOrKeys, std::vector<SubQueryExplain>&, const RdxContext&);
 
 	template <typename LockerType>
 	static void preselectSubQueriesMain(ConstQueryImpl q, std::optional<Query>& queryCopy, LockerType& locks, FtFunctionsHolder& func,
@@ -327,16 +328,17 @@ private:
 		bool inForced = false;
 		ptrdiff_t forcedPos = 0;
 	};
+	struct MergedFieldMetadata;
 	// Sparse indexes have no payload field: their values live at the index JSON path.
 	// Composite indexes are compared as their constituent fields, in index order.
-	static h_vector<VariantArray, 1> mergedFieldValues(const NamespaceImpl& ns, int index, std::string_view column, const PayloadValue& pv);
+	static h_vector<VariantArray, 1> mergedFieldValues(const MergedFieldMetadata&, const PayloadValue&);
 	// Match forced values the same way as NsSelecter::applyForcedSortImpl, using this namespace's index.
-	static void markMergedForced(MergedSortColumn& key, const NamespaceImpl& ns, int index, const PayloadValue& pv,
+	static void markMergedForced(MergedSortColumn& key, const MergedFieldMetadata& metadata, const PayloadValue& pv,
 								 const VariantArray& forcedSort);
 	// Equal columns fall through to nsid. Its order follows the first entry, the same way a single namespace breaks ties by id.
 	static bool mergedSortLess(std::span<const MergedSortColumn> lhs, std::span<const MergedSortColumn> rhs,
 							   std::span<const MergedSortColumn> collateRow, bool useForced, uint16_t lhsNs, uint16_t rhsNs);
-	static void sortMergedItems(ItemRefVector& items, std::span<NamespaceImpl* const> namespaces,
+	static void sortMergedItems(ItemRefVector& items, std::span<NamespaceImpl* const> namespaces, std::span<const size_t> rowsPerNs,
 								std::span<const SortExpressions> parsedSort, const SortingEntries& entries, const VariantArray& forcedSort,
 								std::span<const joins::ItemsProcessors> joinProcs, const joins::Results& joined);
 	// Sum, count and count_cached were accumulated before duplicate rows were removed.

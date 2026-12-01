@@ -16,17 +16,13 @@ namespace migrations {
  * @brief Migrating NS items while altering PKs.
  *
  * Provides its own crash-recovery mechanism:
- *  - new canonical records are written synchronously, so a crash right after the call returns cannot lose the item
- *    outright - except for the known residual case, where the storage already had a pending flush error and the
- *    synchronous write silently degraded into an async one;
- *  - the migration status only turns into 'completed' once every write and the following cleanup scan have actually
- *    succeeded; a crash or a failure anywhere along the way leaves it marked as incomplete, so the next
- *    NamespaceImpl::LoadFromStorage() retries the recovery;
+ *  - the incomplete marker is written with Sync before any item rewrite; a failure aborts the migration;
+ *  - rewrites and removals are flushed before the completed marker is synchronously committed. Errors leave
+ *    the migration incomplete, so NamespaceImpl::LoadFromStorage() can retry the recovery;
  *  - the cleanup only removes a stale key once its replacement under the new PK is confirmed present in the storage -
  *    a failed write of the new canonical key never takes the matching old key down with it too;
  *  - while the migration is marked incomplete, every further PK-affecting Add/Update/Drop is rejected (see
- *    HasIncompleteMigration() - a direct storage read every time, nothing is cached) until a restart completes the
- *    recovery.
+ *    HasIncompleteMigration(), which checks storage and pending write failures) until recovery completes.
  */
 class [[nodiscard]] PKMigrationService {
 public:
@@ -46,8 +42,8 @@ public:
 	void RemoveItemsWithObsoletePK() noexcept;
 
 	/**
-	 * @brief True, if the persisted migration status for this namespace is not 'completed'. Always a direct storage
-	 * read - see the class comment for why nothing is cached.
+	 * @brief True if the migration is incomplete or its status cannot be read. A failed pending durable write is
+	 * treated as an error, never as a successfully persisted status.
 	 */
 	bool HasIncompleteMigration() noexcept;
 
@@ -59,7 +55,7 @@ private:
 	 */
 	bool migrateItem(size_t rowId, const FieldsSet& newPk, WrSerializer& pkBuf, WrSerializer& itemBuf) noexcept;
 
-	void writeStatus(MigrationStatus status) noexcept;
+	void writeStatus(MigrationStatus status);
 
 	/**
 	 * Iterates over every storage item, decoding only its 'pk' fields (see ItemImpl::FromCJSON()'s pkOnly).
@@ -84,7 +80,6 @@ private:
 	reindexer::Error readStatus(MigrationStatus& status) noexcept;
 
 	NamespaceImpl& nsImpl_;
-	uint64_t version_ = 0;
 };
 
 }  // namespace migrations

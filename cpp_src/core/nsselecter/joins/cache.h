@@ -14,9 +14,10 @@ struct [[nodiscard]] CacheKey {
 	CacheKey(const CacheKey& other) = default;
 	CacheKey& operator=(CacheKey&& other) = default;
 	CacheKey& operator=(const CacheKey& other) = delete;
-	void SetData(ConstQueryImpl q) {
+	void SetData(ConstQueryImpl q, bool mayUsePreselectedValues) {
 		WrSerializer ser;
 		q.Serialize(ser, SkipMergeQueries, QueryFormatV2);
+		ser.PutBool(mayUsePreselectedValues);
 		buf_.reserve(buf_.size() + ser.Len());
 		buf_.insert(buf_.end(), ser.Buf(), ser.Buf() + ser.Len());
 	}

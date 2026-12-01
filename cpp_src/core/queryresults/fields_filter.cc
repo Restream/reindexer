@@ -1,7 +1,6 @@
 #include "fields_filter.h"
 #include <sstream>
-#include "core/index/index.h"
-#include "core/namespace/namespaceimpl.h"
+#include "core/namespace/namespace_metadata_view.h"
 #include "core/payload/payloadtype.h"
 #include "core/query/fields_names_filter.h"
 #include "estl/h_vector.h"
@@ -27,32 +26,34 @@ const std::shared_ptr<const FieldsFilter>& FieldsFilter::EmptyPtr() noexcept {
 	return empty;
 }
 
-std::shared_ptr<const FieldsFilter> FieldsFilter::Create(const FieldsNamesFilter& filter, const NamespaceImpl& ns) {
+std::shared_ptr<const FieldsFilter> FieldsFilter::Create(const FieldsNamesFilter& filter, const NamespaceMetadataView& metadata) {
 	if (filter.OnlyAllRegularFields()) {
 		return EmptyPtr();
 	} else if (filter.AllRegularFields() && filter.AllVectorFields()) {
 		return AllFieldsPtr();
 	} else {
-		return std::make_shared<FieldsFilter>(filter, ns);
+		return std::make_shared<FieldsFilter>(filter, metadata);
 	}
 }
 
-FieldsFilter::FieldsFilter(const FieldsNamesFilter& filter, const NamespaceImpl& ns)
+FieldsFilter::FieldsFilter(const FieldsNamesFilter& filter, const NamespaceMetadataView& metadata)
 	: FieldsFilter{filter.AllRegularFields(), filter.AllVectorFields()} {
 	if (!filter.AllRegularFields() || !filter.AllVectorFields()) {
-		fill(filter.Fields(), ns);
+		fill(filter.Fields(), metadata);
 	}
 }
 
 template <concepts::ConvertibleToString Str>
-FieldsFilter::FieldsFilter(const Str& field, const NamespaceImpl& ns) : FieldsFilter{false, false} {
-	add(field, ns);
+FieldsFilter::FieldsFilter(const Str& field, const NamespaceMetadataView& metadata) : FieldsFilter{false, false} {
+	add(field, metadata);
 }
-template FieldsFilter::FieldsFilter(const std::string_view&, const NamespaceImpl&);
+template FieldsFilter::FieldsFilter(const std::string_view&, const NamespaceMetadataView&);
 
-FieldsFilter::FieldsFilter(std::span<const std::string> fields, const NamespaceImpl& ns) : FieldsFilter{false, false} { fill(fields, ns); }
+FieldsFilter::FieldsFilter(std::span<const std::string> fields, const NamespaceMetadataView& metadata) : FieldsFilter{false, false} {
+	fill(fields, metadata);
+}
 
-FieldsFilter FieldsFilter::FromFieldsSet(const FieldsSet& fields, const PayloadType& pt, const NamespaceImpl& ns) {
+FieldsFilter FieldsFilter::FromFieldsSet(const FieldsSet& fields, const PayloadType& pt, const NamespaceMetadataView& metadata) {
 	h_vector<std::string, 4> jsonPaths;
 	for (int f : fields) {
 		if (f >= 0 && f < pt.NumFields()) {
@@ -64,29 +65,28 @@ FieldsFilter FieldsFilter::FromFieldsSet(const FieldsSet& fields, const PayloadT
 		jsonPaths.emplace_back(fields.getJsonPath(i));
 	}
 	assertrx_throw(!jsonPaths.empty());
-	return FieldsFilter{jsonPaths, ns};
+	return FieldsFilter{jsonPaths, metadata};
 }
 
 template <concepts::ConvertibleToString Str>
-void FieldsFilter::add(const Str& field, const NamespaceImpl& ns) {
-	int idx = IndexValueType::NotSet;
-	const auto foundIdx = ns.tryGetIndexByJsonPath(field, idx);
-	if (foundIdx) {
-		if (ns.indexes()[idx]->IsFloatVector()) {
+void FieldsFilter::add(const Str& field, const NamespaceMetadataView& metadata) {
+	if (const auto indexPos = metadata.TryGetIndexPosByJsonPath(field)) {
+		const int idx = *indexPos;
+		if (metadata.IsFloatVectorIndex(idx)) {
 			if (!allVectorFields_) {
 				vectorFields_.push_back(idx);
-				const auto& jsonPaths = ns.payloadType()->Field(idx).JsonPaths();
+				const auto& jsonPaths = metadata.GetPayloadType().Field(idx).JsonPaths();
 				assertrx(jsonPaths.size() == 1);
-				vectorFields_.push_back(ns.tagsMatcher().path2tag(jsonPaths[0]));
+				vectorFields_.push_back(metadata.GetTagsPath(jsonPaths[0]));
 			}
 		} else if (!allRegularFields_) {
-			if (idx < ns.payloadType()->NumFields()) {
+			if (idx < metadata.GetPayloadType().NumFields()) {
 				regularFields_.push_back(idx);
-				for (const auto& jsonPath : ns.payloadType()->Field(idx).JsonPaths()) {
-					regularFields_.push_back(ns.tagsMatcher().path2tag(jsonPath));
+				for (const auto& jsonPath : metadata.GetPayloadType().Field(idx).JsonPaths()) {
+					regularFields_.push_back(metadata.GetTagsPath(jsonPath));
 				}
 			} else {
-				const auto& idxFields = ns.indexes()[idx]->Fields();
+				const auto& idxFields = metadata.GetIndexFields(idx);
 				for (int fldIdx : idxFields) {
 					if (fldIdx >= 0) {
 						regularFields_.push_back(fldIdx);
@@ -98,16 +98,16 @@ void FieldsFilter::add(const Str& field, const NamespaceImpl& ns) {
 			}
 		}
 	} else if (!allRegularFields_) {
-		auto tagsPath = ns.tagsMatcher().path2tag(field);
+		auto tagsPath = metadata.GetTagsPath(field);
 		if (!tagsPath.empty()) {
 			regularFields_.push_back(std::move(tagsPath));
 		}
 	}
 }
 
-void FieldsFilter::fill(std::span<const std::string> fields, const NamespaceImpl& ns) {
+void FieldsFilter::fill(std::span<const std::string> fields, const NamespaceMetadataView& metadata) {
 	for (const auto& fld : fields) {
-		add(fld, ns);
+		add(fld, metadata);
 	}
 }
 

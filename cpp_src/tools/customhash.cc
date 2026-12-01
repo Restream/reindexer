@@ -94,7 +94,8 @@ uint32_t collateHash<CollateNumeric>(std::string_view s) noexcept {
 	const char* pos = nullptr;
 	const auto num = strntoll(s, &pos, 10);
 	const auto numHash = _Hash_bytes(&num, sizeof(num));
-	return pos ? (_Hash_bytes(pos, s.size() - (pos - s.data())) ^ numHash) : numHash;
+	const auto suffixSize = pos ? s.size() - (pos - s.data()) : 0;
+	return _Hash_bytes(pos, suffixSize) ^ numHash;
 }
 
 }  // namespace reindexer

@@ -1,4 +1,5 @@
 #include "raftmanager.h"
+#include <variant>
 #include "cluster/logger.h"
 #include "core/dbconfig.h"
 #include "tools/randomgenerator.h"
@@ -7,6 +8,10 @@ namespace reindexer {
 namespace cluster {
 
 constexpr auto kRaftTimeout = std::chrono::seconds(2);
+
+static std::chrono::milliseconds randomAwaitDiff() {
+	return std::chrono::milliseconds(tools::RandomGenerator::getu32(0, kMaxLeaderAwaitDiff.count()));
+}
 
 RaftManager::RaftManager(net::ev::dynamic_loop& loop, const ReplicationStatsCollector& statsCollector, const Logger& l,
 						 std::function<void(uint32_t, bool)> onNodeNetworkStatusChangedCb)
@@ -52,17 +57,34 @@ std::optional<RaftInfo::Role> RaftManager::RunElectionsRound() noexcept {
 	try {
 		succeedRoutines.reserve(nodes_.size());
 
-		const int nextLeaderId = voting_.GetDesiredLeaderId();
-		const bool isDesiredLeader = (nextLeaderId == serverId_);
-		if (!isDesiredLeader && nextLeaderId != -1) {
+		const auto start = voting_.TryStartElection(serverId_);
+		if (const auto* desired = std::get_if<VotingManager::WaitDesiredLeader>(&start)) {
+			const int nextLeaderId = desired->leaderId;
 			logInfo("{}: Skipping elections (desired leader id is {})", serverId_, nextLeaderId);
 			if (endElections(-1, roundBeg, RaftInfo::Role::Follower)) {
 				roundResult = RaftInfo::Role::Follower;
 			} else {
 				logInfo("{}: Failed to end elections with chosen role: follower (desired leader id is {})", serverId_, nextLeaderId);
 			}
+		} else if (const auto* lease = std::get_if<VotingManager::WaitElectionLease>(&start)) {
+			const int candidateId = lease->candidateId;
+			logInfo("{}: Skipping elections (Election lease of candidate {} is alive)", serverId_, candidateId);
+			stopClients();
+			if (awaitFollowerPublish(lease->expiry + randomAwaitDiff())) {
+				logInfo("{}: end elections with role: follower({})", serverId_, GetLeaderId());
+				roundResult = RaftInfo::Role::Follower;
+			} else {
+				logInfo("{}: Election lease of candidate {} expired without its commit", serverId_, candidateId);
+			}
 		} else {
-			int32_t term = beginElectionsTerm(nextLeaderId);
+			assertrx_dbg(std::holds_alternative<VotingManager::Started>(start));
+			const auto& started = std::get<VotingManager::Started>(start);
+			const auto term = started.term;
+			const bool isDesiredLeader = started.isDesiredLeader;
+			logTrace("{}: Role has been switched to candidate from {}", serverId_, RaftInfo::RoleToStr(started.oldRole));
+			if (started.oldRole == RaftInfo::Role::Leader) {
+				pingWg_.wait();
+			}
 			logInfo("{}: Starting new elections term. Term number: {}", serverId_, term);
 			for (size_t nodeId = 0; nodeId < nodes_.size(); ++nodeId) {
 				// NOLINTNEXTLINE(rx-perf-lambda-to-std-function-allocation)
@@ -112,7 +134,7 @@ std::optional<RaftInfo::Role> RaftManager::RunElectionsRound() noexcept {
 						logInfo(
 							"{}: Skip leaders ping. Elections are outdated. leaderIsAvailable: {}. voteMoved: {}. Successful requests: {}",
 							serverId_, leaderIsAvailable ? 1 : 0, voteMoved ? 1 : 0, electionsStat.succeedPhase1);
-						return;	 // These elections are outdated
+						return;
 					}
 					suggestion.leaderCommitState = LeaderCommitState::Election;
 					err = node.client.LeadersPing(suggestion);
@@ -155,7 +177,7 @@ std::optional<RaftInfo::Role> RaftManager::RunElectionsRound() noexcept {
 				}
 				// Commit failed or this round lost because a higher term adopted another leader.
 				// Publish Follower and wait for that leader's committed ping. Starting a new term here
-				// drops the vote and lets this node win a disjoint majority, so two nodes stay leaders.
+				// would drop the vote and let this node win a disjoint majority, so two nodes would stay leaders.
 				if (!roundResult && (result == RaftInfo::Role::Follower || GetLeaderId() != serverId_)) {
 					if (endElections(term, roundBeg, RaftInfo::Role::Follower)) {
 						logInfo("{}: end elections with role: {}({})", serverId_, RaftInfo::RoleToStr(RaftInfo::Role::Follower),
@@ -186,12 +208,8 @@ bool RaftManager::FollowersAreAvailable() const noexcept {
 
 void RaftManager::AwaitTermination() {
 	assert(terminate_);
-	coroutine::wait_group wg;
 	pingWg_.wait();
-	for (auto& node : nodes_) {
-		loop_.spawn(wg, [&node]() { node.client.Stop(); });
-	}
-	wg.wait();
+	stopClients();
 	SetTerminateFlag(false);
 }
 
@@ -295,7 +313,6 @@ bool RaftManager::VotingManager::SetDesiredLeaderId(int thisServerId, int desire
 	data_.lastLeaderPingTs = ClockT::time_point{};
 	data_.lastCommitState = LeaderCommitState::Unspecified;
 	if (demoteLeader) {
-		// Drop VoteData Leader only; shared role stays Candidate until replicator onRoleChanged.
 		data_.role = RaftInfo::Role::Candidate;
 		logInfo("{}: Demoted VoteData Leader -> Candidate for desired leader transfer ({})", thisServerId, desiredLeaderId);
 	}
@@ -404,16 +421,6 @@ void RaftManager::startPingRoutines() {
 	}
 }
 
-int32_t RaftManager::beginElectionsTerm(int presetLeader) {
-	const auto [term, oldRole] = voting_.StartNewTerm(presetLeader >= 0 ? presetLeader : serverId_);
-
-	logTrace("{}: Role has been switched to candidate from {}", serverId_, RaftInfo::RoleToStr(oldRole));
-	if (oldRole == RaftInfo::Role::Leader) {
-		pingWg_.wait();
-	}
-	return term;
-}
-
 bool RaftManager::endElections(int32_t term, ClockT::time_point roundBeg, RaftInfo::Role result) {
 	switch (result) {
 		case RaftInfo::Role::Leader: {
@@ -429,27 +436,32 @@ bool RaftManager::endElections(int32_t term, ClockT::time_point roundBeg, RaftIn
 			return true;
 		}
 		case RaftInfo::Role::Follower: {
-			coroutine::wait_group wg;
-			for (auto& node : nodes_) {
-				loop_.spawn(wg, [&node]() { node.client.Stop(); });
-			}
-			wg.wait();
-			const auto await =
-				kMinLeaderAwaitInterval + std::chrono::milliseconds(tools::RandomGenerator::getu32(0, kMaxLeaderAwaitDiff.count()));
-			const auto pred = [this] { return voting_.FollowerPublishReady(serverId_, ClockT::now()); };
-			loop_.granular_sleep(await, kGranularSleepInterval, pred);
-			if (!pred()) {
-				return false;
-			}
-			voting_.SetFollowerRole();
-			return true;
+			stopClients();
+			return awaitFollowerPublish(ClockT::now() + kMinLeaderAwaitInterval + randomAwaitDiff());
 		}
 		case RaftInfo::Role::None:
 		case RaftInfo::Role::Candidate:
 			assert(false);
-			// This should not happen
 	}
 	return false;
+}
+
+bool RaftManager::awaitFollowerPublish(ClockT::time_point deadline) {
+	const auto pred = [this] { return voting_.FollowerPublishReady(serverId_, ClockT::now()); };
+	loop_.granular_sleep(deadline - ClockT::now(), kGranularSleepInterval, pred);
+	if (!pred()) {
+		return false;
+	}
+	voting_.SetFollowerRole();
+	return true;
+}
+
+void RaftManager::stopClients() {
+	coroutine::wait_group wg;
+	for (auto& node : nodes_) {
+		loop_.spawn(wg, [&node]() { node.client.Stop(); });
+	}
+	wg.wait();
 }
 
 bool RaftManager::isConsensus(size_t num) const noexcept { return num >= GetConsensusForN(nodes_.size() + 1); }
@@ -574,25 +586,34 @@ void RaftManager::VotingManager::SetFollowerRole() noexcept {
 	data_.role = RaftInfo::Role::Follower;
 }
 
-std::pair<int32_t, RaftInfo::Role> RaftManager::VotingManager::StartNewTerm(int presetLeaderId) noexcept {
+RaftManager::VotingManager::ElectionStart RaftManager::VotingManager::TryStartElection(int thisServerId) noexcept {
 	lock_guard lck(mtx_);
+
+	const auto now = ClockT::now();
+	const int desired = nextLeaderId_.GetNextLeaderId();
+	if (desired != -1 && desired != thisServerId) {
+		return WaitDesiredLeader{.leaderId = desired};
+	}
+	const bool foreignLeader = (data_.role != RaftInfo::Role::Leader) && (data_.leaderId >= 0) && (data_.leaderId != thisServerId);
+	const auto expiry = data_.lastLeaderPingTs + kMinLeaderAwaitInterval;
+	// Keep this check and the term update under the same lock: the Election ACK may already count toward another node's quorum.
+	if (desired == -1 && foreignLeader && !GrantsCommittedAvailability(data_.lastCommitState) && (now < expiry)) {
+		return WaitElectionLease{.candidateId = data_.leaderId, .expiry = expiry};
+	}
 
 	const int32_t term = data_.term + 1;
 	const auto oldRole = data_.role;
-	const auto now = ClockT::now();
-	const bool wasLeader = (oldRole == RaftInfo::Role::Leader);
-	// Keep a live remote Committed lease; drop Election ping-lease (otherwise skip phase-2 with nothing to publish).
-	const bool remoteCommittedLeaseLive =
-		leaderIsCommittedAvailable(now) && data_.leaderId >= 0 && data_.leaderId != presetLeaderId && !wasLeader;
+	// Preserve a live committed leader across a local term change.
+	const bool remoteCommittedLeaseLive = foreignLeader && leaderIsCommittedAvailable(now);
 
 	data_.term = term;
 	data_.role = RaftInfo::Role::Candidate;
 	if (!remoteCommittedLeaseLive) {
-		data_.leaderId = presetLeaderId;
+		data_.leaderId = thisServerId;
 		data_.lastLeaderPingTs = ClockT::time_point{};
 		data_.lastCommitState = LeaderCommitState::Unspecified;
 	}
-	return std::make_pair(term, oldRole);
+	return Started{.term = term, .oldRole = oldRole, .isDesiredLeader = (desired == thisServerId)};
 }
 
 }  // namespace cluster

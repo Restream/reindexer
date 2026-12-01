@@ -159,11 +159,11 @@ public:
 	h_vector(std::initializer_list<T> l) : e_{0, 0}, size_(0), is_hdata_(1) {
 		insert(begin(), std::make_move_iterator(l.begin()), std::make_move_iterator(l.end()));
 	}
-	template <typename InputIt>
+	template <std::input_iterator InputIt>
 	h_vector(InputIt first, InputIt last) : e_{0, 0}, size_(0), is_hdata_(1) {
 		insert(begin(), first, last);
 	}
-	template <typename InputIt>
+	template <std::input_iterator InputIt>
 	h_vector(StolenHeap&& heap, InputIt first, InputIt last) : h_vector() {
 		const auto cap = heap.Capacity();
 		if (cap > kHoldSize && cap > (last - first)) {
@@ -547,7 +547,7 @@ public:
 		}
 		return firstPtr;
 	}
-	template <class InputIt>
+	template <std::input_iterator InputIt>
 	iterator insert(const_iterator pos, InputIt first, InputIt last) {
 		rx_debug_check_valid_range(first, last);
 		const difference_type cnt = last - first;
@@ -575,7 +575,7 @@ public:
 		size_ += cnt;
 		return begin() + i;
 	}
-	template <class InputIt>
+	template <std::input_iterator InputIt>
 	void assign(InputIt first, InputIt last) {
 		static_assert(std::is_same_v<typename std::iterator_traits<InputIt>::iterator_category, std::random_access_iterator_tag>,
 					  "Expecting random access iterators here");

@@ -23,6 +23,7 @@ const ClusterOperationApi::Defaults& ClusterOperationApi::GetDefaults() const {
 }
 
 void ClusterOperationApi::Cluster::initCluster(size_t count, size_t initialServerId, const YAML::Node& clusterConf) {
+	initialServerId_ = initialServerId;
 	for (size_t i = 0; i < count; ++i) {
 		YAML::Node replConf;
 		replConf["cluster_id"] = 2;
@@ -75,7 +76,7 @@ void ClusterOperationApi::Cluster::InitNs(size_t id, std::string_view nsName) {
 	ASSERT_TRUE(err.ok()) << err.what();
 
 	api.DefineNamespaceDataset(
-		std::string(nsName),
+		nsName,
 		{IndexDeclaration{kIdField, "hash", "int", IndexOpts().PK(), 0}, IndexDeclaration{kIntField, "tree", "int", IndexOpts(), 0},
 		 IndexDeclaration{kStringField, "hash", "string", IndexOpts(), 0}, IndexDeclaration{kFTField, "text", "string", IndexOpts(), 0},
 		 IndexDeclaration{kVectorField, "hnsw", "float_vector",
@@ -171,6 +172,7 @@ bool ClusterOperationApi::Cluster::StartServer(size_t id) {
 	if (server.IsRunning()) {
 		return false;
 	}
+	id += initialServerId_;
 	ServerControlConfig scConfig(id, defaults_.defaultRpcPort + id, defaults_.defaultHttpPort + id,
 								 fs::JoinPath(defaults_.baseTestsetDbPath, "node/" + std::to_string(id)), "node" + std::to_string(id), true,
 								 maxUpdatesSize_);
@@ -196,6 +198,15 @@ bool ClusterOperationApi::Cluster::StopServer(size_t id) {
 		std::this_thread::sleep_for(pause);
 	}
 	return true;
+}
+
+void ClusterOperationApi::Cluster::KillServer(size_t id) {
+	{
+		auto server = GetNode(id);
+		ASSERT_TRUE(server) << "Server " << id << " is not running";
+		server->Kill();
+	}
+	ASSERT_TRUE(StopServer(id));
 }
 
 void ClusterOperationApi::Cluster::StopServers(size_t from, size_t to) {
@@ -274,7 +285,7 @@ size_t ClusterOperationApi::Cluster::getSyncCnt(std::string_view ns, std::vector
 	ReplicationTestState state;
 	for (auto& node : svc) {
 		if (node.IsRunning()) {
-			auto xstate = node.Get(false)->GetState(std::string(ns));
+			auto xstate = node.Get(false)->GetState(ns);
 			if (empty) {
 				state = xstate;
 				empty = false;
@@ -308,7 +319,7 @@ void ClusterOperationApi::Cluster::PrintClusterInfo(std::string_view ns, std::ve
 	for (size_t id = 0; id < svc.size(); ++id) {
 		fmt::print(stderr, "Node {}: ", id);
 		if (svc[id].IsRunning()) {
-			auto xstate = svc[id].Get()->GetState(std::string(ns));
+			auto xstate = svc[id].Get()->GetState(ns);
 			const std::string tmStateToken = xstate.tmStatetoken.has_value() ? std::to_string(xstate.tmStatetoken.value()) : "<none>";
 			const std::string tmVersion = xstate.tmVersion.has_value() ? std::to_string(xstate.tmVersion.value()) : "<none>";
 			fmt::println(stderr, "{{ ns_version: {}, lsn: {}, checksum: {}, tm_token: {}, tm_version: {} }}", xstate.nsVersion, xstate.lsn,
@@ -434,16 +445,26 @@ void ClusterOperationApi::Cluster::EnablePerfStats(size_t nodeId) {
 }
 
 void ClusterOperationApi::Cluster::ChangeLeader(int& curLeaderId, int newLeaderId) {
-	GetNode(curLeaderId)->SetClusterLeader(newLeaderId);
+	GetNode(curLeaderId)->SetClusterLeader(GetNode(newLeaderId)->Id());
 	curLeaderId = AwaitLeader(kMaxElectionsTime);
 	ASSERT_EQ(curLeaderId, newLeaderId);
 }
 
-void ClusterOperationApi::Cluster::AddAsyncNode(size_t nodeId, const ServerControl::Interface::Ptr& node, AsyncReplicationMode replMode,
-												std::optional<std::vector<std::string>>&& nsList) {
-	assert(nodeId < svc_.size());
-	auto asyncLeader = svc_[nodeId].Get();
-	asyncLeader->AddFollower(node, std::move(nsList), replMode);
+AsyncReplicationConfigTest ClusterOperationApi::Cluster::ClusterTargetConfig(
+	const Cluster& target, const std::optional<AsyncReplicationConfigTest::NsSet>& nsList) {
+	std::vector<DSN> dsns;
+	dsns.reserve(target.svc_.size());
+	for (size_t i = 0; i < target.svc_.size(); ++i) {
+		const size_t id = i + target.initialServerId_;
+		dsns.emplace_back(
+			MakeDsn(reindexer_server::UserRole::kRoleReplication, id, target.defaults_.defaultRpcPort + id, "node" + std::to_string(id)));
+	}
+	return AsyncReplicationConfigTest("none", {AsyncReplicationConfigTest::Node(std::move(dsns), nsList)}, false, true, 0, "rx_node",
+									  nsList.value_or(AsyncReplicationConfigTest::NsSet()));
+}
+
+void ClusterOperationApi::Cluster::ApplyAsyncReplicationConfig(size_t nodeId, const AsyncReplicationConfigTest& config) {
+	GetNode(nodeId)->ApplyAsyncReplicationConfig(config);
 }
 
 void ClusterOperationApi::Cluster::AwaitLeaderBecomeAvailable(size_t nodeId, std::chrono::milliseconds awaitTime) {
@@ -508,6 +529,12 @@ YAML::Node ClusterOperationApi::Cluster::CreateClusterConfig(size_t initialServe
 															 std::chrono::milliseconds resyncTimeout, int maxSyncCount,
 															 int syncThreadsCount) {
 	return Cluster::CreateClusterConfigStatic(initialServerId, count, defaults_, nsList, resyncTimeout, maxSyncCount, syncThreadsCount);
+}
+
+std::string StatsJSON(const reindexer::cluster::ReplicationStats& stats) {
+	reindexer::WrSerializer ser;
+	stats.GetJSON(ser);
+	return std::string(ser.Slice());
 }
 
 }  // namespace reindexer_tests

@@ -17,6 +17,7 @@ namespace builders {
 class [[nodiscard]] JsonBuilder {
 public:
 	JsonBuilder(WrSerializer& ser, ObjType type = ObjType::TypeObject, const TagsMatcher* tm = nullptr, bool emitTrailingForFloat = true);
+	// NOLINTNEXTLINE(bugprone-unsafe-to-allow-exceptions) tryAppendEnd suppresses exceptions during stack unwinding.
 	~JsonBuilder() noexcept(false) { serialize_helpers::tryAppendEnd(*this); }
 	JsonBuilder(const JsonBuilder&) = delete;
 	JsonBuilder(JsonBuilder&& other) noexcept

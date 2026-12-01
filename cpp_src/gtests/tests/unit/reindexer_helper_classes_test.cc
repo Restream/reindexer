@@ -1,6 +1,12 @@
 #include "gtest/gtest.h"
 #include "gtests/tests/gtest_cout.h"
 
+#include <limits>
+#include <string>
+#include "core/keyvalue/allset_match_state.h"
+#include "core/keyvalue/condition_comparison.h"
+#include "core/keyvalue/relaxed_allset.h"
+#include "core/keyvalue/uuid.h"
 #include "estl/tokenizer.h"
 #include "fmt/format.h"
 #include "tools/enum_compare.h"
@@ -102,6 +108,153 @@ TEST(EnumDiffClass, BaseTest) {
 
 	SkipByMask(diffCopy, maskE1, maskE2, maskE3);
 	EXPECT_TRUE(diffCopy.Equal());
+}
+
+TEST(AllSetMatchState, RepeatedMatchesAndReset) {
+	reindexer::AllSetMatchState state;
+	for (const size_t count : {100U, 101U, 2U, 101U, 100U}) {
+		SCOPED_TRACE(count);
+		state.Reset(count);
+		for (size_t id = 0; id + 1 < count; ++id) {
+			EXPECT_FALSE(state.Mark(id));
+			EXPECT_FALSE(state.Mark(id));
+		}
+		EXPECT_TRUE(state.Mark(count - 1));
+		EXPECT_TRUE(state.Mark(0));
+		state.Reset(count);
+		EXPECT_FALSE(state.Mark(count - 1));
+		EXPECT_FALSE(state.Mark(count - 1));
+	}
+}
+
+TEST(RelaxedAllSet, MixedTypeMatches) {
+	using namespace reindexer;
+	const Uuid first{std::string_view{"a0000000-0000-4000-8000-000000000001"}};
+	const Uuid second{std::string_view{"b0000000-0000-4000-8000-000000000002"}};
+	const RelaxedAllSet uuids{VariantArray{Variant{first}, Variant{second}, Variant{first}}};
+	const Variant upperUuid{"A0000000-0000-4000-8000-000000000001"};
+	const Variant compactUuid{"B0000000000040008000000000000002"};
+	EXPECT_TRUE(uuids.Check(VariantArray{upperUuid, compactUuid}));
+	EXPECT_FALSE(uuids.Check(VariantArray{upperUuid}));
+	const RelaxedAllSet uuidStrings{VariantArray{upperUuid, compactUuid}};
+	EXPECT_TRUE(uuidStrings.Check(VariantArray{Variant{first}, Variant{second}}));
+
+	constexpr int64_t kExactDoubleInteger = int64_t{1} << 53;
+	const RelaxedAllSet rounded{VariantArray{Variant{static_cast<double>(kExactDoubleInteger)}}};
+	EXPECT_TRUE(rounded.Check(VariantArray{Variant{kExactDoubleInteger + 1}, Variant{kExactDoubleInteger}}));
+	EXPECT_FALSE(rounded.Check(VariantArray{Variant{kExactDoubleInteger + 1}}));
+	const RelaxedAllSet limit{VariantArray{Variant{std::numeric_limits<int64_t>::max()}}};
+	EXPECT_FALSE(limit.Check(VariantArray{Variant{0x1p63}}));
+
+	const Variant nan{std::numeric_limits<double>::quiet_NaN()};
+	const RelaxedAllSet numbers{VariantArray{Variant{1}, Variant{2}}};
+	EXPECT_FALSE(numbers.Check(VariantArray{nan}));
+	const RelaxedAllSet nonFinite{VariantArray{nan}};
+	EXPECT_FALSE(nonFinite.Check(VariantArray{Variant{1}}));
+	EXPECT_FALSE(nonFinite.Check(VariantArray{Variant{1.0}}));
+	const RelaxedAllSet numericStrings{VariantArray{Variant{"1"}, Variant{"02"}, Variant{"2.0"}}};
+	EXPECT_FALSE(numericStrings.Check(VariantArray{nan}));
+}
+
+TEST(ConditionComparison, NaNDoesNotSatisfyComparisons) {
+	using namespace reindexer;
+	const auto compare = [](const Variant& lhs, const Variant& rhs) {
+		return CompareForCondition<WithString::Yes, NotComparable::Return, kWhereCompareNullHandling>(lhs, rhs);
+	};
+	const Variant doubleNan{std::numeric_limits<double>::quiet_NaN()};
+	const Variant floatNan{std::numeric_limits<float>::quiet_NaN()};
+	constexpr bool kTrue = true;
+	const VariantArray values{Variant{1},	  Variant{int64_t{1}}, Variant{1.0}, Variant{1.0f},
+							  Variant{kTrue}, Variant{"1"},		   doubleNan,	 floatNan};
+	for (const Variant& nan : {doubleNan, floatNan}) {
+		for (const Variant& value : values) {
+			EXPECT_EQ(compare(nan, value), ComparationResult::NotComparable);
+			EXPECT_EQ(compare(value, nan), ComparationResult::NotComparable);
+		}
+		const RelaxedAllSet onlyNumber{VariantArray{Variant{1}}};
+		EXPECT_TRUE(onlyNumber.Check(VariantArray{nan, Variant{1}}));
+		const RelaxedAllSet requiresNan{VariantArray{nan, Variant{1}}};
+		EXPECT_FALSE(requiresNan.Check(VariantArray{Variant{1}}));
+	}
+
+	const Variant infinity{std::numeric_limits<double>::infinity()};
+	EXPECT_EQ(compare(infinity, infinity), ComparationResult::Eq);
+	EXPECT_EQ(compare(infinity, Variant{1}), ComparationResult::Gt);
+	EXPECT_EQ(compare(Variant{-std::numeric_limits<double>::infinity()}, Variant{1}), ComparationResult::Lt);
+	EXPECT_EQ(compare(Variant{"nan"}, Variant{"nan"}), ComparationResult::Eq);
+	EXPECT_EQ(compare(Variant{"nan"}, Variant{1}), ComparationResult::NotComparable);
+	EXPECT_EQ(compare(Variant{}, Variant{}), ComparationResult::NotComparable);
+	EXPECT_TRUE(ConditionComparator<NotComparable::Return>::equal(Variant{}, Variant{}));
+
+	const Variant tuple{VariantArray{Variant{1}, doubleNan}};
+	EXPECT_EQ(compare(tuple, Variant{VariantArray{Variant{1}, Variant{2}}}), ComparationResult::NotComparable);
+	EXPECT_EQ(compare(tuple, Variant{VariantArray{Variant{2}, Variant{2}}}), ComparationResult::Lt);
+}
+
+TEST(RelaxedAllSet, EachRightValueMustMatch) {
+	using namespace reindexer;
+	constexpr bool kTrue = true;
+	struct [[nodiscard]] TestCase {
+		const char* name;
+		VariantArray lhs;
+		VariantArray rhs;
+		bool expected;
+	};
+	const TestCase cases[] = {
+		{.name = "one left value matches several right values",
+		 .lhs = {Variant{2}},
+		 .rhs = {Variant{"2"}, Variant{"02"}, Variant{2}, Variant{"2"}},
+		 .expected = true},
+		{.name = "different strings remain distinct", .lhs = {Variant{"2"}}, .rhs = {Variant{"2"}, Variant{"02"}}, .expected = false},
+		{.name = "missing right value", .lhs = {Variant{1}, Variant{2}}, .rhs = {Variant{3}, Variant{1}}, .expected = false},
+		{.name = "numbers match bool", .lhs = {Variant{1}}, .rhs = {Variant{kTrue}, Variant{int64_t{1}}}, .expected = true},
+		{.name = "bool and int remain distinct requirements",
+		 .lhs = {Variant{"true"}},
+		 .rhs = {Variant{kTrue}, Variant{1}},
+		 .expected = false},
+		{.name = "numeric strings do not use truthiness", .lhs = {Variant{kTrue}}, .rhs = {Variant{"1"}, Variant{"2"}}, .expected = false},
+		{.name = "null matches null", .lhs = {Variant{}, Variant{2}}, .rhs = {Variant{}, Variant{"02"}}, .expected = true},
+		{.name = "missing null", .lhs = {Variant{2}}, .rhs = {Variant{}}, .expected = false},
+	};
+	for (const auto& testCase : cases) {
+		SCOPED_TRACE(testCase.name);
+		const RelaxedAllSet condition{testCase.rhs};
+		EXPECT_EQ(condition.Check(testCase.lhs), testCase.expected);
+		EXPECT_FALSE(condition.Check(VariantArray{}));
+		EXPECT_EQ(condition.Check(testCase.lhs), testCase.expected);
+	}
+}
+
+TEST(RelaxedAllSet, EmptyArrays) {
+	using namespace reindexer;
+	const RelaxedAllSet empty{VariantArray{}};
+	const RelaxedAllSet nonEmpty{VariantArray{Variant{1}}};
+	EXPECT_FALSE(empty.Check(VariantArray{}));
+	EXPECT_FALSE(empty.Check(VariantArray{Variant{1}}));
+	EXPECT_FALSE(nonEmpty.Check(VariantArray{}));
+}
+
+TEST(RelaxedAllSet, IncompatibleTypes) {
+	using namespace reindexer;
+	const RelaxedAllSet number{VariantArray{Variant{2}}};
+	const RelaxedAllSet text{VariantArray{Variant{"abc"}}};
+	EXPECT_FALSE(number.Check(VariantArray{Variant{"abc"}}));
+	EXPECT_FALSE(text.Check(VariantArray{Variant{2}}));
+}
+
+TEST(RelaxedAllSet, OwnsCopiedStrings) {
+	using namespace reindexer;
+	std::string first{"2"};
+	std::string second{"02"};
+	const auto copied = [&first, &second] {
+		const RelaxedAllSet original{VariantArray{Variant{first.c_str()}, Variant{second.c_str()}}};
+		return RelaxedAllSet{original};
+	}();
+	first[0] = '9';
+	second[0] = '9';
+	EXPECT_TRUE(copied.Check(VariantArray{Variant{2}}));
+	EXPECT_FALSE(copied.Check(VariantArray{Variant{"2"}}));
+	EXPECT_FALSE(copied.Check(VariantArray{Variant{9}, Variant{92}}));
 }
 
 namespace {

@@ -1,6 +1,7 @@
 #include "core/namespace/namespaceimpl.h"
 
 #include <algorithm>
+#include <array>
 #include "check_string_refs.h"
 #include "core/cjson/baseencoder.h"
 #include "core/cjson/cjsonbuilder.h"
@@ -17,9 +18,9 @@
 #include "core/index/float_vector/float_vector_index.h"
 #include "core/index/index.h"
 #include "core/index/indexfastupdate.h"
+#include "core/index/indexing_condition.h"
 #include "core/item_tree/data_extractor.h"
 #include "core/itemimpl.h"
-#include "core/itemmodifier.h"
 #include "core/key_value_type.h"
 #include "core/keyvalue/float_vector.h"
 #include "core/keyvalue/float_vectors_keeper.h"
@@ -38,7 +39,9 @@
 #include "debug/crashqueryreporter.h"
 #include "estl/gift_str.h"
 #include "hashmapstatsloading.h"
+#include "item_storage_writer.h"
 #include "itemsloader.h"
+#include "modifier/itemmodifier.h"
 #include "snapshot/snapshothandler.h"
 #include "threadtaskqueueimpl.h"
 #include "tools/errors.h"
@@ -48,7 +51,6 @@
 #include "tools/logger.h"
 #include "tools/scope_guard.h"
 #include "tools/timetools.h"
-#include "tools/unaligned.h"
 #include "tx_concurrent_inserter.h"
 #include "wal/walselecter.h"
 
@@ -58,8 +60,6 @@ using std::chrono::nanoseconds;
 using namespace std::string_view_literals;
 
 namespace {
-
-const std::string kFFFFFFFF{"\xFF\xFF\xFF\xFF"};
 
 // TODO disabled due to #1771
 // constexpr int kWALStatementItemsThreshold{5};
@@ -76,9 +76,6 @@ using ns_indexes::kTupleName;
 
 std::atomic_bool rxAllowNamespaceLeak = {false};
 
-constexpr int64_t kStorageSerialInitial = 1;
-constexpr uint8_t kSysRecordsBackupCount = 8;
-constexpr uint8_t kSysRecordsFirstWriteCopies = 3;
 constexpr size_t kMaxMemorySizeOfStringsHolder = 1ull << 24;
 constexpr size_t kMaxSchemaCharsToPrint = 128;
 
@@ -91,10 +88,9 @@ NamespaceImpl::NamespaceImpl(const NamespaceImpl& src, size_t newCapacity, Async
 	  indexRegistry_{src.indexRegistry_, newCapacity},
 	  storage_{src.storage_, storageLock},
 	  replStateUpdates_{src.replStateUpdates_.load()},
-	  meta_{src.meta_},
+	  userMetadata_{src.userMetadata_},
 	  krefs(src.krefs),
 	  skrefs(src.skrefs),
-	  sysRecordsVersions_{src.sysRecordsVersions_},
 	  locker_(src.locker_.Syncer(), *this),
 	  schema_(src.schema_),
 	  enablePerfCounters_{src.enablePerfCounters_.load()},
@@ -188,11 +184,19 @@ NamespaceImpl::~NamespaceImpl() {
 	}
 
 	auto flushStorage = [this]() {
+		if (!locker_.IsValid()) {
+			return;
+		}
 		try {
-			if (locker_.IsValid()) {
-				saveReplStateToStorage(false);
-				storage_.Flush(StorageFlushOpts().WithImmediateReopen());
-			}
+			saveReplStateToStorage();
+		} catch (Error& e) {
+			logFmt(LogWarning, "Namespace::~Namespace:{} saveReplStateToStorage() error: '{}'", name_, e.what());
+		} catch (...) {
+			logFmt(LogWarning, "Namespace::~Namespace:{} saveReplStateToStorage() error: <unknown exception>", name_);
+		}
+		// A failed replication-state write must not prevent reopening storage and flushing pending records and items.
+		try {
+			storage_.Flush(StorageFlushOpts().WithImmediateReopen());
 		} catch (Error& e) {
 			logFmt(LogWarning, "Namespace::~Namespace:{} flushStorage() error: '{}'", name_, e.what());
 		} catch (...) {
@@ -378,13 +382,9 @@ Error NamespaceImpl::tryWriteItemIntoStorage(const FieldsSet& pkFields, ItemImpl
 		if (storage_.IsValid()) {
 			item.CopyIndexedVectorsValuesFrom(floatVectorsGetterFn(rowId));
 			auto pl = item.GetConstPayload();
-			pk.Reset();
-			data.Reset();
-			pk << kRxStorageItemPrefix;
-			pl.SerializeFields(pk, pkFields);
-			data.PutUInt64(uint64_t(pl.Value()->GetLSN()));
-			// NOTE: still may fall back to an async write internally - see AsyncStorage::modifySync()
-			storage_.WriteSync(StorageOpts(), pk.Slice(), item.GetCJSON(data));
+			const auto key = ItemStorageWriter::EncodeKey(pl, pkFields, pk);
+			const auto value = ItemStorageWriter::EncodeValue(pl.Value()->GetLSN(), item, data);
+			ItemStorageWriter{storage_}.WriteEncoded(key, value, ItemStorageWriter::WriteMode::Immediate);
 			return Error{};
 		} else {
 			return Error{errLogic, "Storage is not valid"};
@@ -430,7 +430,8 @@ void NamespaceImpl::AddIndex(const IndexDef& indexDef, const RdxContext& rdxCtx)
 	indexDef.Validate();
 
 	UpdatesContainer pendedRepl;
-	const NsContext ctx{rdxCtx};
+	Error storageError;
+	const NsContext ctx{rdxCtx, storageError};
 
 	CounterGuardAIR32 cg(cancelCommitCnt_);
 	auto wlck = dataWLock(rdxCtx, true);
@@ -440,10 +441,11 @@ void NamespaceImpl::AddIndex(const IndexDef& indexDef, const RdxContext& rdxCtx)
 	ns_indexes::Validator{indexRegistry_}.VerifyUpsertIndex("add", indexDef, itemsCount());
 	bool checkIdxEqualityNow = ctx.GetOriginLSN().isEmpty();
 	// Check index existence before cluster role check, to allow followers "add" their indexes locally
-	// FT indexes may have different config, it will be ignored during comparison
+	// Client AddIndex preserves existing FT config and an indexing condition omitted from the request.
 	RequireTtlUpdate requireTtlUpdate = RequireTtlUpdate_False;
-	if (checkIdxEqualityNow && ns_indexes::Validator{indexRegistry_}.CheckIfSameIndexExists(indexDef, requireTtlUpdate)) {
-		if (requireTtlUpdate && repl_.clusterStatus.role == ClusterOperationStatus::Role::None) {
+	if (checkIdxEqualityNow && ns_indexes::Validator{indexRegistry_}.CheckIfSameIndexExists(
+								   indexDef, requireTtlUpdate, ns_indexes::Validator::Compatibility::ClientAdd)) {
+		if (requireTtlUpdate && !repl_.clusterStatus.IsReplica()) {
 			checkIdxEqualityNow = false;
 		} else {
 			if (ctx.HasEmitterServer()) {
@@ -458,7 +460,7 @@ void NamespaceImpl::AddIndex(const IndexDef& indexDef, const RdxContext& rdxCtx)
 	checkClusterStatus(ctx.rdxContext);
 
 	doAddIndex(indexDef, checkIdxEqualityNow, pendedRepl, ctx);
-	saveIndexesToStorage();
+	saveIndexesToStorage(ctx.DeferredStorageError());
 	replicate(std::move(pendedRepl), std::move(wlck), false, nullptr, ctx);
 }
 
@@ -471,7 +473,8 @@ void NamespaceImpl::UpdateIndex(const IndexDef& indexDef, const RdxContext& rdxC
 	indexDef.Validate();
 
 	UpdatesContainer pendedRepl;
-	const NsContext ctx{rdxCtx};
+	Error storageError;
+	const NsContext ctx{rdxCtx, storageError};
 
 	CounterGuardAIR32 cg(cancelCommitCnt_);
 	auto wlck = dataWLock(rdxCtx);
@@ -480,7 +483,7 @@ void NamespaceImpl::UpdateIndex(const IndexDef& indexDef, const RdxContext& rdxC
 	verifyPkMigrationNotPending(indexDef);
 
 	if (doUpdateIndex(indexDef, pendedRepl, ctx)) {
-		saveIndexesToStorage();
+		saveIndexesToStorage(ctx.DeferredStorageError());
 		replicate(std::move(pendedRepl), std::move(wlck), false, nullptr, ctx);
 	}
 }
@@ -489,7 +492,8 @@ void NamespaceImpl::DropIndex(const IndexDef& indexDef, const RdxContext& rdxCtx
 	indexDef.Validate();
 
 	UpdatesContainer pendedRepl;
-	const NsContext ctx{rdxCtx};
+	Error storageError;
+	const NsContext ctx{rdxCtx, storageError};
 
 	CounterGuardAIR32 cg(cancelCommitCnt_);
 	auto wlck = dataWLock(rdxCtx);
@@ -498,20 +502,21 @@ void NamespaceImpl::DropIndex(const IndexDef& indexDef, const RdxContext& rdxCtx
 	verifyPkMigrationNotPending(indexDef);
 
 	doDropIndex(indexDef, pendedRepl, ctx);
-	saveIndexesToStorage();
+	saveIndexesToStorage(ctx.DeferredStorageError());
 	replicate(std::move(pendedRepl), std::move(wlck), false, nullptr, ctx);
 }
 
 void NamespaceImpl::SetSchema(std::string_view schema, const RdxContext& rdxCtx) {
 	UpdatesContainer pendedRepl;
-	const NsContext ctx{rdxCtx};
+	Error storageError;
+	const NsContext ctx{rdxCtx, storageError};
 
 	// Intentionally do not set cancelCommitCnt_ here
 	auto wlck = dataWLock(rdxCtx, true);
 
 	if (ctx.GetOriginLSN().isEmpty()) {
 		if (schema_ && schema_->GetJSON() == Schema::AppendProtobufNumber(schema, schema_->GetProtobufNsNumber())) {
-			if (repl_.clusterStatus.role != ClusterOperationStatus::Role::None) {
+			if (repl_.clusterStatus.IsReplica()) {
 				logFmt(LogWarning,
 					   "[repl:{}]:{} Attempt to set new JSON-schema for the replicated namespace via user interface, which does not "
 					   "correspond to the current schema. New schema was ignored to avoid force syncs",
@@ -529,7 +534,7 @@ void NamespaceImpl::SetSchema(std::string_view schema, const RdxContext& rdxCtx)
 
 	checkClusterStatus(ctx.rdxContext);
 	setSchema(schema, pendedRepl, ctx);
-	saveSchemaToStorage();
+	saveSchemaToStorage(ctx.DeferredStorageError());
 	replicate(std::move(pendedRepl), std::move(wlck), false, nullptr, ctx);
 }
 
@@ -554,13 +559,13 @@ std::string NamespaceImpl::GetSchema(int format, const RdxContext& ctx) {
 }
 
 void NamespaceImpl::dumpIndex(std::ostream& os, std::string_view index) const {
-	int idxPos = 0;
-	if (!indexRegistry_.TryGetIndexPos(index, idxPos)) [[unlikely]] {
+	const auto idxPos = indexRegistry_.TryGetIndexPos(index);
+	if (!idxPos) [[unlikely]] {
 		constexpr auto errMsg = "Cannot dump index {}: doesn't exist";
 		logFmt(LogError, errMsg, index);
 		throw Error(errParams, errMsg, index);
 	}
-	indexes()[idxPos]->Dump(os);
+	indexes()[*idxPos]->Dump(os);
 }
 
 void NamespaceImpl::clearNamespaceCaches() {
@@ -631,19 +636,18 @@ void NamespaceImpl::doDelete(IdType id, const NsContext& ctx) {
 	assertrx_dbg(pk);
 
 	WrSerializer pkBuf;
-	pkBuf << kRxStorageItemPrefix;
-	pl.SerializeFields(pkBuf, pk ? *pk : FieldsSet{});
+	const auto storageKey = ItemStorageWriter::EncodeKey(ConstPayload{pl.Type(), *pl.Value()}, pk ? *pk : FieldsSet{}, pkBuf);
 
 	repl_.checksum ^= calculateItemChecksum(id);
 	std::ignore = wal_.Set(WALRecord(), items_[id].GetLSN(), false);
 
-	storage_.Remove(pkBuf.Slice());
+	ItemStorageWriter{storage_}.RemoveEncoded(storageKey);
 
 	// erase last item
 	int field = 0;
 
 	// erase from composite indexes
-	auto indexesCacheCleaner{GetIndexesCacheCleaner()};
+	auto indexesCacheCleaner{getIndexesCacheCleaner()};
 	for (field = indexes().firstCompositePos(); field < indexes().totalSize(); ++field) {
 		// No txCtx modification required for composite indexes
 
@@ -726,12 +730,11 @@ void NamespaceImpl::doTruncate(UpdatesContainer& pendedRepl, const NsContext& ct
 		}
 		std::ignore = wal_.Set(WALRecord(), pv.GetLSN(), false);
 		if (storageIsValid) {
-			Payload pl(payloadType(), pv);
+			ConstPayload pl(payloadType(), pv);
 			WrSerializer pkBuf;
-			pkBuf << kRxStorageItemPrefix;
 			assertrx_dbg(pk);
-			pl.SerializeFields(pkBuf, *pk);
-			storage_.Remove(pkBuf.Slice());
+			const auto key = ItemStorageWriter::EncodeKey(pl, *pk, pkBuf);
+			ItemStorageWriter{storage_}.RemoveEncoded(key);
 		}
 	}
 	items_.clear();
@@ -747,6 +750,9 @@ void NamespaceImpl::doTruncate(UpdatesContainer& pendedRepl, const NsContext& ct
 		std::unique_ptr<Index> newIdx{Index::New(indexRegistry_.GetIndexDefinition(i), PayloadType{indexes()[i]->GetPayloadType()},
 												 FieldsSet{indexes()[i]->Fields()}, config_.cacheConfig, itemsCount())};
 		newIdx->SetOpts(opts);
+		if (const auto* condition = indexes()[i]->GetIndexingCondition()) {
+			newIdx->SetIndexingCondition(*condition, indexes()[i]->IndexingConditionStr());
+		}
 		removeIndex(indexRegistry_.ReplaceIndex(i, std::move(newIdx)));
 	}
 	indexOptimizer_.UpdateSortedIdxCount(indexes(), name_);
@@ -762,7 +768,8 @@ void NamespaceImpl::doTruncate(UpdatesContainer& pendedRepl, const NsContext& ct
 
 void NamespaceImpl::ModifyItem(Item& item, ItemModifyMode mode, const RdxContext& rdxCtx) {
 	PerfStatCalculatorMT calc(updatePerfCounter_, enablePerfCounters_);
-	const NsContext ctx(rdxCtx);
+	Error storageError;
+	const NsContext ctx{rdxCtx, storageError};
 	UpdatesContainer pendedRepl;
 
 	if (ctx.GetOriginLSN().isEmpty() && (mode == ModeUpdate || mode == ModeInsert || mode == ModeUpsert)) {
@@ -807,7 +814,8 @@ void NamespaceImpl::Truncate(const RdxContext& rdxCtx) {
 
 void NamespaceImpl::Refill(std::vector<Item>& items, const RdxContext& rdxCtx) {
 	UpdatesContainer pendedRepl;
-	const NsContext ctx(rdxCtx);
+	Error storageError;
+	const NsContext ctx{rdxCtx, storageError};
 
 	CounterGuardAIR32 cg(cancelCommitCnt_);
 	auto wlck = dataWLock(rdxCtx);
@@ -820,6 +828,7 @@ void NamespaceImpl::Refill(std::vector<Item>& items, const RdxContext& rdxCtx) {
 		doModifyItem(i, ModeUpsert, pendedRepl, ctx);
 	}
 	tryForceFlush(std::move(wlck));
+	ctx.ThrowOnStorageError();
 }
 
 ReplicationState NamespaceImpl::GetReplState(const RdxContext& ctx) const {
@@ -854,8 +863,11 @@ LocalTransaction NamespaceImpl::NewTransaction(const RdxContext& ctx) {
 	return LocalTransaction(name_, payloadType(), tagsMatcher(), *pk, schema_, ctx.GetOriginLSN());
 }
 
-void NamespaceImpl::CommitTransaction(LocalTransaction& tx, LocalQueryResults& result, const NsContext& ctx,
+void NamespaceImpl::CommitTransaction(LocalTransaction& tx, LocalQueryResults& result, const NsContext& parentCtx,
 									  QueryStatCalculator<LocalTransaction, long_actions::Logger>& queryStatCalculator) {
+	Error storageError;
+	NsContext ctx{parentCtx};
+	std::ignore = ctx.DeferStorageErrors(storageError);
 	Locker::WLockT wlck;
 
 	PerfStatCalculatorMT calc(updatePerfCounter_, enablePerfCounters_);
@@ -873,7 +885,7 @@ void NamespaceImpl::CommitTransaction(LocalTransaction& tx, LocalQueryResults& r
 	if (ctx.IsWalSyncItem()) {
 		checkSnapshotLSN(tx.GetLSN());
 	} else {
-		checkClusterStatus(tx.GetLSN());  // Check tx itself. Throw exception if false
+		checkClusterStatus(tx.GetLSN(), ctx.rdxContext.GetReplicationSender());	 // Check tx itself. Throw exception if false
 	}
 
 	logFmt(LogTrace, "[repl:{}]:{} CommitTransaction start", name_, wal_.GetServer());
@@ -1050,9 +1062,10 @@ void NamespaceImpl::CommitTransaction(LocalTransaction& tx, LocalQueryResults& r
 	if (!ctx.isCopiedNsRequest) {
 		queryStatCalculator.LogFlushDuration(*this, &NamespaceImpl::tryForceFlush, std::move(wlck));
 	}
+	ctx.ThrowOnStorageError();
 }
 
-void NamespaceImpl::doUpsert(ItemImpl& item, IdType id, bool doUpdate, TransactionContext* txCtx) {
+void NamespaceImpl::doUpsert(ItemImpl& item, IdType id, bool doUpdate, const IndexingVerdicts& verdicts, TransactionContext* txCtx) {
 	// upsert fields to indexes
 	assertrx(items_.exists(id));
 	auto& plData = items_[id];
@@ -1061,7 +1074,7 @@ void NamespaceImpl::doUpsert(ItemImpl& item, IdType id, bool doUpdate, Transacti
 	Payload pl(payloadType(), plData);
 
 	Payload plNew = item.GetPayload();
-	auto indexesCacheCleaner{GetIndexesCacheCleaner()};
+	auto indexesCacheCleaner{getIndexesCacheCleaner()};
 	Variant oldData;
 	h_vector<bool, 32> needUpdateCompIndexes;
 	if (doUpdate) {
@@ -1150,7 +1163,17 @@ void NamespaceImpl::doUpsert(ItemImpl& item, IdType id, bool doUpdate, Transacti
 				pl.Get(field, krefs);
 			}
 			if (krefs == skrefs) {
-				// Do not modify indexes, if documents content was not changed
+				// Do not modify indexes, if documents content was not changed.
+				// However, the item still may have crossed the indexing condition
+				if (verdicts.HasCondition(field)) {
+					bool needClearCache{false};
+					if (index.Reconcile(krefs, skrefs, id, verdicts[field], *strHolder_, needClearCache) && !isIndexSparse) {
+						pl.Set(field, krefs);
+					}
+					if (needClearCache) {
+						indexesCacheCleaner.Add(index);
+					}
+				}
 				continue;
 			}
 
@@ -1186,7 +1209,7 @@ void NamespaceImpl::doUpsert(ItemImpl& item, IdType id, bool doUpdate, Transacti
 		} else {
 			// Put value to index
 			bool needClearCache{false};
-			index.Upsert(krefs, skrefs, id, needClearCache);
+			index.Upsert(krefs, skrefs, id, verdicts[field], needClearCache);
 			if (needClearCache) {
 				indexesCacheCleaner.Add(index);
 			}
@@ -1206,6 +1229,14 @@ void NamespaceImpl::doUpsert(ItemImpl& item, IdType id, bool doUpdate, Transacti
 		bool needClearCache{false};
 		if (doUpdate) {
 			if (!needUpdateCompIndexes[field2 - indexes().firstCompositePos()]) {
+				if (verdicts.HasCondition(field2)) {
+					// Composite fields are the same, but the item still may have crossed the indexing condition
+					idxRef.Reconcile(Variant{plData}, id, verdicts[field2], *strHolder_, needClearCache);
+					if (needClearCache) {
+						indexesCacheCleaner.Add(idxRef);
+					}
+					continue;
+				}
 				bool refreshed = idxRef.RefreshCompositeKey(Variant{plData}, id);
 				assertrx_dbg(refreshed);
 				if (!refreshed) [[unlikely]] {
@@ -1217,7 +1248,7 @@ void NamespaceImpl::doUpsert(ItemImpl& item, IdType id, bool doUpdate, Transacti
 			assertrx_dbg(!oldData.IsNullValue());
 			idxRef.Delete(oldData, id, MustExist_True, *strHolder_, needClearCache);
 		}
-		std::ignore = idxRef.Upsert(Variant{plData}, id, needClearCache);
+		std::ignore = idxRef.Upsert(Variant{plData}, id, verdicts[field2], needClearCache);
 		if (needClearCache) {
 			indexesCacheCleaner.Add(idxRef);
 		}
@@ -1373,6 +1404,8 @@ void NamespaceImpl::doModifyItem(Item& item, ItemModifyMode mode, UpdatesContain
 	if (suggestedId.IsValid() && exists && suggestedId != realItem.first) [[unlikely]] {
 		throw Error(errParams, "Suggested ID doesn't correspond to real ID: {} vs {}", suggestedId, realItem.first);
 	}
+	// Conditions may throw on document values: evaluate before allocating a row or changing WAL and item accounting.
+	const IndexingVerdicts verdicts{indexes(), itemImpl->GetConstPayload()};
 	const IdType id = exists ? realItem.first : createItem(newPl.RealSize(), suggestedId, ctx);
 
 	replicateTmUpdateIfRequired(pendedRepl, oldTmV, ctx);
@@ -1387,21 +1420,19 @@ void NamespaceImpl::doModifyItem(Item& item, ItemModifyMode mode, UpdatesContain
 	item.setLSN(lsn);
 	item.setID(id);
 
-	doUpsert(*itemImpl, id, exists, ctx.txCtx);
+	doUpsert(*itemImpl, id, exists, verdicts, ctx.txCtx);
 
 	WrSerializer cjson;
 	std::ignore = itemImpl->GetCJSON(cjson, WithTagsMatcher_False);
 
-	saveTagsMatcherToStorage(true);
+	saveTagsMatcherToStorage(true, ctx.DeferredStorageError());
 	if (storage_.IsValid()) {
 		const FieldsSet* pk = pkFields();
 		assertrx(pk);
 		WrSerializer pkBuf, cjsonBuf;
-		pkBuf << kRxStorageItemPrefix;
-		newPl.SerializeFields(pkBuf, *pk);
-		cjsonBuf.PutUInt64(int64_t(lsn));
-		cjsonBuf.Write(cjson.Slice());
-		storage_.Write(pkBuf.Slice(), cjsonBuf.Slice());
+		const auto key = ItemStorageWriter::EncodeKey(ConstPayload{newPl.Type(), *newPl.Value()}, *pk, pkBuf);
+		const auto value = ItemStorageWriter::EncodeValue(lsn, cjson.Slice(), cjsonBuf);
+		ItemStorageWriter{storage_}.WriteEncoded(key, value);
 	}
 
 	markUpdated(exists ? IndexOptimization::Partial : IndexOptimization::Full, ctx);
@@ -1442,11 +1473,10 @@ RX_ALWAYS_INLINE VariantArray NamespaceImpl::getPkKeys(const ConstPayload& cpl, 
 }
 
 std::pair<Index*, int> NamespaceImpl::getPkIdx() const noexcept {
-	int pkPos = 0;
-	if (!indexRegistry_.TryGetIndexPos(kPKIndexName, pkPos)) {
-		return std::pair<Index*, int>(nullptr, -1);
+	if (const auto pkPos = indexRegistry_.TryGetIndexPos(kPKIndexName)) {
+		return {indexes()[*pkPos].get(), *pkPos};
 	}
-	return std::make_pair(indexes()[pkPos].get(), pkPos);
+	return {nullptr, -1};
 }
 
 RX_ALWAYS_INLINE SelectKeyResult NamespaceImpl::getPkDocs(const ConstPayload& cpl, bool inTransaction, const RdxContext& ctx) {
@@ -1647,9 +1677,9 @@ void NamespaceImpl::doUpdate(LocalQueryResults& result, UpdatesContainer& pended
 	// 	(!updateWithJson && !withExpressions && !query.HasLimit() && !query.HasOffset() && (result.Count() >= kWALStatementItemsThreshold));
 	constexpr bool statementReplication = false;
 
-	ItemModifier itemModifier(query.UpdateFields(), *this, pendedRepl, ctx, precomputedValues);
+	ns_item_modify::ItemModifier itemModifier(query.UpdateFields(), *this, pendedRepl, ctx, precomputedValues);
 	pendedRepl.reserve(pendedRepl.size() + result.Count());	 // Required for item-based replication only
-	const FieldsFilter pkFilter = FieldsFilter::FromFieldsSet(*pk, payloadType(), *this);
+	const FieldsFilter pkFilter = FieldsFilter::FromFieldsSet(*pk, payloadType(), metadataView());
 	for (auto& it : result) {
 		ItemRef& item = it.GetItemRef();
 		assertrx(items_.exists(item.Id()));
@@ -1673,7 +1703,7 @@ void NamespaceImpl::doUpdate(LocalQueryResults& result, UpdatesContainer& pended
 	result.getTagsMatcher(0) = tagsMatcher();
 	// Tx commit copies only item IDs from this QR and drops payloads, so holding vectors is wasted work.
 	if (!ctx.IsInTransaction()) {
-		result.GetFloatVectorsHolder().Add(*this, result.begin(), result.end(), FieldsFilter{query.SelectFilters(), *this});
+		result.GetFloatVectorsHolder().Add(*this, result.begin(), result.end(), FieldsFilter{query.SelectFilters(), metadataView()});
 	}
 	assertrx(ctx.IsInTransaction() ? !result.IsNamespaceAdded(this) : result.IsNamespaceAdded(this));
 
@@ -1765,21 +1795,18 @@ void NamespaceImpl::replicateItem(IdType itemId, const NsContext& ctx, bool stat
 	itemsDataSize_ -= oldItemCapacity;
 	itemsDataSize_ += pl.Value()->GetCapacity();
 
-	saveTagsMatcherToStorage(true);
+	saveTagsMatcherToStorage(true, ctx.DeferredStorageError());
 	if (storage_.IsValid()) {
 		assertrx(pk);
 		WrSerializer pkBuf, itemBuf;
+		const ItemStorageWriter writer{storage_};
 		if (modifyData.has_value()) {
-			Payload plSave(payloadType(), modifyData->pv);
-			pkBuf << kRxStorageItemPrefix;
-			plSave.SerializeFields(pkBuf, *pk);
-			storage_.Remove(pkBuf.Slice());
-			pkBuf.Reset();
+			const auto oldKey = ItemStorageWriter::EncodeKey(ConstPayload{payloadType(), modifyData->pv}, *pk, pkBuf);
+			writer.RemoveEncoded(oldKey);
 		}
-		pkBuf << kRxStorageItemPrefix;
-		pl.SerializeFields(pkBuf, *pk);
-		itemBuf.PutUInt64(uint64_t(pv.GetLSN()));
-		storage_.Write(pkBuf.Slice(), getItemWithVectors().GetCJSON(itemBuf));
+		const auto key = ItemStorageWriter::EncodeKey(ConstPayload{pl.Type(), *pl.Value()}, *pk, pkBuf);
+		const auto value = ItemStorageWriter::EncodeValue(pv.GetLSN(), getItemWithVectors(), itemBuf);
+		writer.WriteEncoded(key, value);
 	}
 }
 
@@ -1805,7 +1832,7 @@ void NamespaceImpl::doDelete(LocalQueryResults& result, UpdatesContainer& pended
 	if (!pk) {
 		throwCannotModifyNsWithoutPK();
 	}
-	const FieldsFilter pkFilter = FieldsFilter::FromFieldsSet(*pk, payloadType(), *this);
+	const FieldsFilter pkFilter = FieldsFilter::FromFieldsSet(*pk, payloadType(), metadataView());
 
 	ActiveQueryScope queryScope(query, QueryDelete, indexOptimizer_.StateRef(), strHolder_.get());
 	const auto tmStart = system_clock_w::now();
@@ -1844,30 +1871,52 @@ void NamespaceImpl::doDelete(LocalQueryResults& result, UpdatesContainer& pended
 	}
 }
 
-void NamespaceImpl::checkClusterRole(lsn_t originLsn) const {
-	switch (repl_.clusterStatus.role) {
+void NamespaceImpl::checkClusterRole(lsn_t originLsn, const ReplicationSender& sender) const {
+	const auto& status = repl_.clusterStatus;
+	switch (status.role) {
 		case ClusterOperationStatus::Role::None:
-			if (!originLsn.isEmpty()) [[unlikely]] {
-				throw Error(errWrongReplicationData, "Can't modify ns '{}' with 'None' replication status from node {}", name_,
-							originLsn.Server());
+			if (status.isPrimary) {
+				if (!originLsn.isEmpty()) [[unlikely]] {
+					throw Error(errWrongReplicationData, "Can't modify ns '{}' with 'None' replication status from node {}", name_,
+								originLsn.Server());
+				}
+			} else if (originLsn.isEmpty()) [[unlikely]] {
+				throw Error(errForbidden, "Can't modify ns '{}', which is replicated from the primary cluster", name_);
+			} else if (!sender.clusterTarget) [[unlikely]] {
+				throw Error(errWrongReplicationData, "Can't modify ns '{}', which is replicated from the primary cluster, from node {}",
+							name_, originLsn.Server());
 			}
 			break;
 		case ClusterOperationStatus::Role::SimpleReplica:
 			if (originLsn.isEmpty()) [[unlikely]] {
 				throw Error(errWrongReplicationData, "Can't modify replica's ns '{}' without origin LSN", name_, originLsn.Server());
 			}
-			break;
-		case ClusterOperationStatus::Role::ClusterReplica:
-			if (originLsn.isEmpty() || originLsn.Server() != repl_.clusterStatus.leaderId) [[unlikely]] {
-				throw Error(errWrongReplicationData, "Can't modify cluster ns '{}' with incorrect origin LSN: ({}) (s1:{} s2:{})", name_,
-							originLsn, originLsn.Server(), repl_.clusterStatus.leaderId);
+			if (sender.clusterTarget) [[unlikely]] {
+				throw Error(errWrongReplicationData, "Can't modify replica's ns '{}' from the primary cluster", name_);
 			}
 			break;
+		case ClusterOperationStatus::Role::ClusterReplica: {
+			// Records of the namespaces, replicated from the primary cluster, keep the primary's LSNs, so the leader is identified by
+			// the connection
+			const int leaderId = status.isPrimary ? originLsn.Server() : sender.clusterLeaderId;
+			if (originLsn.isEmpty() || sender.clusterTarget || leaderId != status.leaderId) [[unlikely]] {
+				throw Error(errWrongReplicationData, "Can't modify cluster ns '{}' with incorrect origin LSN: ({}) (s1:{} s2:{})", name_,
+							originLsn, leaderId, status.leaderId);
+			}
+			break;
+		}
 	}
 }
 
-void NamespaceImpl::checkClusterStatus(lsn_t originLsn) const {
-	checkClusterRole(originLsn);
+void NamespaceImpl::checkLeaderInitialSyncRole() const {
+	if (repl_.clusterStatus.role != ClusterOperationStatus::Role::None) [[unlikely]] {
+		throw Error(errWrongReplicationData, "Can't sync ns '{}' with '{}' replication status on leader's initial sync", name_,
+					repl_.clusterStatus.RoleStr());
+	}
+}
+
+void NamespaceImpl::checkClusterStatus(lsn_t originLsn, const ReplicationSender& sender) const {
+	checkClusterRole(originLsn, sender);
 	if (!originLsn.isEmpty() && wal_.LSNCounter() != originLsn.Counter()) [[unlikely]] {
 		throw Error(errWrongReplicationData, "Can't modify cluster ns '{}' with incorrect origin LSN: ({}). Expected counter value: ({})",
 					name_, originLsn, wal_.LSNCounter());
@@ -1902,6 +1951,7 @@ void NamespaceImpl::Select(LocalQueryResults& result, SelectCtxT& params, const 
 		NsSelecter selecter(this);
 		selecter(result, params, ctx);
 	} else {
+		throwIfSystem("Query to WAL"sv);
 		WALSelecter selecter(this, true);
 		selecter(result, params);
 	}
@@ -2035,102 +2085,48 @@ void NamespaceImpl::ResetPerfStat(const RdxContext& ctx) {
 	}
 }
 
-Error NamespaceImpl::loadLatestSysRecord(std::string_view baseSysTag, uint64_t& version, std::string& content) {
-	std::string key(baseSysTag);
-	key.append(".");
-	std::string latestContent;
-	version = 0;
-	Error err;
-	for (int i = 0; i < kSysRecordsBackupCount; ++i) {
-		content.clear();
-		Error status = storage_.Read(StorageOpts().FillCache(), std::string_view(key + std::to_string(i)), content);
-		if (!status.ok() && status.code() != errNotFound) [[unlikely]] {
-			logFmt(LogTrace, "Error on namespace service info(tag: {}, id: {}) load '{}': {}", baseSysTag, i, name_, status.what());
-			err = Error(errNotValid, "Error load namespace from storage '{}': {}", name_, status.what());
-			continue;
-		}
-
-		if (status.ok() && !content.empty()) {
-			Serializer ser(content.data(), content.size());
-			auto curVersion = ser.GetUInt64();
-			if (curVersion >= version) {
-				version = curVersion;
-				std::swap(latestContent, content);
-				content.clear();
-				err = Error();
-			}
-		}
-	}
-
-	if (latestContent.empty()) {
-		content.clear();
-		Error status = storage_.Read(StorageOpts().FillCache(), baseSysTag, content);
-		if (!content.empty()) {
-			logFmt(LogTrace, "Converting {} for {} to new format", baseSysTag, name_);
-			WrSerializer ser;
-			ser.PutUInt64(version);
-			ser.Write(std::string_view(content));
-			writeSysRecToStorage(ser.Slice(), baseSysTag, version, true);
-		}
-		if (!status.ok() && status.code() != errNotFound) [[unlikely]] {
-			return Error(errNotValid, "Error load namespace from storage '{}': {}", name_, status.what());
-		}
-		return status;
-	} else {
-		version++;
-	}
-	latestContent.erase(0, sizeof(uint64_t));
-	content = std::move(latestContent);
-	return err;
-}
-
 bool NamespaceImpl::loadIndexesFromStorage() {
 	// Check if indexes structures are ready.
 	assertrx(indexes().size() == 1);
 	assertrx(items_.empty());
 
-	std::string def;
-	Error status = loadLatestSysRecord(kStorageTagsPrefix, sysRecordsVersions_.tagsVersion, def);
-	if (!status.ok() && status.code() != errNotFound) {
-		throw status;
+	auto record = sysRecordsStorage().Read(SysRecordsStorage::Key::TagsMatcher);
+	if (!record.status.ok() && record.status.code() != errNotFound) {
+		throw record.status;
 	}
-	if (!def.empty()) {
-		Serializer ser(def.data(), def.size());
+	if (!record.content.empty()) {
+		Serializer ser(record.content.data(), record.content.size());
 		indexRegistry_.GetTagsMatcher().deserialize(ser);
 		indexRegistry_.GetTagsMatcher().clearUpdated();
 		logFmt(LogInfo, "[tm:{}]:{}: TagsMatcher was loaded from storage. tm: {{ state_token: {:#08x}, version: {} }}", name_,
 			   wal_.GetServer(), tagsMatcher().stateToken(), tagsMatcher().version());
-		logFmt(LogTrace, "Loaded tags(version: {}) of namespace {}:\n{}",
-			   sysRecordsVersions_.tagsVersion ? sysRecordsVersions_.tagsVersion - 1 : 0, name_, tagsMatcher().Dump());
+		logFmt(LogTrace, "Loaded tags of namespace {}:\n{}", name_, tagsMatcher().Dump());
 	}
 
-	def.clear();
-	status = loadLatestSysRecord(kStorageSchemaPrefix, sysRecordsVersions_.schemaVersion, def);
-	if (!status.ok() && status.code() != errNotFound) {
-		throw status;
+	record = sysRecordsStorage().Read(SysRecordsStorage::Key::Schema);
+	if (!record.status.ok() && record.status.code() != errNotFound) {
+		throw record.status;
 	}
-	if (!def.empty()) {
+	if (!record.content.empty()) {
 		schema_ = std::make_shared<Schema>();
-		Serializer ser(def.data(), def.size());
-		status = schema_->FromJSON(ser.GetSlice());
+		Serializer ser(record.content.data(), record.content.size());
+		const auto status = schema_->FromJSON(ser.GetSlice());
 		if (!status.ok()) {
 			throw status;
 		}
 		std::string_view schemaStr = schema_->GetJSON();
 		// NOLINTNEXTLINE(bugprone-suspicious-stringview-data-usage)
 		schemaStr = std::string_view(schemaStr.data(), std::min(schemaStr.size(), kMaxSchemaCharsToPrint));
-		logFmt(LogInfo, "Loaded schema(version: {}) of the namespace '{}'. First {} symbols of the schema are: '{}'",
-			   sysRecordsVersions_.schemaVersion ? sysRecordsVersions_.schemaVersion - 1 : 0, name_, schemaStr.size(), schemaStr);
+		logFmt(LogInfo, "Loaded schema of namespace '{}'. First {} symbols of the schema are: '{}'", name_, schemaStr.size(), schemaStr);
 	}
 
-	def.clear();
-	status = loadLatestSysRecord(kStorageIndexesPrefix, sysRecordsVersions_.idxVersion, def);
-	if (!status.ok() && status.code() != errNotFound) {
-		throw status;
+	record = sysRecordsStorage().Read(SysRecordsStorage::Key::Indexes);
+	if (!record.status.ok() && record.status.code() != errNotFound) {
+		throw record.status;
 	}
 
-	if (!def.empty()) {
-		Serializer ser(def.data(), def.size());
+	if (!record.content.empty()) {
+		Serializer ser(record.content.data(), record.content.size());
 		const uint32_t dbMagic = ser.GetUInt32();
 		const uint32_t dbVer = ser.GetUInt32();
 		if (dbMagic != kStorageMagic) {
@@ -2142,15 +2138,24 @@ bool NamespaceImpl::loadIndexesFromStorage() {
 			return false;
 		}
 
+		enum { kDisableTmVersionIncrement = false };
+		std::vector<IndexDef> conditionalIndexes;
+		Error schemaError;
 		int count = int(ser.GetVarUInt());
 		while (count--) {
 			std::string_view indexData = ser.GetVString();
 			auto indexDef = IndexDef::FromJSON(giftStr(indexData));
+			if (indexDef && !indexDef->IndexingCondition().empty()) {
+				// Stored index order may place a condition before the sparse index its field name refers to.
+				conditionalIndexes.emplace_back(*indexDef);
+				*indexDef = IndexDef{indexDef->Name(),		indexDef->JsonPaths(), indexDef->IndexTypeStr(),
+									 indexDef->FieldType(), indexDef->Opts(),	   indexDef->ExpireAfter()};
+			}
 			Error err;
 			if (indexDef) {
 				try {
 					ns_indexes::Validator{indexRegistry_}.VerifyUpsertIndex("add", *indexDef, itemsCount());
-					addIndex(*indexDef, false);
+					addIndex(*indexDef, kDisableTmVersionIncrement);
 				} catch (const Error& e) {
 					err = e;
 				} catch (std::exception& e) {
@@ -2161,6 +2166,23 @@ bool NamespaceImpl::loadIndexesFromStorage() {
 			}
 			if (!err.ok()) {
 				logFmt(LogError, "Error adding index '{}': {}", indexDef ? indexDef->Name() : "?", err.what());
+				if (schemaError.ok()) {
+					schemaError = Error(err.code(), "Cannot restore index '{}' in namespace '{}': {}", indexDef ? indexDef->Name() : "?",
+										name_, err.what());
+				}
+			}
+		}
+		if (!conditionalIndexes.empty() && !schemaError.ok()) {
+			// A missing index can turn a condition's index reference into a different, valid JSON-path binding.
+			throw schemaError;
+		}
+		for (const auto& indexDef : conditionalIndexes) {
+			try {
+				// Bind against the full schema before loading documents, without rewriting storage or WAL.
+				std::ignore = ns_indexes::TransactionDDL{*this}.UpdateIndex(indexDef, kDisableTmVersionIncrement);
+			} catch (const Error& err) {
+				throw Error(err.code(), "Cannot restore indexing_condition of index '{}' in namespace '{}': {}", indexDef.Name(), name_,
+							err.what());
 			}
 		}
 	}
@@ -2172,23 +2194,20 @@ bool NamespaceImpl::loadIndexesFromStorage() {
 		}
 	}
 
-	logFmt(LogTrace, "Loaded index structure(version {}) of namespace '{}'\n{}",
-		   sysRecordsVersions_.idxVersion ? sysRecordsVersions_.idxVersion - 1 : 0, name_, payloadType()->ToString());
+	logFmt(LogTrace, "Loaded index structure of namespace '{}'\n{}", name_, payloadType()->ToString());
 
 	return true;
 }
 
 void NamespaceImpl::loadReplStateFromStorage() {
-	std::string json;
-	Error status = loadLatestSysRecord(kStorageReplStatePrefix, sysRecordsVersions_.replVersion, json);
-	if (!status.ok() && status.code() != errNotFound) {
-		throw status;
+	auto record = sysRecordsStorage().Read(SysRecordsStorage::Key::ReplState);
+	if (!record.status.ok() && record.status.code() != errNotFound) {
+		throw record.status;
 	}
 
-	if (!json.empty()) {
-		logFmt(LogTrace, "[load_repl:{}]:{} Loading replication state(version {}) of namespace {}: {}", name_, wal_.GetServer(),
-			   sysRecordsVersions_.replVersion ? sysRecordsVersions_.replVersion - 1 : 0, name_, json);
-		repl_.FromJSON(giftStr(json));
+	if (!record.content.empty()) {
+		logFmt(LogTrace, "[load_repl:{}]:{} Loading replication state of namespace {}: {}", name_, wal_.GetServer(), name_, record.content);
+		repl_.FromJSON(giftStr(record.content));
 	}
 	{
 		WrSerializer serLog;
@@ -2198,22 +2217,7 @@ void NamespaceImpl::loadReplStateFromStorage() {
 	}
 }
 
-void NamespaceImpl::loadMetaFromStorage() {
-	StorageOpts opts;
-	opts.FillCache(false);
-	auto dbIter = storage_.GetCursor(opts);
-	size_t prefixLen = kStorageMetaPrefix.length();
-
-	for (dbIter->Seek(kStorageMetaPrefix);
-		 dbIter->Valid() && dbIter->GetComparator().Compare(dbIter->Key(), kStorageMetaPrefix + kFFFFFFFF) < 0; dbIter->Next()) {
-		std::string_view keySlice = dbIter->Key();
-		if (keySlice.length() >= prefixLen) {
-			meta_.emplace(keySlice.substr(prefixLen), dbIter->Value());
-		}
-	}
-}
-
-void NamespaceImpl::saveIndexesToStorage() {
+void NamespaceImpl::saveIndexesToStorage(Error* deferredError) {
 	// clear ItemImpl pool on payload change
 	pool_.clear();
 
@@ -2224,7 +2228,6 @@ void NamespaceImpl::saveIndexesToStorage() {
 	logFmt(LogTrace, "Namespace::saveIndexesToStorage ({})", name_);
 
 	WrSerializer ser;
-	ser.PutUInt64(sysRecordsVersions_.idxVersion);
 	ser.PutUInt32(kStorageMagic);
 	ser.PutUInt32(kStorageVersion);
 
@@ -2238,13 +2241,15 @@ void NamespaceImpl::saveIndexesToStorage() {
 		ser.PutVString(wrser.Slice());
 	}
 
-	writeSysRecToStorage(ser.Slice(), kStorageIndexesPrefix, sysRecordsVersions_.idxVersion, true);
-
-	saveTagsMatcherToStorage(false);
-	saveReplStateToStorage();
+	WrSerializer tags;
+	tagsMatcher().serialize(tags);
+	const std::array records{SysRecordsStorage::Record{.key = SysRecordsStorage::Key::Indexes, .value = ser.Slice()},
+							 SysRecordsStorage::Record{.key = SysRecordsStorage::Key::TagsMatcher, .value = tags.Slice()}};
+	sysRecordsStorage(deferredError).Write(records);
+	saveReplStateToStorage(deferredError);
 }
 
-void NamespaceImpl::saveSchemaToStorage() {
+void NamespaceImpl::saveSchemaToStorage(Error* deferredError) {
 	if (!storage_.IsValid()) {
 		return;
 	}
@@ -2256,47 +2261,41 @@ void NamespaceImpl::saveSchemaToStorage() {
 	}
 
 	WrSerializer ser;
-	ser.PutUInt64(sysRecordsVersions_.schemaVersion);
 	{
 		auto sliceHelper = ser.StartSlice();
 		schema_->GetJSON(ser);
 	}
 
-	writeSysRecToStorage(ser.Slice(), kStorageSchemaPrefix, sysRecordsVersions_.schemaVersion, true);
-
-	saveTagsMatcherToStorage(false);
-	saveReplStateToStorage();
+	WrSerializer tags;
+	tagsMatcher().serialize(tags);
+	const std::array records{SysRecordsStorage::Record{.key = SysRecordsStorage::Key::Schema, .value = ser.Slice()},
+							 SysRecordsStorage::Record{.key = SysRecordsStorage::Key::TagsMatcher, .value = tags.Slice()}};
+	sysRecordsStorage(deferredError).Write(records);
+	saveReplStateToStorage(deferredError);
 }
 
-void NamespaceImpl::saveReplStateToStorage(bool direct) {
-	if (!storage_.IsValid()) {
-		return;
+void NamespaceImpl::saveReplStateToStorage(Error* deferredError) {
+	if (storage_.IsValid()) {
+		logFmt(LogTrace, "Namespace::saveReplStateToStorage ({})", name_);
+
+		WrSerializer ser;
+		JsonBuilder builder(ser);
+		ReplicationState st = getReplState();
+		st.GetJSON(builder);
+		builder.End();
+		sysRecordsStorage(deferredError).Write(ser.Slice(), SysRecordsStorage::Key::ReplState);
 	}
-
-	if (direct) {
-		replStateUpdates_.store(0, std::memory_order_release);
-	}
-
-	logFmt(LogTrace, "Namespace::saveReplStateToStorage ({})", name_);
-
-	WrSerializer ser;
-	ser.PutUInt64(sysRecordsVersions_.replVersion);
-	JsonBuilder builder(ser);
-	ReplicationState st = getReplState();
-	st.GetJSON(builder);
-	builder.End();
-	writeSysRecToStorage(ser.Slice(), kStorageReplStatePrefix, sysRecordsVersions_.replVersion, direct);
+	replStateUpdates_.store(0, std::memory_order_release);
 }
 
-void NamespaceImpl::saveTagsMatcherToStorage(bool clearUpdate) {
+void NamespaceImpl::saveTagsMatcherToStorage(bool clearUpdate, Error* deferredError) {
 	if (storage_.IsValid() && tagsMatcher().isUpdated()) {
 		WrSerializer ser;
-		ser.PutUInt64(sysRecordsVersions_.tagsVersion);
 		tagsMatcher().serialize(ser);
-		if (clearUpdate) {	// Update flags should be cleared after some items updates (to replicate tagsmatcher with WALItemModify record)
+		sysRecordsStorage(deferredError).Write(ser.Slice(), SysRecordsStorage::Key::TagsMatcher);
+		if (clearUpdate) {	// Clear after metadata is accepted; a deferred failure retains its pending storage record.
 			indexRegistry_.GetTagsMatcher().clearUpdated();
 		}
-		writeSysRecToStorage(ser.Slice(), kStorageTagsPrefix, sysRecordsVersions_.tagsVersion, false);
 		logFmt(LogTrace, "Saving tags of namespace {}:\n{}", name_, tagsMatcher().Dump());
 	}
 }
@@ -2322,13 +2321,19 @@ void NamespaceImpl::EnableStorage(const std::string& path, StorageOpts opts, Sto
 					throw Error(errLogic, "Cannot enable storage for namespace '{}' on path '{}' - {}", name_, path, status.what());
 				}
 			} else {
-				success = loadIndexesFromStorage();
+				try {
+					success = loadIndexesFromStorage();
+				} catch (...) {
+					// Replication state is not loaded yet; prevent the destructor from saving incomplete state.
+					storage_.Close();
+					throw;
+				}
 				if (!success && !opts.IsDropOnFileFormatError()) [[unlikely]] {
 					storage_.Close();
 					throw Error(errLogic, "Cannot enable storage for namespace '{}' on path '{}': format error", name_, dbpath);
 				}
 				loadReplStateFromStorage();
-				loadMetaFromStorage();
+				userMetadata_.LoadFromStorage(storage_);
 			}
 			if (!success && opts.IsDropOnFileFormatError()) {
 				logFmt(LogWarning, "Dropping storage for namespace '{}' on path '{}' due to format error", name_, dbpath);
@@ -2358,7 +2363,7 @@ std::shared_ptr<const Schema> NamespaceImpl::GetSchemaPtr(const RdxContext& ctx)
 	return schema_;
 }
 
-void NamespaceImpl::SetClusterOperationStatus(ClusterOperationStatus&& status, const RdxContext& ctx) {
+void NamespaceImpl::SetClusterOperationStatus(ClusterRoleStatus&& status, const RdxContext& ctx) {
 	auto wlck = simpleWLock(ctx);
 	switch (status.role) {
 		case ClusterOperationStatus::Role::None:
@@ -2373,11 +2378,42 @@ void NamespaceImpl::SetClusterOperationStatus(ClusterOperationStatus&& status, c
 			break;
 	}
 
-	repl_.clusterStatus = std::move(status);
-	saveReplStateToStorage(true);
+	static_cast<ClusterRoleStatus&>(repl_.clusterStatus) = std::move(status);
+	saveReplStateToStorage();
+}
+
+void NamespaceImpl::ResetClusterOperationStatus(int expectedLeaderId, const RdxContext& ctx) {
+	auto wlck = simpleWLock(ctx);
+	if (repl_.clusterStatus.role != ClusterOperationStatus::Role::SimpleReplica || repl_.clusterStatus.leaderId != expectedLeaderId) {
+		return;
+	}
+	wal_.OnNewLeaderSet(wal_.GetServer());
+	repl_.clusterStatus = ClusterOperationStatus{};
+	saveReplStateToStorage();
+}
+
+void NamespaceImpl::SetIsPrimary(IsPrimary isPrimary, const RdxContext& ctx) {
+	throwIfSystem("Ownership change"sv);
+	auto wlck = simpleWLock(ctx);
+	// Ownership is changed on the RAFT leader (by the primary cluster or the user) and relayed from it to the followers
+	const auto& status = repl_.clusterStatus;
+	const lsn_t originLsn = ctx.GetOriginLSN();
+	const bool canChange = (originLsn.isEmpty() || ctx.IsClusterTargetReplication())
+							   ? status.role == ClusterOperationStatus::Role::None
+							   : status.role == ClusterOperationStatus::Role::ClusterReplica && originLsn.Server() == status.leaderId;
+	if (!canChange) [[unlikely]] {
+		throw Error(errWrongReplicationData, "Can't change ownership of ns '{}' with role '{}' (leader {}) from node {}", name_,
+					status.RoleStr(), status.leaderId, originLsn.Server());
+	}
+	if (status.isPrimary != *isPrimary) {
+		logFmt(LogInfo, "[repl:{}]:{} Changing ownership: is_primary={}", name_, wal_.GetServer(), *isPrimary);
+		repl_.clusterStatus.isPrimary = *isPrimary;
+		saveReplStateToStorage();
+	}
 }
 
 void NamespaceImpl::ApplySnapshotChunk(const SnapshotChunk& ch, bool isInitialLeaderSync, const RdxContext& ctx) {
+	throwIfSystem("Snapshot"sv);
 	UpdatesContainer pendedRepl;
 	SnapshotHandler handler(*this);
 
@@ -2390,7 +2426,11 @@ void NamespaceImpl::ApplySnapshotChunk(const SnapshotChunk& ch, bool isInitialLe
 	CounterGuardAIR32 cg(cancelCommitCnt_);
 	auto wlck = dataWLock(ctx, true);
 	cg.Reset();
-	checkClusterRole(ctx);
+	if (isInitialLeaderSync) {
+		checkLeaderInitialSyncRole();
+	} else {
+		checkClusterRole(ctx);
+	}
 
 	handler.ApplyChunk(ch, isInitialLeaderSync, pendedRepl);
 	if (ch.IsLastChunk()) {
@@ -2401,14 +2441,23 @@ void NamespaceImpl::ApplySnapshotChunk(const SnapshotChunk& ch, bool isInitialLe
 }
 
 void NamespaceImpl::GetSnapshot(Snapshot& snapshot, const SnapshotOpts& opts, const RdxContext& ctx) {
+	throwIfSystem("Snapshot"sv);
 	SnapshotHandler handler(*this);
 	auto rlck = rLock(ctx);
 	snapshot = handler.CreateSnapshot(opts);
 }
 
+// System namespaces are not replicated, while their WAL and snapshots would expose the reserved meta and the unmasked DSNs
+void NamespaceImpl::throwIfSystem(std::string_view operation) const {
+	if (isSystem()) [[unlikely]] {
+		throw Error(errForbidden, "{} is not available for the system namespace '{}'", operation, name_);
+	}
+}
+
 void NamespaceImpl::SetTagsMatcher(TagsMatcher&& tm, const RdxContext& rdxCtx) {
 	UpdatesContainer pendedRepl;
-	const NsContext ctx{rdxCtx};
+	Error storageError;
+	const NsContext ctx{rdxCtx, storageError};
 
 	// Intentionally do not set cancelCommit_ here - this method is called by system activities, not by user
 	auto wlck = dataWLock(rdxCtx);
@@ -2531,7 +2580,7 @@ void NamespaceImpl::removeExpiredItems(RdxActivityContext* ctx) {
 	const NsContext nsCtx{rdxCtx};
 	{
 		auto rlck = rLock(rdxCtx);
-		if (repl_.clusterStatus.role != ClusterOperationStatus::Role::None) {
+		if (repl_.clusterStatus.IsReplica()) {
 			return;
 		}
 	}
@@ -2657,7 +2706,7 @@ void NamespaceImpl::setTagsMatcher(TagsMatcher&& tm, UpdatesContainer& pendedRep
 	pendedRepl.emplace_back(ctx.IsInTransaction() ? updates::URType::SetTagsMatcherTx : updates::URType::SetTagsMatcher, name_, lsn,
 							repl_.nsVersion, ctx.EmitterServerId(), std::move(tm));
 
-	saveTagsMatcherToStorage(true);
+	saveTagsMatcherToStorage(true, ctx.DeferredStorageError());
 }
 
 void NamespaceImpl::BackgroundRoutine(RdxActivityContext* ctx) {
@@ -2667,16 +2716,18 @@ void NamespaceImpl::BackgroundRoutine(RdxActivityContext* ctx) {
 	if (replStateUpdates) {
 		auto wlck = simpleWLock(nsCtx.rdxContext);
 		if (replStateUpdates_.load(std::memory_order_relaxed)) {
-			saveReplStateToStorage(false);
-			replStateUpdates_.store(0, std::memory_order_relaxed);
+			// The pending record is retried by storage flushing, which also reports the storage error.
+			// An I/O failure must not suppress TTL, optimization or other background maintenance.
+			Error storageError;
+			saveReplStateToStorage(&storageError);
 		}
 	}
 	optimizeIndexes(nsCtx);
 	try {
 		removeExpiredItems(ctx);
 	} catch (Error& e) {
-		// Catch exception from AwaitInitialSync in WLock for cluster replica in follower mode
-		if (e.code() != errWrongReplicationData) {
+		// Catch exception from AwaitInitialSync in WLock for cluster replica in follower mode or without the running RAFT cluster
+		if (e.code() != errWrongReplicationData && e.code() != errTerminated) {
 			throw e;
 		}
 	}
@@ -2783,11 +2834,8 @@ void NamespaceImpl::RebuildIVFIndex(std::string_view index, float dataPart, cons
 		for (auto& idx : indexes()) {
 			rebuildSingleIndex(idx.get());
 		}
-	} else {
-		int indexId = -1;
-		if (indexRegistry_.TryGetIndexPos(index, indexId)) {
-			rebuildSingleIndex(indexes()[indexId].get());
-		}
+	} else if (const auto indexId = indexRegistry_.TryGetIndexPos(index)) {
+		rebuildSingleIndex(indexes()[*indexId].get());
 	}
 }
 
@@ -2795,7 +2843,7 @@ void NamespaceImpl::DeleteStorage(const RdxContext& ctx) {
 	auto wlck = simpleWLock(ctx);
 	if (!isTemporary()) {
 		// Should not be able to delete non-temporary follower's storage with user's request
-		checkClusterRole(ctx.GetOriginLSN());
+		checkClusterRole(ctx);
 	}
 
 	storage_.Destroy();
@@ -2810,29 +2858,8 @@ void NamespaceImpl::CloseStorage(const RdxContext& ctx) {
 
 	auto wlck = simpleWLock(ctx);
 
-	saveReplStateToStorage(true);
-	replStateUpdates_.store(0, std::memory_order_relaxed);
+	saveReplStateToStorage();
 	storage_.Close();
-}
-
-std::string NamespaceImpl::sysRecordName(std::string_view sysTag, uint64_t version) {
-	std::string backupRecord(sysTag);
-	static_assert(kSysRecordsBackupCount && ((kSysRecordsBackupCount & (kSysRecordsBackupCount - 1)) == 0),
-				  "kBackupsCount has to be power of 2");
-	backupRecord.append(".").append(std::to_string(version & (kSysRecordsBackupCount - 1)));
-	return backupRecord;
-}
-
-void NamespaceImpl::writeSysRecToStorage(std::string_view data, std::string_view sysTag, uint64_t& version, bool direct) {
-	size_t iterCount = (version > 0) ? 1 : kSysRecordsFirstWriteCopies;
-	for (size_t i = 0; i < iterCount; ++i, ++version) {
-		unaligned::write<uint64_t>(const_cast<char*>(data.data()), version);
-		if (direct) {
-			storage_.WriteSync(StorageOpts().FillCache().Sync(0 == version), sysRecordName(sysTag, version), data);
-		} else {
-			storage_.Write(sysRecordName(sysTag, version), data);
-		}
-	}
 }
 
 Item NamespaceImpl::NewItem(const RdxContext& ctx) {
@@ -2851,15 +2878,6 @@ std::string NamespaceImpl::GetMeta(const std::string& key, const RdxContext& ctx
 	return getMeta(key);
 }
 
-std::string NamespaceImpl::getMeta(const std::string& key) const {
-	if (key.empty()) [[unlikely]] {
-		throw Error(errParams, "Empty key is not supported");
-	}
-
-	auto it = meta_.find(key);
-	return it == meta_.end() ? std::string() : it->second;
-}
-
 // Put metadata to storage by key
 void NamespaceImpl::PutMeta(const std::string& key, std::string_view data, const RdxContext& rdxCtx) {
 	UpdatesContainer pendedRepl;
@@ -2875,13 +2893,7 @@ void NamespaceImpl::PutMeta(const std::string& key, std::string_view data, const
 }
 
 void NamespaceImpl::putMeta(const std::string& key, std::string_view data, UpdatesContainer& pendedRepl, const NsContext& ctx) {
-	if (key.empty()) [[unlikely]] {
-		throw Error(errParams, "Empty key is not supported");
-	}
-
-	meta_[key] = std::string(data);
-
-	storage_.Write(kStorageMetaPrefix + key, data);
+	userMetadata_.Put(key, data, storage_);
 
 	processWalRecord(WALRecord(WalPutMeta, key, data, ctx.IsInTransaction()), ctx);
 	pendedRepl.emplace_back(ctx.IsInTransaction() ? updates::URType::PutMetaTx : updates::URType::PutMeta, name_, wal_.LastLSN(),
@@ -2891,12 +2903,6 @@ void NamespaceImpl::putMeta(const std::string& key, std::string_view data, Updat
 std::vector<std::string> NamespaceImpl::EnumMeta(const RdxContext& ctx) {
 	auto rlck = rLock(ctx);
 	return enumMeta();
-}
-
-std::vector<std::string> NamespaceImpl::enumMeta() const {
-	std::vector<std::string> keys(meta_.size());
-	transform(meta_.begin(), meta_.end(), keys.begin(), [](const auto& pair) { return pair.first; });
-	return keys;
 }
 
 // Delete metadata from storage by key
@@ -2914,16 +2920,11 @@ void NamespaceImpl::DeleteMeta(const std::string& key, const RdxContext& rdxCtx)
 }
 
 void NamespaceImpl::deleteMeta(const std::string& key, UpdatesContainer& pendedRepl, const NsContext& ctx) {
-	if (key.empty()) [[unlikely]] {
-		throw Error(errParams, "Empty key is not supported");
-	}
 	if (ctx.IsInTransaction()) [[unlikely]] {
 		throw Error(errParams, "DeleteMeta command not supported in transaction mode");
 	}
 
-	meta_.erase(key);
-
-	storage_.Remove(kStorageMetaPrefix + key);
+	userMetadata_.Remove(key, storage_);
 
 	processWalRecord(WALRecord(WalDeleteMeta, key, ctx.IsInTransaction()), ctx);
 	pendedRepl.emplace_back(updates::URType::DeleteMeta, name_, wal_.LastLSN(), repl_.nsVersion, ctx.EmitterServerId(), key, std::string());
@@ -2978,43 +2979,36 @@ void NamespaceImpl::setFieldsBasedOnPrecepts(ItemImpl* ritem, UpdatesContainer& 
 		skrefs.clear<false>();
 		if (sqlFunc.isFunction) {
 			functions::FunctionInvoker funcInvoker{precomputedValues, *this, payloadType(), replUpdates};
-			PayloadDataExtractor dep{ritem->Value(), payloadType(), *this, tagsMatcher()};
+			PayloadDataExtractor dep{ritem->Value(), payloadType(), metadataView(), tagsMatcher()};
 			skrefs.emplace_back(funcInvoker.Invoke(functions::Create(functions::ParsedFunction(sqlFunc)), ctx, dep));
 		} else {
 			skrefs.emplace_back(make_key_string(sqlFunc.value));
 		}
-		int index = 0;
 		bool unsafe = ritem->IsUnsafe();
 		ritem->Unsafe(false);
 		auto unsafeGuard = reindexer::MakeScopeGuard([unsafe, ritem]() { ritem->Unsafe(unsafe); });
 
-		auto checkAndConvert = [&]() {
-			const auto& indexOpts = indexes()[index]->Opts();
-			if (indexOpts.IsArray()) [[unlikely]] {
+		if (const auto indexPos = indexRegistry_.TryGetIndexPosByNameOrJsonPath(sqlFunc.field, EnableMultiJsonPath_True)) {
+			const auto& index = *indexes()[*indexPos];
+			if (index.Opts().IsArray()) [[unlikely]] {
 				throw Error(errLogic, "Precepts are not allowed for array fields ('{}')", sqlFunc.field);
 			}
-			IndexType indexType = indexes()[index]->Type();
-			if (IsComposite(indexType)) [[unlikely]] {
+			if (IsComposite(index.Type())) [[unlikely]] {
 				throw Error(errLogic, "Precepts are not allowed for composite indexes ('{}')", sqlFunc.field);
 			}
-			KeyValueType itp = indexes()[index]->KeyType();
-			std::ignore = skrefs.back().convert(itp);
-		};
-
-		if (indexRegistry_.TryGetIndexPosByNameOrJsonPath(sqlFunc.field, index, EnableMultiJsonPath_True)) {
-			checkAndConvert();
-			const FieldsSet& fields = indexes()[index]->Fields();
+			std::ignore = skrefs.back().convert(index.KeyType());
+			const FieldsSet& fields = index.Fields();
 			assertrx_throw(fields.size());
-			if (index >= indexes().firstSparsePos()) {
+			if (*indexPos >= indexes().firstSparsePos()) {
 				ritem->ModifyField(fields.getJsonPath(0), skrefs, FieldModeSet);
 			} else {
-				if (!ritem->IsIndexFieldSet(index)) {
+				if (!ritem->IsIndexFieldSet(*indexPos)) {
 					const auto& fieldType = payloadType().Field(*fields.begin());
 					const auto& jps = fieldType.JsonPaths();
 					assertrx_throw(jps.size());
 					ritem->ModifyField(jps[0], skrefs, FieldModeSet);
 				}
-				ritem->SetField(index, std::move(skrefs));
+				ritem->SetField(*indexPos, std::move(skrefs));
 			}
 		} else {
 			ritem->ModifyField(sqlFunc.field, skrefs, FieldModeSet);
@@ -3024,28 +3018,10 @@ void NamespaceImpl::setFieldsBasedOnPrecepts(ItemImpl* ritem, UpdatesContainer& 
 
 int64_t NamespaceImpl::GetSerial(std::string_view fieldName, std::string_view alternativeFieldName, UpdatesContainer& replUpdates,
 								 const NsContext& ctx) {
-	int64_t counter = kStorageSerialInitial;
-
-	std::string key(kSerialPrefix);
-	key.append(fieldName);
-	auto ser = getMeta(key);
-	if (ser != "") {
-		counter = reindexer::stoll(ser) + 1;
-	}
-	if (alternativeFieldName != fieldName) {
-		std::string alternativeKey(kSerialPrefix);
-		alternativeKey.append(alternativeFieldName);
-		ser = getMeta(alternativeKey);
-		if (ser != "") {
-			int64_t alternativeCounter = reindexer::stoll(ser) + 1;
-			if (alternativeCounter > counter) {
-				counter = alternativeCounter;
-			}
-		}
-	}
-	std::string s = std::to_string(counter);
-	putMeta(key, std::string_view(s), replUpdates, ctx);
-	return counter;
+	const auto counter = userMetadata_.GetNextSerial(fieldName, alternativeFieldName);
+	const auto value = std::to_string(counter.value);
+	putMeta(counter.key, value, replUpdates, ctx);
+	return counter.value;
 }
 
 void NamespaceImpl::FillResult(LocalQueryResults& result, const IdSetPlain& ids) const {
@@ -3063,11 +3039,11 @@ void NamespaceImpl::getFromJoinCache(ConstQueryImpl q, const JoinedQuery& jq, jo
 	getFromJoinCacheImpl(out);
 }
 
-void NamespaceImpl::getFromJoinCache(ConstQueryImpl q, joins::CacheRes& out) const {
+void NamespaceImpl::getFromJoinCache(ConstQueryImpl q, bool mayUsePreselectedValues, joins::CacheRes& out) const {
 	if (config_.cacheMode == CacheModeOff || !indexOptimizer_.IsOptimizationCompleted() || q.HasVolatileExpressions()) {
 		return;
 	}
-	out.key.SetData(q);
+	out.key.SetData(q, mayUsePreselectedValues);
 	getFromJoinCacheImpl(out);
 }
 
@@ -3105,8 +3081,8 @@ void NamespaceImpl::putToJoinCache(joins::CacheRes& res, joins::CacheVal&& val) 
 }
 
 const FieldsSet* NamespaceImpl::pkFields() const noexcept {
-	if (int pkPos = 0; indexRegistry_.TryGetIndexPos(kPKIndexName, pkPos)) {
-		return &indexes()[pkPos]->Fields();
+	if (const auto pkPos = indexRegistry_.TryGetIndexPos(kPKIndexName)) {
+		return &indexes()[*pkPos]->Fields();
 	}
 	return nullptr;
 }
@@ -3133,7 +3109,7 @@ void NamespaceImpl::processWalRecord(WALRecord&& wrec, const NsContext& ctx, lsn
 }
 
 void NamespaceImpl::replicateAsync(updates::UpdateRecord&& rec, const RdxContext& ctx) {
-	const auto replWard = ctx.BeforeSimpleState(Activity::WaitReplication);
+	// Skip replication activity ward here - async operation is always fast
 	if (!isTemporary()) {
 		auto err = observers_.SendAsyncUpdate(std::move(rec), ctx);
 		if (!err.ok()) {
@@ -3143,6 +3119,7 @@ void NamespaceImpl::replicateAsync(updates::UpdateRecord&& rec, const RdxContext
 }
 
 void NamespaceImpl::replicateAsync(UpdatesContainer&& recs, const RdxContext& ctx) {
+	// Skip replication activity ward here - async operation is always fast
 	if (!isTemporary()) {
 		auto err = observers_.SendAsyncUpdates(std::move(recs), ctx);
 		if (!err.ok()) [[unlikely]] {
@@ -3164,35 +3141,20 @@ bool NamespaceImpl::IsFulltextOrVector(std::string_view indexName, const RdxCont
 std::shared_ptr<const reindexer::QueryEmbedder> NamespaceImpl::QueryEmbedder(std::string_view fieldName, const RdxContext& ctx) const {
 	auto rlck = rLock(ctx);
 
-	int idxNo = NotSet;
-	if (!indexRegistry_.TryGetIndexPosByNameOrJsonPath(fieldName, idxNo)) [[unlikely]] {
+	const auto idxNo = indexRegistry_.TryGetIndexPosByNameOrJsonPath(fieldName);
+	if (!idxNo) [[unlikely]] {
 		throw Error(errParams, "Can't find field by name or json path: '{}'", fieldName);
 	}
-	if (idxNo >= payloadType().NumFields()) [[unlikely]] {
+	if (*idxNo >= payloadType().NumFields()) [[unlikely]] {
 		throw Error(errParams, "Can't use embedding with sparse/composite indexes ('{}')", fieldName);
 	}
-	const auto& type = payloadType().Field(idxNo);
+	const auto& type = payloadType().Field(*idxNo);
 	const auto& embedder = type.QueryEmbedder();
 	if (embedder) {
 		return embedder;
 	}
 
 	throw Error(errNotValid, "Trying to find knn by string. No Embedder configured for index '{}'", fieldName);
-}
-
-void NamespaceImpl::IndexesCacheCleaner::Add(Index& idx) noexcept {
-	// Each ordered index may affect SortOrders of the other indexes
-	requiresCleanup_ = requiresCleanup_ || idx.IsOrdered();
-}
-
-NamespaceImpl::IndexesCacheCleaner::~IndexesCacheCleaner() {
-	if (requiresCleanup_) {
-		for (auto& idx : ns_.indexes()) {
-			if (idx->IsSupportSortedIdsBuild()) {
-				idx->ClearCache();
-			}
-		}
-	}
 }
 
 void NamespaceImpl::throwIndexUpsertErrorWithPKInfo(const ConstPayload& pl, const std::exception& err) {
@@ -3240,12 +3202,12 @@ void NamespaceImpl::backgroundHNSWIndexesQuantization(RdxActivityContext* ctx) {
 void NamespaceImpl::quantize(std::string_view indexName, const RdxContext& ctx) {
 	auto rlock = rLock(ctx);
 
-	auto getFloatVectorIndex = [this, indexName](int& idx) {
-		return indexRegistry_.TryGetIndexPos(indexName, idx) ? dynamic_cast<FloatVectorIndex*>(indexes()[idx].get()) : nullptr;
+	auto getFloatVectorIndex = [this, indexName]() {
+		const auto idx = indexRegistry_.TryGetIndexPos(indexName);
+		return idx ? dynamic_cast<FloatVectorIndex*>(indexes()[*idx].get()) : nullptr;
 	};
 
-	int idx = -1;
-	auto index = getFloatVectorIndex(idx);
+	auto index = getFloatVectorIndex();
 	if (!index || !index->QuantizationAvailable()) {
 		return;
 	}
@@ -3267,7 +3229,7 @@ void NamespaceImpl::quantize(std::string_view indexName, const RdxContext& ctx) 
 	rlock.unlock();
 	auto wlock = simpleWLock(ctx);
 	// This is necessary in order to avoid accessing invalid memory, if this index is deleted between lock captures.
-	index = getFloatVectorIndex(idx);
+	index = getFloatVectorIndex();
 	if (!index) {
 		throw Error(errLogic,
 					"NamespaceImpl::backgroundHNSWIndexesQuantization ({}): Quantization was interrupted due to index '{}' deletion", name_,

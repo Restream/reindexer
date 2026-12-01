@@ -18,6 +18,12 @@ struct ReplicationStateV2;
 struct ClusterOperationStatus;
 class DSN;
 struct SQLSuggestions;
+struct ClusterControlRequestData;
+struct ClusterControlResponseData;
+
+namespace cluster {
+struct RaftInfo;
+}
 
 namespace sharding {
 struct ShardingControlRequestData;
@@ -204,6 +210,9 @@ public:
 	Error Status(bool forceCheck = false) noexcept;
 	/// Get version of the Reindexer server that is connected to
 	Error Version(std::string&) noexcept;
+	/// Get capabilities, negotiated with the server on login
+	/// @param caps - capabilities
+	Error GetServerCapabilities(BindingCapabilities& caps) noexcept;
 	/// Allocate new transaction for namespace
 	/// @param nsName - Name of namespace
 	CoroTransaction NewTransaction(std::string_view nsName) noexcept;
@@ -218,6 +227,9 @@ public:
 	/// @param nsName - Name of namespace
 	/// @param state - result state
 	Error GetReplState(std::string_view nsName, ReplicationStateV2& state) noexcept;
+	/// Get raft status of the remote node
+	/// @param info - status of the remote node
+	Error GetRaftInfo(cluster::RaftInfo& info) noexcept;
 	/// Set namespace's cluster opertation status
 	/// @param nsName - Name of namespace
 	/// @param status - new status
@@ -252,6 +264,11 @@ public:
 	/// @param response - control response
 	Error ShardingControlRequest(const sharding::ShardingControlRequestData& request,
 								 sharding::ShardingControlResponseData& response) noexcept;
+
+	/// Execute cluster control request
+	/// @param request - control params
+	/// @param response - control response
+	Error ClusterControlRequest(const ClusterControlRequestData& request, ClusterControlResponseData& response) noexcept;
 
 	/// Add cancelable context
 	/// @param cancelCtx - context pointer

@@ -35,9 +35,8 @@ struct [[nodiscard]] DistinctHasher {
 			h = (h * VariantArray::kHashMagic) ^
 				v.Type().EvaluateOneOf(
 					[&](concepts::OneOf<KeyValueType::Int64, KeyValueType::Double, KeyValueType::Float, KeyValueType::String,
-										KeyValueType::Bool, KeyValueType::Int, KeyValueType::Uuid, KeyValueType::Null> auto) noexcept {
-						return v.Hash();
-					},
+										KeyValueType::Bool, KeyValueType::Int, KeyValueType::Uuid, KeyValueType::Null> auto) noexcept
+						-> size_t { return v.Hash(); },
 					[&](KeyValueType::Composite) -> size_t {
 						if constexpr (isCompositeSupported == IsCompositeSupported::Yes) {
 							return ConstPayload(type_, static_cast<const PayloadValue&>(v)).GetHash(fields_);
@@ -67,7 +66,7 @@ struct [[nodiscard]] CompareVariantVector {
 		for (unsigned i = 0; i < v1.size(); i++) {
 			const bool res = v1[i].Type().EvaluateOneOf(
 				[&](concepts::OneOf<KeyValueType::Int64, KeyValueType::Double, KeyValueType::Float, KeyValueType::String,
-									KeyValueType::Bool, KeyValueType::Int, KeyValueType::Uuid, KeyValueType::Null> auto) {
+									KeyValueType::Bool, KeyValueType::Int, KeyValueType::Uuid, KeyValueType::Null> auto) -> bool {
 					return v1[i].Compare<NotComparable::Return, kDefaultNullsHandling>(v2[i]) == ComparationResult::Eq;
 				},
 				[&](KeyValueType::Composite) -> bool {
@@ -107,7 +106,7 @@ struct [[nodiscard]] LessDistinctVector {
 			}
 			const bool res = v1[i].Type().EvaluateOneOf(
 				[&](concepts::OneOf<KeyValueType::Int64, KeyValueType::Double, KeyValueType::Float, KeyValueType::String,
-									KeyValueType::Bool, KeyValueType::Int, KeyValueType::Uuid, KeyValueType::Null> auto) {
+									KeyValueType::Bool, KeyValueType::Int, KeyValueType::Uuid, KeyValueType::Null> auto) -> bool {
 					return v1[i].Compare<NotComparable::Return, kDefaultNullsHandling>(v2[i]) == ComparationResult::Lt;
 				},
 				[&](KeyValueType::Composite) -> bool {

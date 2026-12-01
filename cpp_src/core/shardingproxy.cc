@@ -90,6 +90,7 @@ using ImplCallBackT = ReindexerImpl::CallbackT;
 
 ShardingProxy::ShardingProxy(ReindexerConfig cfg)
 	: impl_(std::move(cfg), activities_,
+			// FIXME: #2713 Fix masking for the action
 			{{{"apply_sharding_config", ImplCallBackT::Type::User},
 			  [this](const gason::JsonNode& action, const ImplCallBackT::ExtrasT&, const RdxContext& ctx) {
 				  auto& locallyNode = action["locally"];
@@ -222,17 +223,7 @@ void ShardingProxy::obtainConfigForResetRouting(std::optional<cluster::ShardingC
 	}
 }
 
-int64_t ShardingProxy::generateSourceId() const {
-	using namespace std::chrono;
-	int64_t sourceId = duration_cast<microseconds>(system_clock_w::now().time_since_epoch()).count();
-	sourceId &= ~cluster::ShardingConfig::serverIdMask;
-	int64_t serverId = impl_.GetServerID();
-	if (serverId < 0 || serverId >= 1000) {
-		throw Error(errParams, "Incorrect serverId({}) for sharding config sourceId generation.", serverId);
-	}
-	sourceId |= (serverId << cluster::ShardingConfig::serverIdPos);
-	return sourceId;
-}
+int64_t ShardingProxy::generateSourceId() const { return cluster::ConfigSourceId::Generate(impl_.GetServerID(), ShardingSourceId::NotSet); }
 
 Error ShardingProxy::handleNewShardingConfig(const gason::JsonNode& configJSON, const RdxContext& ctx) noexcept {
 	try {
@@ -1318,9 +1309,8 @@ Error ShardingProxy::DumpIndex(std::ostream& os, std::string_view nsName, std::s
 	return impl_.DumpIndex(os, nsName, index, ctx);
 }
 
-Error ShardingProxy::ClusterControlRequest(const ClusterControlRequestData& request) {
-	//
-	return impl_.ClusterControlRequest(request);
+Error ShardingProxy::ClusterControlRequest(const ClusterControlRequestData& request, ClusterControlResponseData& response) {
+	return impl_.ClusterControlRequest(request, response);
 }
 
 Error ShardingProxy::SuggestLeader(const cluster::NodeData& suggestion, cluster::NodeData& response) {

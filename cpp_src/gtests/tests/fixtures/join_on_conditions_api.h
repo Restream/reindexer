@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/keyvalue/condition_comparison.h"
 #include "join_selects_api.h"
 
 namespace reindexer_tests {
@@ -41,18 +42,20 @@ public:
 	}
 
 	static bool CompareVariants(const Variant& v1, const Variant& v2, CondType condType) {
+		const auto result = reindexer::CompareForCondition<reindexer::WithString::No, reindexer::NotComparable::Return,
+														   reindexer::kWhereCompareNullHandling>(v1, v2);
 		switch (condType) {
 			case CondLt:
-				return (v1 < v2);
+				return result == reindexer::ComparationResult::Lt;
 			case CondLe:
-				return (v1 < v2) || (v1 == v2);
+				return result & reindexer::ComparationResult::Le;
 			case CondGt:
-				return (v1 > v2);
+				return result == reindexer::ComparationResult::Gt;
 			case CondGe:
-				return (v1 > v2) || (v1 == v2);
+				return result & reindexer::ComparationResult::Ge;
 			case CondSet:
 			case CondEq:
-				return (v1 == v2);
+				return result == reindexer::ComparationResult::Eq;
 			case CondAny:
 			case CondRange:
 			case CondAllSet:

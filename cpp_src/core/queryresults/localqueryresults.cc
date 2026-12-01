@@ -140,7 +140,7 @@ std::string LocalQueryResults::Dump() const {
 	std::string buf;
 	for (size_t i = 0; i < items_.Size(); ++i) {
 		if (i != 0) {
-			buf += ",";
+			buf += ',';
 		}
 		buf += std::to_string(items_.GetItemRef(i).Id().ToNumber());
 		if (Joined().empty()) {
@@ -150,19 +150,19 @@ std::string LocalQueryResults::Dump() const {
 		auto joinIt = itemIt.GetJoined();
 		const auto joinedItemsCount{joinIt.GetItemsCount()};
 		if (joinedItemsCount > 0) {
-			buf += "[";
+			buf += '[';
 			for (auto fieldIt = joinIt.Begin(); fieldIt != joinIt.End(); ++fieldIt) {
 				if (fieldIt != joinIt.Begin()) {
-					buf += ";";
+					buf += ';';
 				}
 				for (int j = 0; j < fieldIt.ItemsCount(); ++j) {
 					if (j != 0) {
-						buf += ",";
+						buf += ',';
 					}
 					buf += std::to_string(fieldIt[j].Id().ToNumber());
 				}
 			}
-			buf += "]";
+			buf += ']';
 		}
 	}
 	return buf;
@@ -502,7 +502,7 @@ Error LocalQueryResults::IteratorImpl<QR>::GetCSV(WrSerializer& ser, CsvOrdering
 		assertrx(qr_->ctxs.size() > itemRef.Nsid());
 		auto& nsCtx = qr_->ctxs[itemRef.Nsid()];
 
-		if (itemRef.Value().IsFree()) {
+		if (itemRef.Value().IsFree()) [[unlikely]] {
 			return Error(errNotFound, "Item not found");
 		}
 
@@ -539,7 +539,7 @@ Error LocalQueryResults::IteratorImpl<QR>::GetCJSON(WrSerializer& ser, bool with
 		assertrx(qr_->ctxs.size() > nsid);
 		const auto& ctx = qr_->ctxs[nsid];
 
-		if (itemRef.Value().IsFree()) {
+		if (itemRef.Value().IsFree()) [[unlikely]] {
 			return Error(errNotFound, "Item not found");
 		}
 
@@ -567,12 +567,12 @@ Item LocalQueryResults::IteratorImpl<QR>::GetItem(bool enableHold) {
 	if (itemRef.Raw()) [[unlikely]] {
 		return Item(rawWALRecordError());
 	}
-	if (qr_->ctxs.size() <= itemRef.Nsid()) {
+	if (qr_->ctxs.size() <= itemRef.Nsid()) [[unlikely]] {
 		return Item(Error(errNotFound, "QueryResults does not have namespace context and unable to create Item object"));
 	}
 	const auto& ctx = qr_->ctxs[itemRef.Nsid()];
 
-	if (itemRef.Value().IsFree()) {
+	if (itemRef.Value().IsFree()) [[unlikely]] {
 		return Item(Error(errNotFound, "Item not found"));
 	}
 

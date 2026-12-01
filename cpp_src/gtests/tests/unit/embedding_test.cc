@@ -1,4 +1,5 @@
 #include "gtests/tests/fixtures/embedding_test.h"
+#include <gmock/gmock.h>
 #include "core/embedding/embedderscache.h"
 #include "core/embedding/protocol/iembed_protocol.h"
 #include "core/system_ns_names.h"
@@ -1856,6 +1857,62 @@ TEST_F(EmbeddingTest, SkipEmbeddingStrategy) {
 	};
 	changeIndexAndCheck(FloatVectorIndexOpts::EmbedderOpts::Strategy::EmptyOnly);
 	changeIndexAndCheck(FloatVectorIndexOpts::EmbedderOpts::Strategy::Strict);
+}
+
+TEST_F(EmbeddingTest, SkipEmbeddingInUpdate) {
+	constexpr static auto kNsName = "ns_skip_embedding_update"sv;
+	const static std::string kFieldNameIvf{"ivf_index"};
+	const static std::string kJsonPathIvf{"vector"};
+	const static std::string kFieldNameFirst{"first"};
+	constexpr static size_t kDimension = 3;
+
+	FloatVectorIndexOpts::EmbedderOpts embedder;
+	embedder.strategy = FloatVectorIndexOpts::EmbedderOpts::Strategy::Always;
+	embedder.endpointUrl = "http://127.0.0.1:8000";
+	embedder.fields = {kFieldNameFirst};
+
+	FloatVectorIndexOpts::EmbeddingOpts embedding;
+	embedding.upsertEmbedder = embedder;
+
+	rt.OpenNamespace(kNsName);
+	rt.DefineNamespaceDataset(kNsName, {IndexDeclaration{kFieldNameId, "hash", "int", IndexOpts{}.PK(), 0},
+										IndexDeclaration{kFieldNameFirst, "hash", "string", IndexOpts(), 0}});
+	rt.AddIndex(kNsName, reindexer::IndexDef{kFieldNameIvf,
+											 {kJsonPathIvf},
+											 "ivf",
+											 "float_vector",
+											 IndexOpts{}.SetFloatVector(IndexIvf, FloatVectorIndexOpts{}
+																					  .SetDimension(kDimension)
+																					  .SetNCentroids(20)
+																					  .SetMetric(reindexer::VectorMetric::L2)
+																					  .SetEmbedding(embedding))});
+	const std::vector<float> buf{1.0, 2.0, 3.0};
+	auto item = rt.NewItem(kNsName);
+	item[kFieldNameId] = 0;
+	item[kFieldNameIvf] = reindexer::ConstFloatVectorView{buf};
+	item.SetPrecepts({kFieldNameIvf + "=skip_embedding()"});
+	rt.Upsert(kNsName, item);
+
+	// Embedder is unavailable, so the update is successful only if the embedding was skipped
+	int i = 0;
+	for (const std::string& field : {kFieldNameIvf, kJsonPathIvf, kFieldNameIvf + "[0]", kJsonPathIvf + "[0]"}) {
+		const auto newField = fmt::format("new_field_{}", i);
+		const auto value = fmt::format("value_{}", i++);
+		const auto sql =
+			fmt::format("UPDATE {} SET {} = 1, {} = '{}', {} = skip_embedding()", kNsName, newField, kFieldNameFirst, value, field);
+		reindexer::QueryResults qr;
+		const auto err = rt.reindexer->ExecSQL(sql, qr);
+		ASSERT_TRUE(err.ok()) << sql << ": " << err.what();
+		ASSERT_EQ(qr.Count(), 1) << sql;
+
+		const auto selected = rt.Select(Query{kNsName}.SelectAllFields());
+		ASSERT_EQ(selected.Count(), 1) << sql;
+		const auto json = selected.begin().GetJSON();
+		ASSERT_TRUE(json.has_value()) << sql << ": " << json.error().what();
+		EXPECT_THAT(*json, ::testing::HasSubstr(fmt::format(R"("{}":1)", newField))) << sql;
+		EXPECT_THAT(*json, ::testing::HasSubstr(fmt::format(R"("{}":"{}")", kFieldNameFirst, value))) << sql;
+		EXPECT_THAT(*json, ::testing::HasSubstr(fmt::format(R"("{}":[1.0,2.0,3.0])", kJsonPathIvf))) << sql;
+	}
 }
 
 }  // namespace reindexer_tests

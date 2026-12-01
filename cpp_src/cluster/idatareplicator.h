@@ -18,9 +18,14 @@ struct [[nodiscard]] IDataSyncer {
 	virtual void AwaitInitialSync(const RdxContext& ctx) const = 0;
 	virtual bool IsInitialSyncDone(const NamespaceName& nsName) const = 0;
 	virtual bool IsInitialSyncDone() const = 0;
+	virtual bool IsClusterNamespace(std::string_view nsName) const = 0;
 
 	virtual ~IDataSyncer() = default;
 };
+
+[[noreturn]] inline void throwNotInSecondaryRaftConfig(std::string_view nsName) {
+	throw Error(errParams, "Namespace '{}' is not in the RAFT config of the secondary cluster", nsName);
+}
 
 }  // namespace cluster
 }  // namespace reindexer

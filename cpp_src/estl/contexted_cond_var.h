@@ -1,50 +1,48 @@
 #pragma once
 
-#include <cassert>
 #include <condition_variable>
 #include <string_view>
+#include <utility>
+#include "condition_variable.h"
 #include "contexted_locks.h"
 
 namespace reindexer {
+namespace details {
 
-class [[nodiscard]] contexted_cond_var {
+template <typename cond_var>
+class [[nodiscard]] contexted_cond_var_impl {
 public:
-	using CondVarType = std::condition_variable_any;
+	using cond_var_t = cond_var;
 
-	explicit contexted_cond_var(milliseconds __chk_timeout = kDefaultCondChkTime)
-		: _M_cond_var(new CondVarType), _M_chk_timeout(__chk_timeout) {}
-	contexted_cond_var(contexted_cond_var&& other) = delete;
-	contexted_cond_var(const contexted_cond_var&) = delete;
-	contexted_cond_var& operator=(const contexted_cond_var&) = delete;
-	contexted_cond_var& operator=(contexted_cond_var&& other) = delete;
+	explicit contexted_cond_var_impl(milliseconds check_interval = kDefaultCondChkTime) : _M_check_interval(check_interval) {}
+	contexted_cond_var_impl(const contexted_cond_var_impl&) = delete;
+	contexted_cond_var_impl(contexted_cond_var_impl&&) = delete;
+	contexted_cond_var_impl& operator=(const contexted_cond_var_impl&) = delete;
+	contexted_cond_var_impl& operator=(contexted_cond_var_impl&&) = delete;
 
-	template <typename _Lock, typename _Predicate, typename _ContextT>
-	void wait(_Lock& __lock, _Predicate __p, const _ContextT& __context) {
+	template <typename Lock, typename Predicate, typename Context>
+	void wait(Lock& lock, Predicate predicate, const Context& context) {
 		using namespace std::string_view_literals;
-		assert(_M_cond_var);
-		// const auto lockWard = _M_context->BeforeLock(_Mutex::mark);
-		if (_M_chk_timeout.count() > 0 && __context.IsCancelable()) {
-			while (!_M_cond_var->wait_for(__lock, _M_chk_timeout, __p)) {
-				ThrowOnCancel(__context, "Context was canceled or timed out (condition variable)"sv);
+		if (_M_check_interval.count() > 0 && context.IsCancelable()) {
+			while (!_M_cond_var.wait_for(lock, _M_check_interval, predicate)) {
+				ThrowOnCancel(context, "Context was canceled or timed out (condition variable)"sv);
 			}
 		} else {
-			_M_cond_var->wait(__lock, std::move(__p));
+			_M_cond_var.wait(lock, std::move(predicate));
 		}
 	}
 
-	void notify_all() {
-		assert(_M_cond_var);
-		_M_cond_var->notify_all();
-	}
-
-	void notify_one() {
-		assert(_M_cond_var);
-		_M_cond_var->notify_one();
-	}
+	void notify_all() noexcept { _M_cond_var.notify_all(); }
+	void notify_one() noexcept { _M_cond_var.notify_one(); }
 
 private:
-	std::unique_ptr<CondVarType> _M_cond_var;
-	milliseconds _M_chk_timeout;
+	cond_var_t _M_cond_var;
+	milliseconds _M_check_interval;
 };
+
+}  // namespace details
+
+using contexted_cond_var = details::contexted_cond_var_impl<std::condition_variable_any>;
+using contexted_mutex_cond_var = details::contexted_cond_var_impl<condition_variable>;
 
 }  // namespace reindexer

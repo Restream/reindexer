@@ -25,7 +25,7 @@ const reindexer::SemVersion kMinSubscriptionV4RxVersion("4.15.0");
 
 constexpr BindingCapabilities kServerCaps{kBindingCapabilityQrIdleTimeouts | kBindingCapabilityResultsWithShardIDs |
 										  kBindingCapabilityIncarnationTags | kBindingCapabilityComplexRank |
-										  kBindingCapabilityQueryFormatV2};
+										  kBindingCapabilityQueryFormatV2 | kBindingCapabilityAsyncClusterReplication};
 
 h_vector<int32_t, 4> pack2vec(p_string pack) {
 	// Get array of TagsMatcher versions from serialized string
@@ -76,7 +76,8 @@ Error RPCServer::Ping(cproto::Context&) {
 
 Error RPCServer::Login(cproto::Context& ctx, p_string login, p_string password, p_string db, std::optional<bool> createDBIfMissing,
 					   std::optional<bool> checkClusterID, std::optional<int> expectedClusterID, std::optional<p_string> clientRxVersion,
-					   std::optional<p_string> appName, std::optional<int64_t> bindingCaps, std::optional<p_string> replToken) {
+					   std::optional<p_string> appName, std::optional<int64_t> bindingCaps, std::optional<p_string> replToken,
+					   std::optional<bool> clusterTarget, std::optional<int> clusterLeaderId) {
 	if (ctx.GetClientData()) {
 		return Error(errParams, "Already logged in");
 	}
@@ -101,6 +102,7 @@ Error RPCServer::Login(cproto::Context& ctx, p_string login, p_string password, 
 
 	clientData->rxVersion = clientRxVersion ? SemVersion(std::string_view(clientRxVersion.value())) : SemVersion();
 	clientData->pusher.SetWriter(ctx.writer);
+	clientData->replicationSender = {.clusterTarget = clusterTarget.value_or(false), .clusterLeaderId = clusterLeaderId.value_or(-1)};
 	if (replToken) {
 		clientData->replToken = make_key_string(std::move(*replToken));
 	}
@@ -756,9 +758,10 @@ Reindexer RPCServer::getDB(cproto::Context& ctx, UserRole role) {
 			return db->NeedTraceActivity()
 					   ? db->WithContextParams(ctx.call->execTimeout, ctx.call->lsn, ctx.call->emitterServerId, ctx.call->shardId,
 											   ctx.call->shardingParallelExecution, clientData->replToken, needMaskingDSN, ctx.clientAddr,
-											   clientData->auth.Login().Str(), clientData->connID)
+											   clientData->auth.Login().Str(), clientData->connID, clientData->replicationSender)
 					   : db->WithContextParams(ctx.call->execTimeout, ctx.call->lsn, ctx.call->emitterServerId, ctx.call->shardId,
-											   ctx.call->shardingParallelExecution, clientData->replToken, needMaskingDSN);
+											   ctx.call->shardingParallelExecution, clientData->replToken, needMaskingDSN,
+											   clientData->replicationSender);
 		}
 	}
 	throw Error(errParams, "Database is not opened, you should open it first");
@@ -952,6 +955,7 @@ Snapshot& RPCServer::getSnapshot(cproto::Context& ctx, int& id) {
 			throw Error(errLogic, "Too many paralell snapshots");
 		}
 		id = data->snapshots.size();
+		// NOLINTNEXTLINE(modernize-use-emplace): Construct the snapshot before growing the vector.
 		data->snapshots.emplace_back(std::make_pair(Snapshot(), true));
 	}
 
@@ -995,6 +999,7 @@ Error RPCServer::fetchSnapshotRecords(cproto::Context& ctx, int id, int64_t offs
 		const auto st = snapshot->ClusterOperationStat();
 		args.emplace_back(st.leaderId);
 		args.emplace_back(int(st.role));
+		args.emplace_back(st.isPrimary);
 	}
 	if (++it == snapshot->end()) {
 		freeSnapshot(ctx, id);
@@ -1335,7 +1340,16 @@ Error RPCServer::ClusterControlRequest(cproto::Context& ctx, p_string data) {
 	if (!err.ok()) {
 		return err;
 	}
-	return getDB(ctx, kRoleDBAdmin).ClusterControlRequest(req);
+	ClusterControlResponseData res;
+	err = getDB(ctx, kRoleDBAdmin).ClusterControlRequest(req, res);
+	if (err.ok() && res.type != ClusterControlRequestData::Type::Empty) {
+		// Unmasked DSNs are available for the DBAdmin's role
+		WrSerializer ser;
+		res.GetJSON(ser);
+		auto slice = ser.Slice();
+		ctx.Return({cproto::Arg(p_string(&slice))});
+	}
+	return err;
 }
 
 Error RPCServer::SetTagsMatcher(cproto::Context& ctx, p_string ns, int64_t statetoken, int64_t version, p_string data) {

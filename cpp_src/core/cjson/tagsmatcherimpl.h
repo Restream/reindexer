@@ -83,7 +83,7 @@ public:
 		return pathCache_.Lookup(path);
 	}
 	void BuildTagsCache(WasUpdated&);
-	void UpdatePayloadType(PayloadType, std::span<std::unique_ptr<Index>> sparseIndexes, WasUpdated&, NeedChangeTmVersion);
+	void UpdatePayloadType(PayloadType, std::span<const std::unique_ptr<Index>> sparseIndexes, WasUpdated&, NeedChangeTmVersion);
 	void UpdatePayloadType(PayloadType, const std::vector<SparseIndexData>& sparseIndexes, WasUpdated&, NeedChangeTmVersion);
 	void AddSparseIndex(const Index&);
 	void DropSparseIndex(std::string_view name);

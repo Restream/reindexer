@@ -1,7 +1,5 @@
 #include "expression_evaluator.h"
 
-#include "core/namespace/namespaceimpl.h"
-
 namespace reindexer {
 
 namespace {
@@ -28,6 +26,7 @@ VariantArray ExpressionEvaluator::Evaluate(const ExpressionAst& ast, IItemValues
 		.forField = forField,
 		.whereMode = false,
 		.fieldBindings = {},
+		.functionFieldBindings = {},
 		.updateIndexBindings = updateIndexBindings,
 		.nowTimes = nullptr,
 		.fieldScratch = fieldScratch,

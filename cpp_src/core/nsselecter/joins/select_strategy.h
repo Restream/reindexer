@@ -1,29 +1,33 @@
 #pragma once
 
+#include <algorithm>
+#include <span>
+#include <tuple>
+#include "core/nsselecter/joins/items_processor.h"
 #include "core/nsselecter/joins/preselect.h"
-#include "core/nsselecter/nsselecter.h"
+#include "core/nsselecter/selectctx.h"
 #include "core/nsselecter/selectctx_traits.h"
-#include "core/queryresults/localqueryresults.h"
 #include "tools/logger.h"
 
 namespace reindexer::joins {
 
 template <typename SelectCtxT>
+class SelectStrategy;
+
+template <typename SelectCtxT>
 class [[nodiscard]] SelectStrategyContract {
 public:
-	explicit SelectStrategyContract(SelectCtxT& selectCtx, NamespaceImpl& ns) : selectCtx_{selectCtx}, ns_{ns} {}
+	explicit SelectStrategyContract(SelectCtxT& selectCtx) noexcept : selectCtx_{selectCtx} {}
 
 	void InitializeSortOrders() {}
 	void DisableBtreeIndexOptimization() {}
 	void FetchPreSelectResults(SelectIteratorContainer&) {}
-	void SetPreSelectValuesAfterSorting() {}
-	bool BuildPreSelect(SelectIteratorContainer&, SortingEntries&, LogLevel) { return true; }
+	void SetPreSelectValuesAfterSorting(std::span<const PayloadValue>) {}
 	bool ExecutePreSelect(int) { return true; }
 	void BuildSelectIteratorsOfIndexedFields(int&, IsRanked, SelectIteratorContainer&, const RdxContext&, const FtFunction::Ptr&) {}
 
 protected:
 	SelectCtxT& selectCtx_;
-	NamespaceImpl& ns_;
 };
 
 template <>
@@ -31,7 +35,15 @@ class [[nodiscard]] SelectStrategy<JoinPreSelectCtx> : private SelectStrategyCon
 	using Base = SelectStrategyContract<JoinPreSelectCtx>;
 
 public:
-	explicit SelectStrategy(JoinPreSelectCtx& selectCtx, NamespaceImpl& ns) : SelectStrategyContract(selectCtx, ns) {}
+	struct [[nodiscard]] PreSelectBuildData {
+		size_t maxScanIterations;
+		int64_t maxIterationsIdSetPreSelect;
+		const PayloadType& payloadType;
+		const TagsMatcher& tagsMatcher;
+		const NamespaceName& nsName;
+	};
+
+	explicit SelectStrategy(JoinPreSelectCtx& selectCtx) noexcept : SelectStrategyContract(selectCtx) {}
 
 	using Base::FetchPreSelectResults;
 	using Base::BuildSelectIteratorsOfIndexedFields;
@@ -44,19 +56,19 @@ public:
 
 	RX_ALWAYS_INLINE void DisableBtreeIndexOptimization() { selectCtx_.preSelect.Result().btreeIndexOptimizationEnabled = false; }
 
-	bool BuildPreSelect(SelectIteratorContainer& iterators, SortingEntries& sortBy, LogLevel logLevel) {
+	bool BuildPreSelect(SelectIteratorContainer& iterators, SortingEntries& sortBy, LogLevel logLevel, const PreSelectBuildData& data) {
 		auto& preSelect = selectCtx_.preSelect.Result();
 		if (auto sortFieldEntry = selectCtx_.sortingContext.sortFieldEntryIfOrdered(); sortFieldEntry) {
 			preSelect.sortOrder = PreSelect::SortOrderContext{.index = sortFieldEntry->index, .sortingEntry = sortFieldEntry->data};
 		}
-		preSelect.properties.emplace(std::min(static_cast<int64_t>(iterators.GetPlanningBudget()),
-											  static_cast<int64_t>(NsSelecter::GetMaxScanIterations(ns_, selectCtx_.sortingContext))),
-									 ns_.config().maxIterationsIdSetPreSelect);
+		preSelect.properties.emplace(
+			std::min(static_cast<int64_t>(iterators.GetPlanningBudget()), static_cast<int64_t>(data.maxScanIterations)),
+			data.maxIterationsIdSetPreSelect);
 		auto& preselectProps = preSelect.properties.value();
 		assertrx_throw(preselectProps.maxIterationsIdSetPreSelect > PreSelect::MaxIterationsForValuesOptimization);
 		if (preSelect.storedValuesOptStatus == PreSelect::ValuesOptimizationStatus::Enabled &&
 			preselectProps.qresMaxIterations <= PreSelect::MaxIterationsForValuesOptimization) {
-			preSelect.payload.template emplace<PreSelect::Values>(ns_.payloadType(), ns_.tagsMatcher());
+			preSelect.payload.template emplace<PreSelect::Values>(data.payloadType, data.tagsMatcher, data.nsName);
 		} else {
 			preselectProps.isLimitExceeded = (preselectProps.qresMaxIterations >= preselectProps.maxIterationsIdSetPreSelect);
 			preselectProps.isUnorderedIndexSort =
@@ -84,12 +96,12 @@ public:
 		return true;
 	}
 
-	RX_ALWAYS_INLINE void SetPreSelectValuesAfterSorting() {
+	RX_ALWAYS_INLINE void SetPreSelectValuesAfterSorting(std::span<const PayloadValue> items) {
 		std::visit(overloaded{[&](PreSelect::Values& values) {
 								  for (const auto& it : values) {
 									  ItemRef& iref = it.GetItemRef();
 									  if (!iref.ValueInitialized()) {
-										  iref.SetValue(ns_.items_[iref.Id()]);
+										  iref.SetValue(items[iref.Id().ToNumber()]);
 									  }
 								  }
 							  },
@@ -103,12 +115,11 @@ class [[nodiscard]] SelectStrategy<JoinSelectCtx> : private SelectStrategyContra
 	using Base = SelectStrategyContract<JoinSelectCtx>;
 
 public:
-	explicit SelectStrategy(JoinSelectCtx& selectCtx, NamespaceImpl& ns) : SelectStrategyContract(selectCtx, ns) {}
+	explicit SelectStrategy(JoinSelectCtx& selectCtx) noexcept : SelectStrategyContract(selectCtx) {}
 
 	using Base::DisableBtreeIndexOptimization;
 	using Base::SetPreSelectValuesAfterSorting;
 	using Base::BuildSelectIteratorsOfIndexedFields;
-	using Base::BuildPreSelect;
 
 	RX_ALWAYS_INLINE void InitializeSortOrders() {
 		// If sort orders are disabled in the current join query,
@@ -141,7 +152,7 @@ public:
 		// Main sorting index must be the same during join preselect build and execution
 		assertrx_throw(selectCtx_.preSelect.Result().sortOrder.index == selectCtx_.sortingContext.sortIndexIfOrdered());
 		if (selectCtx_.preSelect.Mode() == PreSelectMode::ForInsertion &&
-			maxIterations > long(selectCtx_.preSelect.MainQueryMaxIterations()) * selectCtx_.preSelect.MainQueryMaxIterations()) {
+			maxIterations > int64_t(selectCtx_.preSelect.MainQueryMaxIterations()) * selectCtx_.preSelect.MainQueryMaxIterations()) {
 			selectCtx_.preSelect.Reject();
 			return false;
 		}
@@ -154,13 +165,12 @@ class [[nodiscard]] SelectStrategy<MainSelectCtx> : private SelectStrategyContra
 	using Base = SelectStrategyContract<MainSelectCtx>;
 
 public:
-	explicit SelectStrategy(MainSelectCtx& selectCtx, NamespaceImpl& ns) : SelectStrategyContract(selectCtx, ns) {}
+	explicit SelectStrategy(MainSelectCtx& selectCtx) noexcept : SelectStrategyContract(selectCtx) {}
 
 	using Base::InitializeSortOrders;
 	using Base::DisableBtreeIndexOptimization;
 	using Base::FetchPreSelectResults;
 	using Base::SetPreSelectValuesAfterSorting;
-	using Base::BuildPreSelect;
 	using Base::ExecutePreSelect;
 
 	RX_ALWAYS_INLINE void BuildSelectIteratorsOfIndexedFields(int& maxIterations, IsRanked isRanked, SelectIteratorContainer& iterators,

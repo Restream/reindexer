@@ -24,7 +24,7 @@ constexpr size_t kMaxSerializedSize = 8 * 1024 * 1024;
 constexpr size_t kDataToSendNow = 8192;
 constexpr BindingCapabilities kClientCaps =
 	BindingCapabilities(kBindingCapabilityQrIdleTimeouts | kBindingCapabilityResultsWithShardIDs | kBindingCapabilityIncarnationTags |
-						kBindingCapabilityComplexRank | kBindingCapabilityQueryFormatV2);
+						kBindingCapabilityComplexRank | kBindingCapabilityQueryFormatV2 | kBindingCapabilityAsyncClusterReplication);
 
 CoroClientConnection::CoroClientConnection()
 	: rpcCalls_(kMaxParallelRPCCalls), wrCh_(kWrChannelSize), seqNums_(kMaxParallelRPCCalls), conn_(kReadBufReserveSize, false) {
@@ -101,14 +101,15 @@ void CoroClientConnection::Stop() {
 	}
 }
 
-Error CoroClientConnection::Status(bool forceCheck, milliseconds netTimeout, milliseconds execTimeout, const IRdxCancelContext* ctx) {
+Error CoroClientConnection::Status(bool forceCheck, milliseconds netTimeout, milliseconds execTimeout,
+								   const IRdxCancelContext* ctx) noexcept {
 	if (!RequiresStatusCheck() && !forceCheck) {
 		return errOK;
 	}
 	return call({kCmdPing, netTimeout, execTimeout, lsn_t(), -1, ShardingKeyType::NotSetShard, ctx, false}, {}).Status();
 }
 
-CoroRPCAnswer CoroClientConnection::call(const CommandParams& opts, const Args& args) {
+CoroRPCAnswer CoroClientConnection::call(const CommandParams& opts, const Args& args) noexcept {
 	if (opts.cancelCtx) {
 		switch (opts.cancelCtx->GetCancelType()) {
 			case CancelType::Explicit:
@@ -158,7 +159,12 @@ CoroRPCAnswer CoroClientConnection::call(const CommandParams& opts, const Args& 
 	}
 
 	call.used = false;
-	seqNums_.push(seq + seqNums_.capacity());
+	try {
+		seqNums_.push(seq + seqNums_.capacity());
+	} catch (const std::exception& err) {
+		// The RPC answer is already formed. call() is noexcept, so a closed sequence pool must not escape.
+		fprintf(stderr, "reindexer error: unable to recycle RPC seq num: %s\n", err.what());
+	}
 	return ans;
 }
 
@@ -277,7 +283,9 @@ Error CoroClientConnection::login(std::vector<char>& buf) {
 					 Arg{p_string(REINDEX_VERSION)},
 					 Arg{p_string(&connectData_.opts.appName)},
 					 Arg{kClientCaps.caps},
-					 Arg{connectData_.opts.replToken}};
+					 Arg{connectData_.opts.replToken},
+					 Arg{connectData_.opts.replicationSender.clusterTarget},
+					 Arg{connectData_.opts.replicationSender.clusterLeaderId}};
 		constexpr uint32_t seq = 0;	 // login's seq num is always 0
 		assertrx(buf.size() == 0);
 		appendChunck(
@@ -328,6 +336,7 @@ void CoroClientConnection::handleFatalErrorImpl(const Error& err, uint64_t faile
 		connectionStateHandler_(err);
 	}
 	rxVersion_ = std::nullopt;
+	remoteCaps_ = BindingCapabilities{};
 	queryFormat_ = QueryFormatV1;
 	errSyncCh_.close();
 }
@@ -499,8 +508,8 @@ void CoroClientConnection::readerRoutine() {
 				if (!rxVersion_) {
 					auto args = ans.GetArgs(2);
 					rxVersion_ = args[0].As<std::string>();
-					queryFormat_ =
-						(args.size() > 2 && (int64_t(args[2]) & kBindingCapabilityQueryFormatV2)) ? QueryFormatV2 : QueryFormatV1;
+					remoteCaps_ = BindingCapabilities{args.size() > 2 ? int64_t(args[2]) : 0};
+					queryFormat_ = remoteCaps_.GetQueryFormat();
 				}
 				setLoggedIn(true);
 				if (connectionStateHandler_) {

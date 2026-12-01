@@ -1,16 +1,19 @@
 #pragma once
 
 #include <chrono>
+#include <optional>
 #include "client/cororeindexer.h"
 #include "cluster/stats/relicationstatscollector.h"
 #include "cluster/stats/synchronizationlist.h"
 #include "coroutine/channel.h"
 #include "leadersyncer.h"
 #include "sharedsyncstate.h"
+#include "terminationcontext.h"
 
 namespace reindexer {
 
 class ReindexerImpl;
+struct AsyncReplConfigSource;
 
 namespace cluster {
 
@@ -51,6 +54,8 @@ private:
 	void switchNamespaces(const RaftInfo& state, const ContainerT& namespaces) noexcept;
 	void handleInitialSync(RaftInfo::Role newRole);
 	void initialLeadersSync();
+	std::optional<AsyncReplConfigSource> getNewestAsyncReplConfig();
+	void applyNewestAsyncReplConfig(const AsyncReplConfigSource& newest);
 	Error awaitRoleSwitchForNamespace(client::CoroReindexer& client, const NamespaceName& nsName, ReplicationStateV2& st);
 	Error getNodesListForNs(const NamespaceName& nsName, elist<reindexer::cluster::LeaderSyncQueue::Entry>& syncQueue);
 	NsNamesHashSetT collectNsNames();
@@ -71,9 +76,10 @@ private:
 	RaftInfo::Role curRole_ = RaftInfo::Role::None;
 	net::ev::timer leaderResyncTimer_;
 	coroutine::wait_group leaderResyncWg_;
-	RdxContext ctx_;
 	net::ev::async roleSwitchAsync_;
 	std::atomic<bool> terminate_ = {false};
+	const TerminationContext terminateCtx_{terminate_};
+	const RdxContext ctx_{RdxContext().WithCancelCtx(terminateCtx_)};
 	SynchronizationList& syncList_;
 	bool timerIsCanceled_ = false;
 	Config cfg_;

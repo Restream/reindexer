@@ -91,7 +91,9 @@ BOOL_ENUM(WasCanceled)
 BOOL_ENUM(HasExpression)
 BOOL_ENUM(ReverseNsOrder)
 BOOL_ENUM(IsWalQuery)
+BOOL_ENUM(MatchesCondition)
 BOOL_ENUM(RequireTtlUpdate)
+BOOL_ENUM(IsPrimary)
 
 #undef BOOL_ENUM
 

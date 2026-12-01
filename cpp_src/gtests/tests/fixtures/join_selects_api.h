@@ -432,9 +432,9 @@ protected:
 
 	static std::string addQuotes(const std::string& str) {
 		std::string output;
-		output += "\"";
+		output += '\"';
 		output += str;
-		output += "\"";
+		output += '\"';
 		return output;
 	}
 

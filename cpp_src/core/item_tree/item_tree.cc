@@ -113,10 +113,22 @@ void TreeNode::UpdateValue(Variant val) {
 		throw Error(errLogic, "Update value not supported node");
 	}
 	if (data_.index_ > 0) {
-		if (val.IsNullValue() && !data_.contextIndex_.indexes_[data_.index_]->Opts().IsArray()) [[unlikely]] {
-			throw Error(errParams, kNonArrayIndexNullError);
+		const auto& field = data_.contextIndex_.pt_.Field(data_.index_);
+		if (val.IsNullValue()) [[unlikely]] {
+			if (!field.IsArray()) {
+				throw Error(errParams, kNonArrayIndexNullError);
+			}
+			if (nodeParent_ && nodeParent_->IsType<ArrayNode>()) {
+				// R-tree coordinates use the same null-to-zero conversion as a complete point update.
+				const bool isPoint = field.Type().Is<KeyValueType::Double>() && field.ArrayDims() == 2;
+				if (!isPoint) {
+					throw Error(errParams, "Field '{}' type mismatch. Passed '{}', expected '{}'", field.Name(), val.Type().Name(),
+								field.Type().Name());
+				}
+				val = Variant{0.0};
+			}
 		}
-		std::ignore = val.convert(data_.contextIndex_.pt_.Field(data_.index_).Type());
+		std::ignore = val.convert(field.Type());
 	}
 	KeyValueType arrValType{KeyValueType::Undefined{}};
 	auto* parentArray = nodeParent_ ? nodeParent_->GetIf<ArrayNode>() : nullptr;

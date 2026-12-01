@@ -377,8 +377,8 @@ ExpressionType parseExpressionType(const JsonNode& expr) {
 	return expressions::MakeExpressionType(type.As<std::string_view>());
 }
 
-static void parseExpressions(OpType op, const JsonNode& leftExpr, const JsonNode& rightExpr, CondType condition, QueryImpl q) {
-	auto parseValueAsString = [](const JsonNode& expr, std::string_view exprName) -> std::string_view {
+static comparison::Operand parseExpressionOperand(const JsonNode& expr, ExpressionType type, std::string_view exprName) {
+	auto parseValueAsString = [&]() -> std::string_view {
 		const auto v = expr.findCaseInsensitive("value"sv);
 		if (v.isEmpty()) {
 			throw Error{errParseDSL, "Wrong DSL format: 'value' was not found in {}", exprName};
@@ -386,38 +386,27 @@ static void parseExpressions(OpType op, const JsonNode& leftExpr, const JsonNode
 		checkJsonValueType(v.value, "value"sv, JsonTag::STRING);
 		return v.As<std::string_view>();
 	};
+	switch (type) {
+		case ExpressionTypeField:
+			return comparison::Field{std::string{parseValueAsString()}};
+		case ExpressionTypeExpression:
+			return comparison::Expression{expressions::ArithmeticExpression{parseValueAsString()}};
+		case ExpressionTypeValues:
+			return comparison::Values{getValues(expr)};
+		case ExpressionTypeSubQuery:
+		case ExpressionTypeArithmetic:
+		default:
+			throw_as_assert;
+	}
+}
+
+static void parseExpressions(OpType op, const JsonNode& leftExpr, const JsonNode& rightExpr, CondType condition, QueryImpl q) {
 	const auto leftType{parseExpressionType(leftExpr)};
 	const auto rightType{parseExpressionType(rightExpr)};
 	expressions::ValidateExpressions(leftType, rightType, expressions::ValidationType::WithoutSubqueries);
-	if (leftType == ExpressionTypeField) {
-		std::string leftField{parseValueAsString(leftExpr, "left_expression"sv)};
-		if (rightType == ExpressionTypeField) {
-			q.AddCondition<BetweenFieldsQueryEntry>(op, leftField, condition, parseValueAsString(rightExpr, "right_expression"sv));
-		} else if (rightType == ExpressionTypeExpression) {
-			q.AddCondition<QueryArithmeticEntry>(op, std::move(leftField), condition,
-												 expressions::ArithmeticExpression(parseValueAsString(rightExpr, "right_expression"sv)));
-		} else if (rightType == ExpressionTypeValues) {
-			q.AddCondition<QueryEntry>(op, leftField, condition, getValues(rightExpr));
-		} else {
-			assertrx_throw(false);
-		}
-	} else if (leftType == ExpressionTypeExpression) {
-		const auto leftStr = parseValueAsString(leftExpr, "left_expression"sv);
-		if (rightType == ExpressionTypeField) {
-			q.AddCondition<QueryArithmeticEntry>(op, expressions::ArithmeticExpression(leftStr), condition,
-												 std::string{parseValueAsString(rightExpr, "right_expression"sv)});
-		} else if (rightType == ExpressionTypeValues) {
-			q.AddCondition<QueryArithmeticEntry>(op, expressions::ArithmeticExpression(leftStr), condition, getValues(rightExpr));
-		} else if (rightType == ExpressionTypeExpression) {
-			const auto rightStr = parseValueAsString(rightExpr, "right_expression"sv);
-			q.AddCondition<QueryArithmeticEntry>(op, expressions::ArithmeticExpression(leftStr), condition,
-												 expressions::ArithmeticExpression(rightStr));
-		} else {
-			assertrx_throw(false);
-		}
-	} else {
-		assertrx_throw(false);
-	}
+	auto left = parseExpressionOperand(leftExpr, leftType, "left_expression"sv);
+	auto right = parseExpressionOperand(rightExpr, rightType, "right_expression"sv);
+	q.AddComparison(op, std::move(left), condition, std::move(right));
 }
 
 static void parseLeftExpressionWithSubquery(OpType op, const JsonNode& le, CondType cond, Query&& subQuery, QueryImpl q) {
@@ -430,24 +419,27 @@ static void parseLeftExpressionWithSubquery(OpType op, const JsonNode& le, CondT
 	}
 	switch (leType) {
 		case ExpressionTypeField:
-			q.AddConditionSubQuery(op, v.As<std::string>(), cond, std::move(subQuery));
+			q.AddComparison(op, comparison::Field{v.As<std::string>()}, cond, comparison::SubQuery{&subQuery});
 			break;
 		case ExpressionTypeExpression:
-			q.AddConditionFunctionSubQuery(op, functions::Function::FromExpression(v.As<std::string_view>()), cond, std::move(subQuery));
+			q.AddComparison(op, comparison::Expression{expressions::ArithmeticExpression{v.As<std::string_view>()}}, cond,
+							comparison::SubQuery{&subQuery});
 			break;
 		case ExpressionTypeValues:
+			q.AddComparison(op, comparison::Values{getValues(le)}, cond, comparison::SubQuery{&subQuery});
+			break;
 		case ExpressionTypeSubQuery:
 		case ExpressionTypeArithmetic:
 		default:
-			assertrx_throw(false);
+			throw Error(errParseDSL, "Unsupported type of left expression '{}'", expressions::ExpressionTypeToString(leType));
 	}
 }
 
 static void parseRightExpressionWithSubquery(OpType op, Query&& subQuery, CondType cond, const JsonNode& re, QueryImpl q) {
 	checkJsonValueType(re.value, "right_expression"sv, JsonTag::OBJECT);
 	auto reType = parseExpressionType(re);
-	if (reType != ExpressionTypeExpression && reType != ExpressionTypeValues) {
-		throw Error(errParseDSL, "Unsupported type of right expression '{}': expression\\values is expected",
+	if (reType != ExpressionTypeField && reType != ExpressionTypeExpression && reType != ExpressionTypeValues) {
+		throw Error(errParseDSL, "Unsupported type of right expression '{}': field\\expression\\values is expected",
 					expressions::ExpressionTypeToString(reType));
 	}
 	const auto v = re.findCaseInsensitive("value"sv);
@@ -456,16 +448,20 @@ static void parseRightExpressionWithSubquery(OpType op, Query&& subQuery, CondTy
 	}
 	switch (reType) {
 		case ExpressionTypeExpression:
-			q.AddConditionSubQueryFunction(op, std::move(subQuery), cond, functions::Function::FromExpression(v.As<std::string_view>()));
+			q.AddComparison(op, comparison::SubQuery{&subQuery}, cond,
+							comparison::Expression{expressions::ArithmeticExpression{v.As<std::string_view>()}});
 			break;
 		case ExpressionTypeValues:
-			q.AddConditionSubQuery(op, std::move(subQuery), cond, getValues(re));
+			q.AddComparison(op, comparison::SubQuery{&subQuery}, cond, comparison::Values{getValues(re)});
 			break;
 		case ExpressionTypeField:
+			q.AddComparison(op, comparison::SubQuery{&subQuery}, cond, comparison::Field{v.As<std::string>()});
+			break;
 		case ExpressionTypeSubQuery:
 		case ExpressionTypeArithmetic:
 		default:
-			assertrx_throw(false);
+			throw Error(errParseDSL, "Unsupported type of right expression '{}': field\\expression\\values is expected",
+						expressions::ExpressionTypeToString(reType));
 	}
 }
 
@@ -508,12 +504,13 @@ static void parseFilter(const JsonNode& filter, QueryImpl q) {
 		if (secondField.isEmpty()) [[unlikely]] {
 			throw Error{errParseDSL, "Wrong DSL format: 'first_field' is set, but 'second_field' was not found in filter"};
 		}
-		q.AddCondition<BetweenFieldsQueryEntry>(op, firstField.As<std::string>(), getCondition(), secondField.As<std::string>());
+		q.AddComparison(op, comparison::Field{firstField.As<std::string>()}, getCondition(),
+						comparison::Field{secondField.As<std::string>()});
 	} else if (const auto subQueryJson = filter.findCaseInsensitive("subquery"sv); !subQueryJson.isEmpty()) {
 		Query subQuery;
 		parse(subQueryJson.value, Impl(subQuery));
 		if (const auto field = filter.findCaseInsensitive("field"sv); !field.isEmpty()) {
-			q.AddConditionSubQuery(op, field.As<std::string>(), getCondition(), std::move(subQuery));
+			q.AddComparison(op, comparison::Field{field.As<std::string>()}, getCondition(), comparison::SubQuery{&subQuery});
 			if (const auto valuesJson = filter.findCaseInsensitive("value"sv); !valuesJson.isEmpty()) {
 				throw Error{errParseDSL, "Wrong DSL format: 'value', 'subquery' and 'field' fields in one filter"};
 			}
@@ -522,7 +519,7 @@ static void parseFilter(const JsonNode& filter, QueryImpl q) {
 		} else if (const auto re = filter.findCaseInsensitive("right_expression"sv); !re.isEmpty()) {
 			parseRightExpressionWithSubquery(op, std::move(subQuery), getCondition(), re, q);
 		} else {
-			q.AddConditionSubQuery(op, std::move(subQuery), getCondition(), getValues(filter));
+			q.AddComparison(op, comparison::SubQuery{&subQuery}, getCondition(), comparison::Values{getValues(filter)});
 		}
 	} else if (const auto le = filter.findCaseInsensitive("left_expression"sv); !le.isEmpty()) {
 		checkJsonValueType(le.value, "left_expression"sv, JsonTag::OBJECT);
@@ -537,7 +534,7 @@ static void parseFilter(const JsonNode& filter, QueryImpl q) {
 		if (auto cond = getCondition(); cond == CondKnn) {
 			addWhereKNN(op, fieldNode, filter, q);
 		} else {
-			q.AddCondition<QueryEntry>(op, fieldNode.As<std::string>(), cond, getValues(filter));
+			q.AddComparison(op, comparison::Field{fieldNode.As<std::string>()}, cond, comparison::Values{getValues(filter)});
 		}
 	} else if (!filter.findCaseInsensitive("second_field"sv).isEmpty()) [[unlikely]] {
 		throw Error{errParseDSL, "Wrong DSL format: 'second_field' is set, but 'first_field' was not found in filter"};
@@ -871,7 +868,7 @@ void parse(const JsonValue& root, QueryImpl q) {
 				break;
 			case Root::StrictMode:
 				checkJsonValueType(v, name, JsonTag::STRING);
-				q->Strict(strictModeFromString(std::string(v.toString())));
+				q->Strict(strictModeFromString(v.toString()));
 				if (q.GetStrictMode() == StrictModeNotSet) {
 					throw Error(errParseDSL, "Unexpected strict mode value: {}", v.toString());
 				}

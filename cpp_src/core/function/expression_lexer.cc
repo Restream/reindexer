@@ -19,6 +19,16 @@ using namespace std::string_view_literals;
 
 const Tokenizer::Flags kExprTokFlags{Tokenizer::Flags::TreatSignAsToken | Tokenizer::Flags::NoLineComments};
 
+namespace {
+bool isInt64MinAbs(std::string_view text) noexcept {
+	if (!text.starts_with(kInt64MinAbs)) {
+		return false;
+	}
+	text.remove_prefix(kInt64MinAbs.size());
+	return text.empty() || (text.front() == '.' && text.find_first_not_of('0', 1) == std::string_view::npos);
+}
+}  // namespace
+
 Parser::symbol_type yylex(ExprParseContext& ctx) {
 	auto& tokener = ctx.Tok();
 
@@ -28,7 +38,7 @@ Parser::symbol_type yylex(ExprParseContext& ctx) {
 	}
 
 	Token peek = tokener.PeekToken(kExprTokFlags);
-	const auto text = peek.Text();
+	const auto text = peek.Type() == TokenSign || peek.Type() == TokenSymbol ? peek.Text() : std::string_view{};
 
 	if (text == "+"sv) {
 		tokener.SkipToken(kExprTokFlags);
@@ -69,7 +79,7 @@ Parser::symbol_type yylex(ExprParseContext& ctx) {
 	if (text == "|"sv) {
 		tokener.SkipToken(kExprTokFlags);
 		Token second = tokener.PeekToken(kExprTokFlags);
-		if (second.Text() != "|"sv) {
+		if (!isSymbol(second, "|"sv)) {
 			ctx.ThrowError("Unexpected token in expression: '|'");
 		}
 		tokener.SkipToken(kExprTokFlags);
@@ -78,8 +88,21 @@ Parser::symbol_type yylex(ExprParseContext& ctx) {
 
 	Token tok = tokener.NextToken(kExprTokFlags);
 	switch (tok.Type()) {
-		case TokenNumber:
-			return Parser::make_NUMBER(GetVariantFromToken(tok));
+		case TokenNumber: {
+			if (isInt64MinAbs(tok.Text())) {
+				return Parser::make_INT64_MIN_ABS();
+			}
+			Variant value;
+			try {
+				value = GetVariantFromToken(tok);
+			} catch (const Error&) {
+				ctx.ThrowNumberOutOfRange(tok.Text());
+			}
+			if (ctx.WhereMode() && value.Type().Is<KeyValueType::String>()) {
+				ctx.ThrowNumberOutOfRange(tok.Text());
+			}
+			return Parser::make_NUMBER(std::move(value));
+		}
 		case TokenString:
 			return Parser::make_STRING(std::string{tok.Text()});
 		case TokenName:
@@ -95,7 +118,7 @@ Parser::symbol_type yylex(ExprParseContext& ctx) {
 			if (tok.Quoted()) {
 				return Parser::make_QUOTED_NAME(std::string{tok.Text()});
 			}
-			if (tokener.PeekToken(kExprTokFlags).Text() == "("sv) {
+			if (isSymbol(tokener.PeekToken(kExprTokFlags), "("sv)) {
 				ctx.PushFunctionCall(tok.Text());
 				return Parser::make_FUNCTION(std::string{tok.Text()});
 			}

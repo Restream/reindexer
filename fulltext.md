@@ -3,6 +3,7 @@
 Reindexer has builtin full text search engine. This document describes usage of full text search.
 
 - [Define full text index fields](#define-full-text-index-fields)
+    - [Conditional indexing (`indexing_condition`)](#conditional-indexing-indexing_condition)
 - [Query to full text index](#query-to-full-text-index)
 - [Text query format](#text-query-format)
     - [Terms and subterms](#terms-and-subterms)
@@ -60,6 +61,111 @@ type Item struct {
 }
 ```
 In this example the full-text index will include fields `name` and `description`; `text_search` is a short alias of the composite index name for use in Queries.
+
+### Conditional indexing (`indexing_condition`)
+
+By default, every document is indexed in its full-text fields. The optional `indexing_condition` parameter restricts which documents are included in a full-text index: a document is indexed only when the condition evaluates to true for that document's payload.
+
+The condition uses the same syntax as the `WHERE` clause of a `SELECT` query (without the `WHERE` keyword). It can reference scalar and hash index fields, combine predicates with `AND` / `OR` / `NOT` and parentheses, and use the usual comparison operators (`=`, `<>`, `>`, `<`, `>=`, `<=`, `IN`, `RANGE`, and so on).
+
+`indexing_condition` affects **indexing only**. It does not change how full-text search queries are executed: `Match()` still searches all documents that are present in the index.
+
+For regular, non-composite full-text indexes, text storage and deduplicated virtual documents (VDocs) are independent of the condition. Excluded documents retain their text, but do not participate in search. Changing only the condition does not rewrite their stored text fields.
+
+To see how many items are included in a full-text index, query `#memstats` and inspect `indexes[].text_index_stats.indexed_items_count` for that index. Each item is counted once, even if its text is identical to another item or contains multiple array elements. The count reflects current index membership, including pending lazy full-text builds, and is available before the first full-text query. Items rejected by `indexing_condition` are excluded. For scalar string fields, missing and null values use the default empty string, as in an unconditional index, and are counted when the condition passes; this does not imply that the item contains searchable words. Empty arrays are not counted. This differs from `total_vdocs`, which counts active virtual documents after text deduplication. Internal text storage can also retain inactive VDocs whose documents all fail the condition; these are excluded from `total_vdocs`.
+
+In Go, configure `IndexDef.IndexingCondition` with an explicit `UpdateIndex` call after creating the referenced indexes. The `indexing_condition` option is not supported in `reindex` struct tags.
+
+When `AddIndex` finds an existing compatible index, omitting `indexing_condition` preserves its current condition. This also applies to repeated Go `OpenNamespace` calls and restoring a dump into an existing namespace. If the request specifies a condition, it must match the existing condition exactly; use `UpdateIndex` to change it. Other incompatible index settings still cause a conflict.
+
+`UpdateIndex` replaces the index definition: omitting `indexing_condition` removes the condition. To change other settings while preserving the condition, retain `IndexingCondition` from the current index definition. When creating a new index, omitting the condition creates an unconditional index.
+
+Example: when initializing a new namespace, create its indexes and then restrict `title` to items with `type = 'series'`:
+
+```go
+type Item struct {
+    ID    int64  `json:"id" reindex:"id,,pk"`
+    Type  string `json:"type" reindex:"type,hash"`
+    Title string `json:"title" reindex:"title,text"`
+}
+
+err := db.OpenNamespace("items", reindexer.DefaultNamespaceOptions(), Item{})
+if err != nil {
+    return err
+}
+
+indexDef := reindexer.IndexDef{
+    Name:              "title",
+    JSONPaths:         []string{"title"},
+    IndexType:         "text",
+    FieldType:         "string",
+    IndexingCondition: "type = 'series'",
+    Config:            reindexer.DefaultFtFastConfig(),
+}
+err = db.UpdateIndex("items", indexDef)
+```
+
+JSON representation:
+
+```json
+{
+    "name": "title",
+    "json_paths": ["title"],
+    "index_type": "text",
+    "field_type": "string",
+    "indexing_condition": "type = 'series'"
+}
+```
+
+With this setup:
+
+- `Upsert` / `UPDATE` of a document with `type = 'series'` adds or updates it in the `title` full-text index.
+- `Upsert` / `UPDATE` that changes `type` so the condition becomes false removes the document from the `title` index (even if `title` text did not change).
+- `Upsert` / `UPDATE` that makes the condition true adds the document to the index (even if `title` text did not change).
+- Documents that never satisfy the condition are not searchable via `Match("title", ...)`.
+
+Sparse and composite full-text indexes also support `indexing_condition`. For example, create a composite index in a new namespace, then set its condition explicitly:
+
+```go
+type Item struct {
+    ID          int64  `json:"id" reindex:"id,,pk"`
+    Type        string `json:"type" reindex:"type,hash"`
+    Name        string `json:"name" reindex:"name,-"`
+    Description string `json:"description" reindex:"description,-"`
+    _ struct{}         `reindex:"name+description=text_search,text,composite"`
+}
+
+err := db.OpenNamespace("items", reindexer.DefaultNamespaceOptions(), Item{})
+if err != nil {
+    return err
+}
+
+err = db.UpdateIndex("items", reindexer.IndexDef{
+    Name:              "text_search",
+    JSONPaths:         []string{"name", "description"},
+    IndexType:         "text",
+    FieldType:         "composite",
+    IndexingCondition: "type = 'series'",
+    Config:            reindexer.DefaultFtFastConfig(),
+})
+```
+
+#### Restrictions
+
+- If `indexing_condition` is present in JSON, it must be a non-empty string containing a condition; `null`, arrays, and whitespace-only strings are rejected. Omit the property when creating an unconditional index or removing an existing condition via `UpdateIndex`. `AddIndex` without this property preserves the condition of an existing compatible index.
+- `indexing_condition` is supported **only for full-text indexes** (`text` / composite `text`). Other index types reject it at `AddIndex` / `UpdateIndex`.
+- An index with `indexing_condition` cannot be a component of a composite index, including composite full-text indexes. Adding a condition to an existing component index is also rejected.
+- Fields in the condition must not be full-text, geospatial, or float vector indexes.
+- String comparisons such as `=`, `IN`, and `RANGE` use the `collate_mode` of the index referenced on the left-hand side, or `none` for a non-indexed field. For example, if `type` has `collate_mode = "ascii"`, the condition `type = 'series'` also matches `'SERIES'`.
+- The following are **not supported** in `indexing_condition`: `JOIN`, subqueries, query functions, `DISTINCT`, and KNN conditions.
+- Namespace `strict_mode` does not restrict `indexing_condition`. Conditions may reference non-indexed JSON fields, including fields that first appear in documents inserted after the index is created.
+- An index referenced by `indexing_condition` cannot be dropped until the condition is removed or the full-text index is dropped.
+- `AddIndex` and `UpdateIndex` validate existing conditions against the resulting schema. Changes that introduce a reference to a full-text, geospatial, or float vector index are rejected before modifying stored documents or replacing existing indexes.
+- Changes to indexes referenced by a condition are allowed, subject to the usual index-update restrictions, if the condition remains valid in the resulting schema. This includes adding an index on a previously non-indexed field and changing a referenced index's JSON paths, field type, array/sparse options, or collation. Reindexer rebinds affected conditions and reevaluates them against the resulting documents. The schema, converted documents, and dependent full-text memberships are prepared together and applied atomically. If validation or preparation fails, the previous schema, documents, and search results remain unchanged.
+- When `UpdateIndex` changes only `indexing_condition`, including adding or removing the condition, Reindexer evaluates the resulting condition for every live document in the namespace. Text storage and existing search data are retained, and membership changes are applied incrementally. Virtual documents that become active are queued for indexing on the next full-text query. The same rule applies to dependent full-text indexes after a referenced index changes when their text storage can be reused.
+- A schema change that rebuilds a composite full-text index's fields or payload layout, or changes text that cannot be reused, still requires a full rebuild. Full rebuilds required by other configuration changes or recovery after a failed build also remain possible; changing the condition does not disable them.
+
+A compatible change affects how a referenced index stores or looks up values while keeping the same JSON paths, field type, array/sparse settings, and collation. Examples include switching between `hash` and `tree` or changing `is_dense` / `is_no_column`, where supported by the index type. These changes preserve how the condition is evaluated and do not require rebuilding dependent full-text indexes.
 
 The full-text index is case-insensitive. With the default `fast` splitter, text is tokenized into words: a maximal sequence of letters from a supported Unicode subset, digits `0`–`9`, and symbols from `ExtraWordSymbols` (default: ``-/+_`'` ``). All other characters are delimiters. Word boundaries and extra symbols are configurable; see [Text splitters](#text-splitters).
 
@@ -167,6 +273,8 @@ Use `\` to search for a DSL special character as a literal part of a term. This 
 For example, `\*crisis` searches for the literal word `*crisis`, not for all words ending with `crisis`.
 
 The escaped character must be listed in `ExtraWordSymbols`; otherwise it is still treated as a word separator and will not become part of the indexed term.
+
+In SQL, the full-text query is a string literal, so the SQL escape rules apply first (see [Escaping in strings and names](readme.md#escaping-in-strings-and-names)). Sequences that SQL does not decode, such as `\*` or `\-`, reach the full-text DSL unchanged: `WHERE ft = '\*crisis'`. A backslash before a quote or before another backslash must be doubled: `WHERE ft = '\\"quoted\\"'` passes `\"quoted\"` to the full-text DSL.
 
 ### Phrase search
 
@@ -460,7 +568,9 @@ Several parameters of full text search engine can be configured from application
 
 ### Wrong keyboard layout
 
-`EnableKbLayout` controls generation of wrong-keyboard-layout variants (for example query `keynbr` matching indexed `лунтик`).
+`EnableKbLayout` controls whether the search engine corrects the keyboard layout of a query term. The engine skips transliteration of the corrected form.
+
+For example, suppose the index contains `монитор`, `vjybnjh`, and `monitor`, and both layout correction and transliteration are enabled. A query for `монитор` matches all three words. A query for `vjybnjh` matches only `vjybnjh` and `монитор`.
 
 Available values:
 
@@ -681,6 +791,7 @@ See [How document rank is built](./cpp_src/core/ft/ft_fast/fulltext_ranking.md#h
 - To search several fields together, create a composite full-text index (for example, `title+description=text_search`) and call `Match()` on that composite index. To combine results of separate full-text queries, use `Merge()`.
 - For a query that consists of a single prefix and/or suffix term (and is not an exact or phrase query), the engine may stop collecting matches after about `2 × MergeLimit` document hits. Raise `MergeLimit` if such queries return fewer hits than expected.
 - Obsolete config keys `max_rebuild_steps` and `max_step_size` are no longer supported and are ignored if present.
+- `indexing_condition` is evaluated per document at indexing time. It does not filter query results beyond excluding non-indexed documents from the index.
 
 ## Performance and memory usage
 

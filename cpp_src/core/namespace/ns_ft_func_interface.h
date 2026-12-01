@@ -2,6 +2,7 @@
 
 #include <core/cjson/tagspath.h>
 #include <core/type_consts.h>
+#include <optional>
 
 namespace reindexer {
 
@@ -13,7 +14,7 @@ class FieldsSet;
 class [[nodiscard]] NsFtFuncInterface {
 public:
 	explicit NsFtFuncInterface(const ns_indexes::Registry& registry) noexcept : registry_(registry) {}
-	bool getIndexByName(std::string_view name, int& index) const noexcept;
+	std::optional<int> getIndexByName(std::string_view name) const noexcept;
 	int getIndexesCount() const noexcept;
 	const std::string& getIndexName(int id) const noexcept;
 	IndexType getIndexType(int id) const noexcept;

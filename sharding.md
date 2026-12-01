@@ -279,7 +279,7 @@ Simple example script for sharding preview may be found [here](cpp_src/cluster/e
 
 ### Combining sharding and synchronous replication
 
-Sharding config supports any number of DSNs per shard, so each shard may be represented not only by single node, but by synchronous RAFT-cluster:
+Sharding config supports any number of DSNs per shard, so each shard may be represented not only by single node, but by synchronous RAFT cluster:
 
 ```
    shard0           shard1
@@ -290,7 +290,7 @@ node1--node2__/  node4--node5
 
 ```
 
-In this scenario each node has to have unique `server_id` and each RAFT-cluster may (but do not have to) have unique `cluster_id`. Nodes from different shards choose DSN from the list automatically, trying to connect to the RAFT-cluster's leader.
+In this scenario each node has to have unique `server_id` and each RAFT cluster may (but do not have to) have unique `cluster_id`. Nodes from different shards choose DSN from the list automatically, trying to connect to the RAFT cluster's leader.
 
 
 ### Dump, restore and resharding

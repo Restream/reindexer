@@ -22,7 +22,6 @@ var (
 	benchmarkSeedCount = flag.Int("seedcount", 500_000, "count of items for benchmark seed")
 	benchmarkSeedCPU   = flag.Int("seedcpu", 1, "number threads for seeding")
 	benchmarkSeed      = flag.Int64("seed", time.Now().Unix(), "seed number for random")
-	legacyServerBinary = flag.String("legacyserver", "", "legacy server binary for compatibility check")
 )
 
 func createReindexDbInstance(rx *reindexer.Reindexer, namespace string, mergeLimit int) {

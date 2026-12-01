@@ -414,7 +414,7 @@ std::string GetRelativePath(const std::string& path, unsigned maxUp) {
 	}
 
 	std::string rpath;
-	rpath.reserve(slashes * 3 + path.size() - same + 1);
+	rpath.reserve(size_t(slashes) * 3 + path.size() - same + 1);
 	while (slashes--) {
 		rpath += "../";
 	}

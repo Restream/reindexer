@@ -6,7 +6,10 @@
 #include "core/cjson/csvbuilder.h"
 #include "core/cjson/jsonbuilder.h"
 #include "core/itemimpl.h"
+#include "core/namespace/indexes/index_names.h"
+#include "core/nsselecter/joins/items_processor_mock.h"
 #include "core/queryresults/queryresults.h"
+#include "core/sorting/sortexpression.h"
 #include "core/system_ns_names.h"
 #include "estl/condition_variable.h"
 #include "estl/gift_str.h"
@@ -864,10 +867,10 @@ TEST_F(ShardingApi, BaseApiTestsetForRanges) {
 		key.values.emplace_back(Variant(10 * shard + 1));
 		key.values.emplace_back(Variant(10 * shard + 2));
 		key.values.emplace_back(Variant(10 * shard + 3));
-		key.values.emplace_back(sharding::Segment{Variant(10 * shard + 2), Variant(10 * shard + 5)});
+		key.values.emplace_back(Variant(10 * shard + 2), Variant(10 * shard + 5));
 		key.values.emplace_back(Variant(10 * shard + 8));
 		key.values.emplace_back(Variant(10 * shard + 9));
-		key.values.emplace_back(sharding::Segment{Variant(10 * shard + 7), Variant(10 * shard + 9)});
+		key.values.emplace_back(Variant(10 * shard + 7), Variant(10 * shard + 9));
 
 		key.shardId = shard;
 		key.algorithmType = ShardingAlgorithmType::ByRange;
@@ -902,19 +905,19 @@ TEST_F(ShardingApi, SelectTestForRangesWithDoubleKeys) {
 		switch (shard) {
 			case 1: {
 				key.values.emplace_back(Variant(2.0));
-				key.values.emplace_back(sharding::Segment{Variant(2.1), Variant(3.1)});
-				key.values.emplace_back(sharding::Segment{Variant(2.0), Variant(-2.5)});
+				key.values.emplace_back(Variant(2.1), Variant(3.1));
+				key.values.emplace_back(Variant(2.0), Variant(-2.5));
 				break;
 			}
 			case 2: {
 				key.values.emplace_back(Variant(5.25));
-				key.values.emplace_back(sharding::Segment{Variant(6.0), Variant(4.1)});
+				key.values.emplace_back(Variant(6.0), Variant(4.1));
 				break;
 			}
 			case 3: {
 				key.values.emplace_back(Variant(7.1));
-				key.values.emplace_back(sharding::Segment{Variant(7.1), Variant(7.1)});
-				key.values.emplace_back(sharding::Segment{Variant(7.2), Variant(7.2)});
+				key.values.emplace_back(Variant(7.1), Variant(7.1));
+				key.values.emplace_back(Variant(7.2), Variant(7.2));
 				break;
 			}
 			default:
@@ -961,7 +964,7 @@ ShardingApi::ShardingConfig ShardingApi::makeShardingConfigByDistrib(std::string
 	std::map<int, std::vector<DSN>> shardsMap;
 	for (int shard = 0; shard < shards; ++shard) {
 		shardsMap[shard].reserve(nodes);
-		const size_t startId = shard * nodes;
+		const size_t startId = size_t(shard) * nodes;
 		for (size_t i = startId; i < startId + nodes; ++i) {
 			shardsMap[shard].emplace_back(
 				MakeDsn(reindexer_server::UserRole::kRoleSharding, i, GetDefaults().defaultRpcPort + i, "shard" + std::to_string(i)));
@@ -2746,6 +2749,31 @@ proxy_conn_count: 15
 		{R"(version: 1
 namespaces:
   - namespace: best_namespace
+    default_shard: 1
+    index: location
+    keys:
+      - shard_id: 2
+        values:
+          - south
+          - west
+shards:
+  - shard_id: 1
+    dsns:
+      - cproto://127.0.0.1:19001/shard1
+  - shard_id: 2
+    dsns:
+      - cproto://127.0.0.2:19002/shard2
+      - cproto://127.0.0.1:19001/shard1
+this_shard_id: 0
+reconnect_timeout_msec: 5000
+shards_awaiting_timeout_sec: 25
+config_rollback_timeout_sec: 30
+proxy_conn_count: 15
+)"s,
+		 Error{errParams, "DSNs in shard's config should be unique. Duplicated dsn: cproto://127.0.0.1:19001/shard1"}},
+		{R"(version: 1
+namespaces:
+  - namespace: best_namespace
     default_shard: 0
     index: location
     keys:
@@ -3043,7 +3071,7 @@ TEST_F(ShardingApi, ConfigJson) {
 		const auto generatedJson = cfg.GetJSON(cluster::MaskingDSN::Disabled);
 		EXPECT_EQ(generatedJson, json4cmp ? json4cmp.value() : json);
 
-		const Error err = config.FromJSON(std::string(json));
+		const Error err = config.FromJSON(json);
 		EXPECT_TRUE(err.ok()) << err.what();
 		if (err.ok()) {
 			EXPECT_EQ(config, cfg) << json << "\nexpected:\n" << cfg.GetJSON(cluster::MaskingDSN::Disabled);
@@ -3484,23 +3512,69 @@ private:
 	std::vector<std::tuple<T, Ts...>> forcedValues_;
 };
 
+// SortExpression::Parse() reduces the expression before evaluation (folds constants, drops brackets, replaces 'x / c' with '(1/c) * x',
+// moves constants to the front of products, normalizes signs, etc.). The reduced value can differ in the last bits from a mathematically
+// equivalent formula. Comparing within a few ULPs would treat such values as a tie and check the next sort entry or shard id, while the
+// server does not. The test parses the same expression and compares SortExpression::Calculate() exactly. The reference function only
+// checks that the reduced value is still close to the formula.
 template <typename... Ts>
 class [[nodiscard]] CompareExpr {
 public:
-	CompareExpr(std::vector<std::string>&& fields, std::function<double(Ts...)>&& f) : fields_{std::move(fields)}, func_{std::move(f)} {}
+	CompareExpr(std::string_view expression, std::vector<std::string>&& fields, std::function<double(Ts...)>&& f,
+				const std::map<std::string, std::string>& indexesJsonPaths)
+		: expression_{SortExpression::Parse(expression, std::span<const JoinedNsNameMock>{})},
+		  fields_{std::move(fields)},
+		  func_{std::move(f)} {
+		expression_.VisitForEach(
+			Skip<SortExpressionBracket, SortExprFuncs::Value, SortExprFuncs::JoinedIndex, SortExprFuncs::Rank, SortExprFuncs::RankNamed,
+				 SortExprFuncs::Rrf, SortExprFuncs::SortHash, SortExprFuncs::DistanceFromPoint, SortExprFuncs::DistanceJoinedIndexFromPoint,
+				 SortExprFuncs::DistanceBetweenIndexes, SortExprFuncs::DistanceBetweenIndexAndJoinedIndex,
+				 SortExprFuncs::DistanceBetweenJoinedIndexes, SortExprFuncs::DistanceBetweenJoinedIndexesSameNs,
+				 SortExprFuncs::MergedQueryId>{},
+			[&](SortExprFuncs::Index& index) {
+				if (const auto it = indexesJsonPaths.find(index.column); it != indexesJsonPaths.end()) {
+					index.column = it->second;
+				}
+				index.index = IndexValueType::SetByJsonPath;
+			});
+	}
 	int operator()(client::QueryResults::Iterator& it) { return impl(it, std::index_sequence_for<Ts...>{}); }
 
 private:
 	template <size_t... I>
 	int impl(client::QueryResults::Iterator& it, std::index_sequence<I...>) {
-		const double r = func_(getField<Ts>(fields_[I], it)...);
+		const double r = calculate(it);
+		const double expected = func_(getField<Ts>(fields_[I], it)...);
+		EXPECT_NEAR(r, expected, 1e-9 * std::max(1.0, std::abs(expected))) << expression_.Dump() << "; " << it.GetItem().GetJSON();
 		int result = 0;
-		if (prevResult_ && !fp::EqualWithinULPs(*prevResult_, r)) {
+		if (prevResult_ && !fp::ExactlyEqual(*prevResult_, r)) {
 			result = *prevResult_ < r ? 1 : -1;
 		}
 		prevResult_ = r;
 		return result;
 	}
+	double calculate(client::QueryResults::Iterator& qrIt) const {
+		// client::Item keeps ConstPayload and TagsMatcher in ItemImplBase and does not expose them. Reload the item json into a core
+		// ItemImpl with a tuple-only payload, the same shape as client::Namespace, and pass that to Calculate().
+		static const PayloadType payloadType{"sort_expr",
+											 {PayloadFieldType(KeyValueType::String{}, ns_indexes::kTupleName, {}, IsArray_False)}};
+		WrSerializer json;
+		Error err = qrIt.GetJSON(json, false);
+		EXPECT_TRUE(err.ok()) << err.what();
+		if (!err.ok()) {
+			return 0.0;
+		}
+		ItemImpl impl(payloadType, TagsMatcher{});
+		err = impl.FromJSON(json.Slice());
+		EXPECT_TRUE(err.ok()) << err.what() << "; " << json.Slice();
+		if (!err.ok()) {
+			return 0.0;
+		}
+		return expression_.Calculate(IdType::Zero(), impl.GetConstPayload(), nullptr, std::span<const joins::ItemsProcessor>{}, RankT{},
+									 impl.tagsMatcher(), 0);
+	}
+
+	SortExpression expression_;
 	std::optional<double> prevResult_;
 	std::vector<std::string> fields_;
 	std::function<double(Ts...)> func_;
@@ -3580,6 +3654,13 @@ TEST_F(ShardingApi, OrderBy) {
 		}
 	}
 
+	const std::map<std::string, std::string> indexesJsonPaths{{kIndexDataInt, kFieldDataInt}, {kSparseIndexDataInt, kSparseFieldDataInt}};
+	const std::string idRandExpr = kFieldId + " * 11 + " + kFieldNestedRand;
+	const std::string dataRandExpr = kIndexDataInt + " / 16 + " + kFieldNestedRand;
+	const std::string complexExpr = kIndexDataInt + " * 3 + " + kFieldId + " * (" + kFieldDataInt + " - " + kSparseFieldDataInt + ") + (" +
+									kIndexDataInt + " + abs(" + kSparseIndexDataInt + " - " + kFieldNestedRand + ") / 5)";
+	const std::string sparseDataExpr = "5 * (" + kSparseFieldDataInt + ") + (" + kIndexDataInt + " / 4)";
+
 	std::vector<SortCase> sortCases{
 		{kFieldNestedRand, {}, CompareFields<int>{kFieldNestedRand}},
 		{kFieldId, {}, CompareFields<int>{kFieldId}, true},
@@ -3587,13 +3668,14 @@ TEST_F(ShardingApi, OrderBy) {
 		{kFieldId + " + 4", {}, CompareFields<int>{kFieldId}, true},
 		{kIndexDataInt + " + 4", {}, CompareFields<int>{kFieldDataInt}},
 		{"3 * " + kFieldNestedRand, {}, CompareFields<int>{kFieldNestedRand}},
-		{kFieldId + " * 11 + " + kFieldNestedRand,
+		{idRandExpr,
 		 {},
-		 CompareExpr<int, int>{{kFieldId, kFieldNestedRand}, [](int id, int rand) { return id * 11 + rand; }},
+		 CompareExpr<int, int>{idRandExpr, {kFieldId, kFieldNestedRand}, [](int id, int rand) { return id * 11 + rand; }, indexesJsonPaths},
 		 true},
-		{kIndexDataInt + " / 16 + " + kFieldNestedRand,
+		{dataRandExpr,
 		 {},
-		 CompareExpr<int, int>{{kFieldDataInt, kFieldNestedRand}, [](int data, int rand) { return data / 16.0 + rand; }}},
+		 CompareExpr<int, int>{
+			 dataRandExpr, {kFieldDataInt, kFieldNestedRand}, [](int data, int rand) { return data / 16.0 + rand; }, indexesJsonPaths}},
 		{kFieldIdLocation, {}, CompareFields<int, std::string>{kFieldId, kFieldLocation}, true},
 		{kIndexDataIntLocation, {}, CompareFields<int, std::string>{kFieldDataInt, kFieldLocation}},
 		{kFieldLocationId, {}, CompareFields<std::string, int>{kFieldLocation, kFieldId}},
@@ -3610,16 +3692,20 @@ TEST_F(ShardingApi, OrderBy) {
 		{kFieldDataString, {}, CompareFields<std::string>{kFieldDataString}},
 		{kSparseIndexDataString, {}, CompareFields<std::string>{kSparseFieldDataString}},
 		{kSparseFieldDataString, {}, CompareFields<std::string>{kSparseFieldDataString}},
-		{kIndexDataInt + " * 3 + " + kFieldId + " * (" + kFieldDataInt + " - " + kSparseFieldDataInt + ") + (" + kIndexDataInt + " + abs(" +
-			 kSparseIndexDataInt + " - " + kFieldNestedRand + ") / 5)",
+		{complexExpr,
 		 {},
-		 CompareExpr<int, int, int, int>{{kFieldId, kFieldDataInt, kSparseFieldDataInt, kFieldNestedRand},
+		 CompareExpr<int, int, int, int>{complexExpr,
+										 {kFieldId, kFieldDataInt, kSparseFieldDataInt, kFieldNestedRand},
 										 [](int id, int data, int sparseData, int nestedRand) {
 											 return data * 3 + id * (data - sparseData) + (data + std::abs(sparseData - nestedRand) / 5.0);
-										 }}},
-		{"5 * (" + kSparseFieldDataInt + ") + (" + kIndexDataInt + " / 4)",
+										 },
+										 indexesJsonPaths}},
+		{sparseDataExpr,
 		 {},
-		 CompareExpr<int, int>{{kFieldDataInt, kSparseFieldDataInt}, [](int data, int sparse) { return 5.0 * sparse + data / 4.0; }}},
+		 CompareExpr<int, int>{sparseDataExpr,
+							   {kFieldDataInt, kSparseFieldDataInt},
+							   [](int data, int sparse) { return 5.0 * sparse + data / 4.0; },
+							   indexesJsonPaths}},
 	};
 	struct [[nodiscard]] TestCase {
 		TestCase(const SortCase& sc, bool d = ((rand() % 2) == 0)) : sort{sc}, sortOrder{d ? SortOrder::Desc : SortOrder::Asc} {}
@@ -3820,6 +3906,39 @@ TEST_F(ShardingApi, OrderBy) {
 			++count;
 		}
 		EXPECT_EQ(count, expectedResultSize) << "NS SIZE: " << tableSize << "; " << sql;
+	}
+}
+
+TEST_F(ShardingApi, OrderByCollateASCII) {
+	InitShardingConfig cfg;
+	cfg.shards = 2;
+	cfg.nodesInCluster = 1;
+	cfg.rowsInTableOnShard = 0;
+	Init(std::move(cfg));
+
+	auto& api = getNode(0)->api;
+	api.UpdateIndex(default_namespace,
+					IndexDef{kIndexDataString, {kFieldDataString}, "hash", "string", IndexOpts{}.SetCollateMode(CollateASCII)});
+	api.UpsertJSON(default_namespace, R"({"id":1,"location":"key0","data_string":"a"})");
+	api.UpsertJSON(default_namespace, R"({"id":2,"location":"key1","data_string":"B"})");
+	api.UpsertJSON(default_namespace, R"({"id":3,"location":"key0","data_string":"c"})");
+
+	// Keep "a" and "B" on different shards so binary comparison during merging changes the order.
+	const std::vector<std::pair<std::string, int>> ascending{{"a", 0}, {"B", 1}, {"c", 0}};
+	for (const auto order : {SortOrder::Asc, SortOrder::Desc}) {
+		SCOPED_TRACE(order == SortOrder::Asc ? "ascending" : "descending");
+		client::QueryResults qr(kResultsWithShardId | kResultsWithPayloadTypes | kResultsCJson);
+		api.Select(Query(default_namespace).Sort(kIndexDataString, order), qr);
+		ASSERT_NE(qr.GetShardingConfigVersion(), ShardingSourceId::NotSet);
+		std::vector<std::pair<std::string, int>> actual;
+		for (auto it : qr) {
+			actual.emplace_back(getField<std::string>(kFieldDataString, it), it.GetShardID());
+		}
+		auto expected = ascending;
+		if (order == SortOrder::Desc) {
+			std::reverse(expected.begin(), expected.end());
+		}
+		EXPECT_EQ(actual, expected);
 	}
 }
 

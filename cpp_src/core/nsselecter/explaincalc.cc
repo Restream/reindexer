@@ -432,17 +432,6 @@ std::string SelectIteratorContainer::explainJSON(const_iterator begin, const_ite
 				jsonSel.Put("type"sv, std::is_same_v<FieldsComparator, decltype(c)> ? "TwoFieldsComparison"sv : "Comparator"sv);
 				name << opName(it->operation, it == begin) << c.Name();
 			},
-			[&](const FunctionsComparator& c) {
-				auto jsonSel = builder.Object();
-				jsonSel.Put("comparators"sv, 1);
-				jsonSel.Put("field"sv, opName(it->operation) + c.Name());
-				jsonSel.Put("cost"sv, std::round(c.Cost(iters)));
-				jsonSel.Put("method"sv, "scan"sv);
-				jsonSel.Put("matched"sv, c.GetMatchedCount(it->operation == OpNot));
-				jsonSel.Put("condition"sv, c.ConditionStr());
-				jsonSel.Put("type"sv, "FunctionsComparator"sv);
-				name << opName(it->operation, it == begin) << c.Name();
-			},
 			[&](const ArithmeticComparator& c) {
 				auto jsonSel = builder.Object();
 				jsonSel.Put("comparators"sv, 1);

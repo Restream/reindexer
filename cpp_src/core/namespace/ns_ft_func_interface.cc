@@ -4,7 +4,7 @@
 
 namespace reindexer {
 
-bool NsFtFuncInterface::getIndexByName(std::string_view name, int& index) const noexcept { return registry_.TryGetIndexPos(name, index); }
+std::optional<int> NsFtFuncInterface::getIndexByName(std::string_view name) const noexcept { return registry_.TryGetIndexPos(name); }
 int NsFtFuncInterface::getIndexesCount() const noexcept { return registry_.Indexes().size(); }
 
 const std::string& NsFtFuncInterface::getIndexName(int id) const noexcept { return registry_.Indexes()[id]->Name(); }

@@ -207,45 +207,70 @@ int Router::handle(Context& ctx) {
 	int res = 0;
 
 	for (auto& r : routes_[method]) {
-		std::string_view url = ctx.request->path;
-		std::string_view route = r.path;
-		ctx.request->urlParams.clear();
-
-		for (;;) {
-			auto patternPos = route.find(':');
-			auto asteriskPos = route.find('*');
-			if (patternPos == std::string_view::npos || asteriskPos != std::string_view::npos) {
-				if (url.substr(0, asteriskPos) != route.substr(0, asteriskPos)) {
-					break;
-				}
-
-				for (auto& mw : middlewares_) {
-					res = mw.func(mw.object, ctx);
-					if (res != 0) {
-						return res;
-					}
-				}
-				return r.h.func(r.h.object, ctx);
+		if (matchRoute(r.path, ctx.request->path, ctx.request->urlParams)) {
+			res = runMiddlewares(ctx);
+			if (res != 0) {
+				return res;
 			}
-
-			if (url.substr(0, patternPos) != route.substr(0, patternPos)) {
-				break;
-			}
-
-			url = url.substr(patternPos);
-			route = route.substr(patternPos);
-
-			auto nextUrlPos = url.find('/');
-			auto nextRoutePos = route.find('/');
-
-			ctx.request->urlParams.push_back(url.substr(0, nextUrlPos));
-
-			url = url.substr(nextUrlPos == std::string_view::npos ? url.size() : nextUrlPos + 1);
-			route = route.substr(nextRoutePos == std::string_view::npos ? route.size() : nextRoutePos + 1);
+			return r.h.func(r.h.object, ctx);
 		}
 	}
 	res = notFoundHandler_.object != nullptr ? notFoundHandler_.func(notFoundHandler_.object, ctx)
 											 : ctx.String(StatusNotFound, "Not found"sv);
 	return res;
+}
+
+int Router::runMiddlewares(Context& ctx) {
+	for (auto& mw : middlewares_) {
+		const int res = mw.func(mw.object, ctx);
+		if (res != 0) {
+			return res;
+		}
+	}
+	return 0;
+}
+
+const Router::StreamRoute* Router::findStreamRoute(std::string_view method, std::string_view path) const {
+	if (!hasStreamRoutes_) {
+		return nullptr;
+	}
+	const auto methodIdx = lookupMethod(method);
+	if (methodIdx < 0) [[unlikely]] {
+		return nullptr;
+	}
+	h_vector<UrlParam, 4> urlParams;
+	for (auto& r : streamRoutes_[methodIdx]) {
+		if (matchRoute(r.path, path, urlParams)) {
+			return &r;
+		}
+	}
+	return nullptr;
+}
+
+bool Router::matchRoute(std::string_view route, std::string_view url, h_vector<UrlParam, 4>& urlParams) {
+	urlParams.clear();
+
+	for (;;) {
+		auto patternPos = route.find(':');
+		auto asteriskPos = route.find('*');
+		if (patternPos == std::string_view::npos || asteriskPos != std::string_view::npos) {
+			return url.substr(0, asteriskPos) == route.substr(0, asteriskPos);
+		}
+
+		if (url.substr(0, patternPos) != route.substr(0, patternPos)) {
+			return false;
+		}
+
+		url = url.substr(patternPos);
+		route = route.substr(patternPos);
+
+		auto nextUrlPos = url.find('/');
+		auto nextRoutePos = route.find('/');
+
+		urlParams.push_back(url.substr(0, nextUrlPos));
+
+		url = url.substr(nextUrlPos == std::string_view::npos ? url.size() : nextUrlPos + 1);
+		route = route.substr(nextRoutePos == std::string_view::npos ? route.size() : nextRoutePos + 1);
+	}
 }
 }  // namespace reindexer::net::http

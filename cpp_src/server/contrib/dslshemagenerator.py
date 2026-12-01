@@ -72,6 +72,9 @@ def GetParentType(typeDict, allTypeDict, Obj, jsonObj, level):
             ParseRef(ref, typeDict, allTypeDict, refEmpty, level)
         else:
             ParseRef(ref, typeDict, allTypeDict, jsonObj, level)
+    else:
+        jsonObj["type"] = "object"
+        jsonObj["additionalProperties"] = True
 
 
 class TypeData():

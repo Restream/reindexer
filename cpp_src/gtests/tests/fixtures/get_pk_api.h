@@ -117,7 +117,7 @@ protected:
 			ASSERT_TRUE(rdummy.Status().ok()) << rdummy.Status().what();
 			std::string outBuf;
 			for (auto idx = 1; idx < rdummy.NumFields(); idx++) {
-				outBuf += "\t";
+				outBuf += '\t';
 				outBuf += std::string(rdummy[idx].Name());
 			}
 			TestCout() << outBuf << std::endl;
@@ -128,7 +128,7 @@ protected:
 			std::string outBuf = "";
 			for (auto idx = 1; idx < ritem.NumFields(); idx++) {
 				auto field = ritem[idx].Name();
-				outBuf += "\t";
+				outBuf += '\t';
 				outBuf += ritem[field].As<std::string>();
 			}
 			TestCout() << outBuf << std::endl;

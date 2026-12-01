@@ -3,10 +3,11 @@
 #include <gtest/gtest.h>
 #include <optional>
 #include "core/id_type.h"
+#include "core/keyvalue/condition_comparison.h"
 #include "core/query/query_impl.h"
 
-#if defined(__GNUC__) && ((__GNUC__ == 12) || (__GNUC__ == 13)) && defined(REINDEX_WITH_ASAN)
-// regex header is broken in GCC 12.0-13.3 with ASAN
+#if defined(__GNUC__) && !defined(__clang__) && (__GNUC__ >= 12) && defined(REINDEX_WITH_ASAN)
+// regex header is broken in GCC 12+ with ASAN
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
 #include <regex>
@@ -139,6 +140,55 @@ protected:
 		reindexer::VariantArray lastSortedColumnValues;
 		lastSortedColumnValues.resize(queryImpl.GetSortingEntries().size());
 
+		const auto applyConditionOnSubqueryRows = [&](size_t i, const reindexer::SubQueryEntry& sqe) {
+			auto subQuery = queryImpl.SubQueries()[sqe.QueryIndex()];
+			QueryImpl subQueryImpl = Impl(subQuery);
+			if (sqe.Condition() == CondAny || sqe.Condition() == CondEmpty) {
+				subQuery.Limit(1);
+			}
+			reindexer::QueryResults qr;
+			const auto err = rx.Select(subQuery, qr);
+			ASSERT_TRUE(err.ok()) << err.what();
+			bool res = false;
+			if (sqe.Condition() == CondAny || sqe.Condition() == CondEmpty) {
+				res = ((qr.Count() != 0) == (sqe.Condition() == CondAny));
+			} else if (qr.GetAggregationResults().empty() && sqe.Condition() == CondAllSet && sqe.Values().size() > 1) {
+				assert(!subQueryImpl.SelectFilters().AllRegularFields());
+				const auto& field = subQueryImpl.SelectFilters().Fields()[0];
+				const auto& indexesFields = indexesFields_[subQueryImpl.NsName()];
+				res = std::ranges::all_of(sqe.Values(), [&](const reindexer::Variant& v) {
+					const reindexer::QueryEntry qe{field, CondEq, reindexer::VariantArray{v}};
+					for (auto it : qr) {
+						if (checkCondition(it.GetItem(), qe, indexesFields)) {
+							return true;
+						}
+					}
+					return false;
+				});
+			} else if (qr.GetAggregationResults().empty()) {
+				assert(!subQueryImpl.SelectFilters().AllRegularFields());
+				reindexer::QueryEntry qe{subQueryImpl.SelectFilters().Fields()[0], sqe.Condition(), reindexer::VariantArray(sqe.Values())};
+				const auto& indexesFields = indexesFields_[subQueryImpl.NsName()];
+				for (auto it : qr) {
+					ASSERT_TRUE(it.Status().ok()) << it.Status().what();
+					if (checkCondition(it.GetItem(), qe, indexesFields)) {
+						res = true;
+						break;
+					}
+				}
+			} else {
+				const auto aggRes = qr.GetAggregationResults()[0].GetValue();
+				if (aggRes) {
+					res = compareValue<BetweenFields::No>(reindexer::Variant(*aggRes), sqe.Condition(), sqe.Values(),
+														  reindexer::CollateOpts(), reindexer::KeyValueType::Double{});
+				}
+			}
+			if (res) {
+				std::ignore = queryImpl.ReplaceQueryEntry<reindexer::AlwaysTrue>(i);
+			} else {
+				std::ignore = queryImpl.ReplaceQueryEntry<reindexer::AlwaysFalse>(i);
+			}
+		};
 		for (size_t i = 0; i < queryImpl.Entries().Size(); ++i) {
 			queryImpl.Entries().Visit(
 				i,
@@ -146,53 +196,73 @@ protected:
 								reindexer::JoinQueryEntry, reindexer::AlwaysTrue, reindexer::AlwaysFalse, reindexer::KnnQueryEntry,
 								reindexer::MultiDistinctQueryEntry, reindexer::QueryFunctionEntry, reindexer::QueryArithmeticEntry>{},
 				[&](const reindexer::SubQueryEntry& sqe) {
-					auto subQuery = queryImpl.SubQueries()[sqe.QueryIndex()];
-					QueryImpl subQueryImpl = Impl(subQuery);
-					if (sqe.Condition() == CondAny || sqe.Condition() == CondEmpty) {
-						subQuery.Limit(1);
-					}
-					reindexer::QueryResults qr;
-					const auto err = rx.Select(subQuery, qr);
-					ASSERT_TRUE(err.ok()) << err.what();
-					bool res = false;
-					if (sqe.Condition() == CondAny || sqe.Condition() == CondEmpty) {
-						res = ((qr.Count() != 0) == (sqe.Condition() == CondAny));
-					} else if (qr.GetAggregationResults().empty()) {
-						assert(!subQueryImpl.SelectFilters().AllRegularFields());
-						reindexer::QueryEntry qe{subQueryImpl.SelectFilters().Fields()[0], sqe.Condition(),
-												 reindexer::VariantArray(sqe.Values())};
-						const auto& indexesFields = indexesFields_[subQueryImpl.NsName()];
-						for (auto it : qr) {
-							ASSERT_TRUE(it.Status().ok()) << it.Status().what();
-							if (checkCondition(it.GetItem(), qe, indexesFields)) {
-								res = true;
-								break;
-							}
+					if (sqe.GetSubqueryType() == reindexer::SubQueryEntry::SubQueryType::Right) {
+						reindexer::VariantArray values;
+						ExecuteAndVerify(Impl(queryImpl.SubQueries()[sqe.QueryIndex()]), rx, values);
+						expectSubqueryValuesCount(sqe.Condition(), values);
+						if (!values.empty() && reindexer::QueryEntries::CheckIfSatisfyCondition(sqe.Values(), sqe.Condition(), values)) {
+							std::ignore = queryImpl.ReplaceQueryEntry<reindexer::AlwaysTrue>(i);
+						} else {
+							std::ignore = queryImpl.ReplaceQueryEntry<reindexer::AlwaysFalse>(i);
 						}
-					} else {
-						const auto aggRes = qr.GetAggregationResults()[0].GetValue();
-						if (aggRes) {
-							res = compareValue<BetweenFields::No>(reindexer::Variant(*aggRes), sqe.Condition(), sqe.Values(),
-																  reindexer::CollateOpts(), reindexer::KeyValueType::Double{});
-						}
+						return;
 					}
-					if (res) {
-						std::ignore = queryImpl.ReplaceQueryEntry<reindexer::AlwaysTrue>(i);
-					} else {
-						std::ignore = queryImpl.ReplaceQueryEntry<reindexer::AlwaysFalse>(i);
-					}
+					applyConditionOnSubqueryRows(i, sqe);
 				},
 				[&](const reindexer::SubQueryFieldEntry& sqe) {
 					reindexer::VariantArray values;
 					ExecuteAndVerify(Impl(queryImpl.SubQueries()[sqe.QueryIndex()]), rx, values);
-					std::ignore =
-						queryImpl.ReplaceQueryEntry<reindexer::QueryEntry>(i, sqe.FieldName(), sqe.Condition(), std::move(values));
+					if (sqe.GetSubqueryType() == reindexer::SubQueryFieldEntry::SubQueryType::Left) {
+						expectSubqueryValuesCount(sqe.Condition(), values);
+						std::ignore = queryImpl.ReplaceQueryEntry<reindexer::QueryArithmeticEntry>(i, std::move(values), sqe.Condition(),
+																								   std::string{sqe.FieldName()});
+					} else {
+						std::ignore =
+							queryImpl.ReplaceQueryEntry<reindexer::QueryEntry>(i, sqe.FieldName(), sqe.Condition(), std::move(values));
+					}
 				},
 				[&](const reindexer::SubQueryFunctionEntry& sqe) {
+					if (const auto* now = std::get_if<reindexer::functions::Now>(&sqe.FunctionVariant())) {
+						const auto nowNsec = reindexer::getTimeNow(reindexer::TimeUnit::nsec);
+						reindexer::VariantArray nowValue{
+							reindexer::Variant{reindexer::ConvertTime(nowNsec, reindexer::TimeUnit::nsec, now->Unit())}};
+						if (sqe.GetSubqueryType() == reindexer::SubQueryFunctionEntry::SubQueryType::Left) {
+							applyConditionOnSubqueryRows(i,
+														 reindexer::SubQueryEntry{sqe.Condition(), sqe.QueryIndex(), std::move(nowValue)});
+							return;
+						}
+						const CondType cond = sqe.Condition();
+						if (cond != CondAllSet && cond != CondRange) {
+							applyConditionOnSubqueryRows(
+								i, reindexer::SubQueryEntry{mirroredCondition(cond), sqe.QueryIndex(), std::move(nowValue)});
+							return;
+						}
+						reindexer::VariantArray values;
+						ExecuteAndVerify(Impl(queryImpl.SubQueries()[sqe.QueryIndex()]), rx, values);
+						expectSubqueryValuesCount(cond, values);
+						if (!values.empty() && reindexer::QueryEntries::CheckIfSatisfyCondition(nowValue, cond, values)) {
+							std::ignore = queryImpl.ReplaceQueryEntry<reindexer::AlwaysTrue>(i);
+						} else {
+							std::ignore = queryImpl.ReplaceQueryEntry<reindexer::AlwaysFalse>(i);
+						}
+						return;
+					}
 					reindexer::VariantArray values;
 					ExecuteAndVerify(Impl(queryImpl.SubQueries()[sqe.QueryIndex()]), rx, values);
+					expectSubqueryValuesCount(sqe.Condition(), values);
 					std::ignore = queryImpl.ReplaceQueryEntry<reindexer::QueryFunctionEntry>(i, sqe.FunctionVariant(), sqe.Condition(),
 																							 std::move(values));
+				},
+				[&](const reindexer::SubQueryArithmeticEntry& sqe) {
+					CondType condition = sqe.Condition();
+					if (sqe.GetSubqueryType() == reindexer::SubQueryArithmeticEntry::SubQueryType::Left) {
+						condition = condition == CondAllSet ? CondSet : mirroredCondition(condition);
+					}
+					reindexer::VariantArray values;
+					ExecuteAndVerify(Impl(queryImpl.SubQueries()[sqe.QueryIndex()]), rx, values);
+					expectSubqueryValuesCount(condition, values);
+					std::ignore = queryImpl.ReplaceQueryEntry<reindexer::QueryArithmeticEntry>(
+						i, reindexer::expressions::ArithmeticExpression{sqe.Expression()}, condition, std::move(values));
 				});
 		}
 		auto joinItemsProcessors = getJoinItemsProcessors(Impl(query));
@@ -457,9 +527,8 @@ private:
 			bool skip = false;
 			bool iterationResult = it->Visit(
 				[](const reindexer::concepts::OneOf<reindexer::SubQueryEntry, reindexer::SubQueryFieldEntry,
-													reindexer::SubQueryFunctionEntry, reindexer::KnnQueryEntry> auto&) -> bool {
-					throw_as_assert;
-				},
+													reindexer::SubQueryFunctionEntry, reindexer::SubQueryArithmeticEntry,
+													reindexer::KnnQueryEntry> auto&) -> bool { throw_as_assert; },
 				[&](const reindexer::QueryEntriesBracket&) {
 					if (op == OpOr && result && !containsJoins(it.cbegin(), it.cend())) {
 						skip = true;
@@ -765,16 +834,9 @@ private:
 		const auto type{qentry.Function().Type()};
 		if (type == FunctionFlatArrayLen) {
 			EXPECT_GT(qentry.Fields(), 0);
-			reindexer::h_vector<int, 1> values;
-			for (const auto& v : qentry.Values()) {
-				if (!v.Type().IsOneOf<reindexer::KeyValueType::Int, reindexer::KeyValueType::Int64>()) {
-					throw reindexer::Error(errQueryExec, "flat_array_len() expects integer comparison values");
-				}
-				values.emplace_back(static_cast<int>(v));
-			}
 			const size_t fieldSize = item.GetFieldSize(qentry.FieldData(0).FieldName());
-			const auto& arrayLen{std::get<reindexer::functions::FlatArrayLen>(qentry.FunctionVariant())};
-			return arrayLen.Compare(qentry.Condition(), values, fieldSize);
+			return reindexer::QueryEntries::CheckIfSatisfyCondition(
+				reindexer::VariantArray{reindexer::Variant{static_cast<int64_t>(fieldSize)}}, qentry.Condition(), qentry.Values());
 		}
 		if (type == FunctionNow) {
 			const auto& nowFn = std::get<reindexer::functions::Now>(qentry.FunctionVariant());
@@ -793,9 +855,18 @@ private:
 
 	bool checkCondition(const reindexer::Item& item, const reindexer::QueryArithmeticEntry& qentry, const IndexesData& indexesFields,
 						int64_t nowNsec) {
-		const reindexer::VariantArray left = (qentry.GetLeftKind() == reindexer::QueryArithmeticEntry::LeftKind::Field)
-												 ? evalArithmeticFieldValues(item, qentry.LeftField().FieldName(), indexesFields)
-												 : evalArithmeticExpr(qentry.LeftExpr(), item, indexesFields, nowNsec);
+		reindexer::VariantArray left;
+		switch (qentry.GetLeftKind()) {
+			case reindexer::QueryArithmeticEntry::LeftKind::Field:
+				left = evalArithmeticFieldValues(item, qentry.LeftField().FieldName(), indexesFields);
+				break;
+			case reindexer::QueryArithmeticEntry::LeftKind::Arithmetic:
+				left = evalArithmeticExpr(qentry.LeftExpr(), item, indexesFields, nowNsec);
+				break;
+			case reindexer::QueryArithmeticEntry::LeftKind::Values:
+				left = qentry.LeftValues();
+				break;
+		}
 		if (qentry.GetRightKind() == reindexer::QueryArithmeticEntry::RightKind::Values) {
 			if (left.empty()) {
 				return false;
@@ -809,6 +880,60 @@ private:
 			return false;
 		}
 		return reindexer::QueryEntries::CheckIfSatisfyCondition(left, qentry.Condition(), right);
+	}
+
+	static CondType mirroredCondition(CondType cond) {
+		switch (cond) {
+			case CondGt:
+				return CondLt;
+			case CondGe:
+				return CondLe;
+			case CondLt:
+				return CondGt;
+			case CondLe:
+				return CondGe;
+			case CondEq:
+			case CondSet:
+				return cond;
+			case CondAllSet:
+			case CondRange:
+			case CondAny:
+			case CondEmpty:
+			case CondLike:
+			case CondDWithin:
+			case CondKnn:
+				break;
+		}
+		ADD_FAILURE() << "Condition " << reindexer::CondTypeToStrShort(cond) << " can't be mirrored";
+		return cond;
+	}
+
+	static void expectSubqueryValuesCount(CondType cond, const reindexer::VariantArray& values) {
+		size_t expected = 0;
+		switch (cond) {
+			case CondGt:
+			case CondGe:
+			case CondLt:
+			case CondLe:
+				expected = 1;
+				break;
+			case CondRange:
+				expected = 2;
+				break;
+			case CondEq:
+			case CondSet:
+			case CondAllSet:
+			case CondAny:
+			case CondEmpty:
+			case CondLike:
+			case CondDWithin:
+			case CondKnn:
+				return;
+		}
+		EXPECT_EQ(values.size(), expected) << reindexer::CondTypeToStrShort(cond);
+		for (const auto& value : values) {
+			EXPECT_FALSE(value.IsNullValue()) << reindexer::CondTypeToStrShort(cond);
+		}
 	}
 
 	static bool isNumericVariant(const reindexer::Variant& v) noexcept {
@@ -1018,10 +1143,8 @@ private:
 		auto cmpRes = reindexer::ComparationResult::Eq;
 		for (size_t i = 0; i < indexesValues.size() && (cmpRes == reindexer::ComparationResult::Eq); ++i) {
 			std::ignore = compositeValues[i].convert(indexesValues[i].Type());
-			cmpRes =
-				indexesValues[i]
-					.RelaxCompare<reindexer::WithString::Yes, reindexer::NotComparable::Return, reindexer::NullsHandling::NotComparable>(
-						compositeValues[i], opts);
+			cmpRes = reindexer::CompareForCondition<reindexer::WithString::Yes, reindexer::NotComparable::Return,
+													reindexer::NullsHandling::NotComparable>(indexesValues[i], compositeValues[i], opts);
 		}
 		return cmpRes;
 	}
@@ -1083,14 +1206,14 @@ private:
 	static auto compare(const reindexer::Variant& v, const reindexer::Variant& k, const reindexer::CollateOpts& opts,
 						reindexer::KeyValueType fieldType) {
 		if constexpr (betweenFields == BetweenFields::Yes) {
-			return v.RelaxCompare<reindexer::WithString::Yes, reindexer::NotComparable::Return, reindexer::NullsHandling::NotComparable>(
-				k, opts);
+			return reindexer::CompareForCondition<reindexer::WithString::Yes, reindexer::NotComparable::Return,
+												  reindexer::NullsHandling::NotComparable>(v, k, opts);
 		} else {
 			return fieldType.Is<reindexer::KeyValueType::Undefined>()
-					   ? v.RelaxCompare<reindexer::WithString::Yes, reindexer::NotComparable::Return,
-										reindexer::NullsHandling::NotComparable>(k, opts)
-					   : v.RelaxCompare<reindexer::WithString::Yes, reindexer::NotComparable::Return,
-										reindexer::NullsHandling::NotComparable>(k.convert(fieldType), opts);
+					   ? reindexer::CompareForCondition<reindexer::WithString::Yes, reindexer::NotComparable::Return,
+														reindexer::NullsHandling::NotComparable>(v, k, opts)
+					   : reindexer::CompareForCondition<reindexer::WithString::Yes, reindexer::NotComparable::Return,
+														reindexer::NullsHandling::NotComparable>(v, k.convert(fieldType), opts);
 		}
 	}
 
@@ -1374,9 +1497,9 @@ private:
 					[] RX_PRE_LMBD_ALWAYS_INLINE(
 						const reindexer::concepts::OneOf<reindexer::QueryEntry, reindexer::BetweenFieldsQueryEntry, reindexer::AlwaysFalse,
 														 reindexer::AlwaysTrue, reindexer::SubQueryEntry, reindexer::SubQueryFieldEntry,
-														 reindexer::SubQueryFunctionEntry, reindexer::KnnQueryEntry,
-														 reindexer::MultiDistinctQueryEntry, reindexer::QueryFunctionEntry,
-														 reindexer::QueryArithmeticEntry> auto&)
+														 reindexer::SubQueryFunctionEntry, reindexer::SubQueryArithmeticEntry,
+														 reindexer::KnnQueryEntry, reindexer::MultiDistinctQueryEntry,
+														 reindexer::QueryFunctionEntry, reindexer::QueryArithmeticEntry> auto&)
 						RX_POST_LMBD_ALWAYS_INLINE noexcept { return false; })) {
 				return true;
 			}
@@ -1459,10 +1582,8 @@ private:
 						  TestCout() << sqe.FieldName() << ' ' << sqe.Condition() << " (" << subQueries.at(sqe.QueryIndex()).GetSQL()
 									 << ')';
 					  },
-					  [&subQueries](const reindexer::SubQueryFunctionEntry& sqe) {
-						  TestCout() << sqe.Function().ToString() << ' ' << sqe.Condition() << " ("
-									 << subQueries.at(sqe.QueryIndex()).GetSQL() << ')';
-					  },
+					  [&subQueries](const reindexer::SubQueryFunctionEntry& sqe) { TestCout() << sqe.Dump(subQueries); },
+					  [&subQueries](const reindexer::SubQueryArithmeticEntry& sqe) { TestCout() << sqe.Dump(subQueries); },
 					  [](const reindexer::AlwaysFalse&) { TestCout() << "Always False"; },
 					  [](const reindexer::AlwaysTrue&) { TestCout() << "Always True"; },
 					  [](const reindexer::MultiDistinctQueryEntry& qe) { TestCout() << qe.Dump(); },

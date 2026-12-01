@@ -28,6 +28,9 @@ enum class [[nodiscard]] NullsHandling : int8_t { NotComparable, AlwaysLess };
 constexpr auto kDefaultNullsHandling = NullsHandling::AlwaysLess;
 constexpr auto kWhereCompareNullHandling = NullsHandling::NotComparable;
 
+template <WithString, NotComparable, NullsHandling>
+RX_ALWAYS_INLINE ComparationResult CompareForCondition(const Variant&, const Variant&, const CollateOpts& = CollateOpts{});
+
 namespace variant_compare_helpers {
 template <NullsHandling nullsHandling>
 RX_ALWAYS_INLINE static std::optional<ComparationResult> handleNulls(const Variant& lhs, const Variant& rhs) noexcept;
@@ -35,6 +38,9 @@ RX_ALWAYS_INLINE static std::optional<ComparationResult> handleNulls(const Varia
 
 class [[nodiscard]] Variant {
 	friend Uuid;
+
+	template <WithString, NotComparable, NullsHandling>
+	friend ComparationResult CompareForCondition(const Variant&, const Variant&, const CollateOpts&);
 
 public:
 	struct [[nodiscard]] NoHoldT {};
@@ -176,6 +182,8 @@ public:
 		}
 		return compareImpl<notComparable>(other, collateOpts);
 	}
+	// Includes the ordering of NaN used by sorting and indexes, which differs from condition semantics.
+	// For WHERE and JOIN ON comparisons use CompareForCondition from core/keyvalue/condition_comparison.h.
 	template <WithString withString, NotComparable notComparable, NullsHandling nullsHandling>
 	ComparationResult RelaxCompare(const Variant& other, const CollateOpts& collateOpts = CollateOpts()) const {
 		if (auto res = variant_compare_helpers::handleNulls<nullsHandling>(*this, other); res) {

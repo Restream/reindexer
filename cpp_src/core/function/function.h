@@ -23,6 +23,7 @@ class NsContext;
 class WrSerializer;
 class Serializer;
 class IItemValuesExtractor;
+class FieldsSet;
 namespace builders {
 class JsonBuilder;
 }
@@ -90,7 +91,6 @@ public:
 	bool operator==(const Function& other) const noexcept = default;
 
 	static FunctionVariant FromSQL(std::string_view name, Tokenizer& tokenizer);
-	static FunctionVariant FromExpression(std::string_view expr);
 	static FunctionVariant FromJSON(const gason::JsonNode& node);
 	void GetJSON(builders::JsonBuilder& builder) const;
 
@@ -129,7 +129,8 @@ public:
 	static FlatArrayLen FromJSON(const gason::JsonNode& node);
 
 	size_t Evaluate(const IItemValuesExtractor& de, const PayloadType& pt) const;
-	bool Compare(CondType condition, const h_vector<int, 1>& expectedValues, size_t fieldSize) const;
+	static int64_t Evaluate(const auto& item, const FieldsSet& fields) { return static_cast<int64_t>(item.GetFieldSize(fields)); }
+	static void VerifyCondition(CondType condition);
 };
 
 class [[nodiscard]] Now : public Function {

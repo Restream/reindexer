@@ -1,3 +1,6 @@
+#include <condition_variable>
+#include <exception>
+#include <mutex>
 #include <thread>
 #include "cluster/config.h"
 #include "cluster/logger.h"
@@ -5,6 +8,7 @@
 #include "cluster/stats/relicationstatscollector.h"
 #include "core/dbconfig.h"
 #include "estl/gift_str.h"
+#include "fmt/format.h"
 #include "gtest/gtest.h"
 #include "gtests/tools.h"
 #include "net/cproto/dispatcher.h"
@@ -20,10 +24,15 @@ using reindexer::WrSerializer;
 using reindexer::cluster::LeaderCommitState;
 using reindexer::cluster::Logger;
 using reindexer::cluster::NodeData;
+using reindexer::cluster::RaftInfo;
 using reindexer::cluster::RaftManager;
 using reindexer::cluster::ReplicationStatsCollector;
 
 namespace {
+
+constexpr int kBasePort = 25700;
+
+std::string PeerAddr(int serverId) { return fmt::format("127.0.0.1:{}", kBasePort + serverId); }
 
 NodeData ParseNodeData(std::string json) {
 	NodeData data;
@@ -40,9 +49,39 @@ NodeData MakePing(int serverId, int term, LeaderCommitState state) {
 	return ping;
 }
 
+bool IsCommittedPingFrom(const NodeData& ping, int serverId) noexcept {
+	return (ping.serverId == serverId) && (ping.leaderCommitState == LeaderCommitState::Committed);
+}
+
+reindexer::Error ForwardPing(RaftManager& mgr, const NodeData& ping) noexcept {
+	try {
+		mgr.LeadersPing(ping);
+		return {};
+	} catch (std::exception& err) {
+		return std::move(err);
+	}
+}
+
+// The manager skips its own entry, so every server id gets an address.
+void ConfigureRaft(RaftManager& mgr, int serverId, int clusterSize = 0, const std::function<std::string(int)>& addrOf = {}) {
+	reindexer::ReplicationConfigData base;
+	base.serverID = serverId;
+	reindexer::cluster::ClusterConfigData cluster;
+	cluster.nodes.reserve(clusterSize);
+	for (int id = 0; id < clusterSize; ++id) {
+		auto& node = cluster.nodes.emplace_back();
+		node.serverId = id;
+		node.dsn = reindexer::DSN(fmt::format("cproto://{}/db", addrOf(id)));
+	}
+	mgr.Configure(base, cluster);
+}
+
 class [[nodiscard]] RaftPeerServer {
 public:
-	explicit RaftPeerServer(std::function<reindexer::Error()> onSecondPing) : onSecondPing_(std::move(onSecondPing)) {}
+	using SuggestHandler = std::function<reindexer::Error(const NodeData& suggestion, NodeData& response)>;
+	using PingHandler = std::function<reindexer::Error(const NodeData& ping)>;
+
+	RaftPeerServer(SuggestHandler onSuggest, PingHandler onPing) : onSuggest_(std::move(onSuggest)), onPing_(std::move(onPing)) {}
 	~RaftPeerServer() { Stop(); }
 
 	void Start(std::string addr) {
@@ -92,19 +131,26 @@ private:
 		if (!err.ok()) {
 			return err;
 		}
+		NodeData response;
+		err = onSuggest_(suggestion, response);
+		if (!err.ok()) {
+			return err;
+		}
 		WrSerializer ser;
-		suggestion.GetJSON(ser);
+		response.GetJSON(ser);
 		auto json = ser.Slice();
 		ctx.Return({reindexer::net::cproto::Arg(reindexer::p_string(&json))});
 		return {};
 	}
 
-	reindexer::Error LeadersPing(reindexer::net::cproto::Context&, reindexer::p_string) {
-		return ++pingCount_ == 2 ? onSecondPing_() : reindexer::Error{};
+	reindexer::Error LeadersPing(reindexer::net::cproto::Context&, reindexer::p_string data) {
+		NodeData ping;
+		auto err = ping.FromJSON(reindexer::giftStr(data));
+		return err.ok() ? onPing_(ping) : err;
 	}
 
-	std::function<reindexer::Error()> onSecondPing_;
-	std::atomic<int> pingCount_{0};
+	SuggestHandler onSuggest_;
+	PingHandler onPing_;
 	std::atomic<bool> terminate_{false};
 	std::atomic<bool> ready_{false};
 	reindexer::net::ev::dynamic_loop loop_;
@@ -116,12 +162,40 @@ private:
 
 }  // namespace
 
-TEST(RaftLeaderPing, NodeDataLeaderCommittedJsonRoundtrip) {
+// Test coroutines and peer handlers are stored as std::function and capture more than the hot-path limit.
+// NOLINTBEGIN(rx-perf-lambda-to-std-function-allocation)
+class [[nodiscard]] RaftLeaderPing : public ::testing::Test {
+protected:
+	RaftManager makeManager() {
+		return RaftManager(loop_, stats_, log_, [](uint32_t, bool) {});
+	}
+
+	static NodeData readVote(RaftManager& mgr) {
+		// A stale suggestion reads the vote without advancing the term.
+		NodeData response;
+		mgr.SuggestLeader(MakePing(-1, -1, LeaderCommitState::Unspecified), response);
+		return response;
+	}
+
+	void runAndStop(RaftManager& mgr, std::function<void()> body) {
+		auto wrapped = reindexer_tests_tools::exceptionWrapper(std::move(body));
+		// A fatal assertion returns from body, so cleanup belongs outside it.
+		loop_.spawn([&mgr, &wrapped] {
+			wrapped();
+			mgr.SetTerminateFlag(true);
+			mgr.AwaitTermination();
+		});
+		loop_.run();
+	}
+
+	reindexer::net::ev::dynamic_loop loop_;
+	ReplicationStatsCollector stats_;
+	Logger log_{LogNone};
+};
+
+TEST_F(RaftLeaderPing, NodeDataLeaderCommittedJsonRoundtrip) {
 	{
-		NodeData src;
-		src.serverId = 7;
-		src.electionsTerm = 3;
-		src.leaderCommitState = LeaderCommitState::Committed;
+		const auto src = MakePing(7, 3, LeaderCommitState::Committed);
 
 		WrSerializer ser;
 		src.GetJSON(ser);
@@ -129,10 +203,7 @@ TEST(RaftLeaderPing, NodeDataLeaderCommittedJsonRoundtrip) {
 		EXPECT_EQ(ParseNodeData(std::string(ser.Slice())).leaderCommitState, LeaderCommitState::Committed);
 	}
 	{
-		NodeData src;
-		src.serverId = 7;
-		src.electionsTerm = 3;
-		src.leaderCommitState = LeaderCommitState::Election;
+		const auto src = MakePing(7, 3, LeaderCommitState::Election);
 
 		WrSerializer ser;
 		src.GetJSON(ser);
@@ -152,11 +223,12 @@ TEST(RaftLeaderPing, NodeDataLeaderCommittedJsonRoundtrip) {
 	}
 }
 
-TEST(RaftLeaderPing, SplitAvailabilityAndCommittedOverride) {
-	reindexer::net::ev::dynamic_loop loop;
-	ReplicationStatsCollector stats;
-	Logger log(LogNone);
-	RaftManager mgr(loop, stats, log, [](uint32_t, bool) {});
+TEST_F(RaftLeaderPing, SplitAvailabilityAndCommittedOverride) {
+	// An Election ping makes the leader available, but followers stay unpublished until the same leader commits.
+	// That committed lease then sticks: same-id Election and legacy pings must not demote it, and another node can't replace it while it is
+	// live.
+
+	auto mgr = makeManager();
 
 	EXPECT_FALSE(mgr.LeaderIsAvailable(RaftManager::ClockT::now()));
 	EXPECT_FALSE(mgr.LeaderIsCommittedAvailable(RaftManager::ClockT::now()));
@@ -172,30 +244,26 @@ TEST(RaftLeaderPing, SplitAvailabilityAndCommittedOverride) {
 	EXPECT_TRUE(mgr.LeaderIsCommittedAvailable(RaftManager::ClockT::now()));
 	EXPECT_TRUE(mgr.FollowerStayReady(RaftManager::ClockT::now()));
 
-	// Same-id Election must not be rejected / must not demote Committed (re-elect path).
+	// Re-election by the same leader must preserve its 'committed' state. A ping from the same leader must not be rejected.
 	ASSERT_NO_THROW(mgr.LeadersPing(MakePing(1, 2, LeaderCommitState::Election)));
 	EXPECT_TRUE(mgr.LeaderIsCommittedAvailable(RaftManager::ClockT::now()));
 	EXPECT_TRUE(mgr.FollowerStayReady(RaftManager::ClockT::now()));
 	EXPECT_EQ(mgr.GetLeaderId(), 1);
 
+	// Ping from another candidate must be rejected, if node already has different leader's lease.
 	EXPECT_THROW(mgr.LeadersPing(MakePing(2, 2, LeaderCommitState::Election)), reindexer::Error);
 	EXPECT_TRUE(mgr.LeaderIsCommittedAvailable(RaftManager::ClockT::now()));
 	EXPECT_EQ(mgr.GetLeaderId(), 1);
 
-	NodeData legacy;
-	legacy.serverId = 1;
-	legacy.electionsTerm = 3;
-	ASSERT_NO_THROW(mgr.LeadersPing(legacy));
+	// Legacy ping from the same leader still won't be rejected and grants 'committed' leader availability.
+	ASSERT_NO_THROW(mgr.LeadersPing(MakePing(1, 3, LeaderCommitState::Unspecified)));
 	EXPECT_TRUE(mgr.LeaderIsCommittedAvailable(RaftManager::ClockT::now()));
 
 	EXPECT_THROW(mgr.LeadersPing(MakePing(2, 4, LeaderCommitState::Committed)), reindexer::Error);
 }
 
-TEST(RaftLeaderPing, ElectionLeaseOverriddenByCommitted) {
-	reindexer::net::ev::dynamic_loop loop;
-	ReplicationStatsCollector stats;
-	Logger log(LogNone);
-	RaftManager mgr(loop, stats, log, [](uint32_t, bool) {});
+TEST_F(RaftLeaderPing, ElectionLeaseOverriddenByCommitted) {
+	auto mgr = makeManager();
 
 	ASSERT_NO_THROW(mgr.LeadersPing(MakePing(7, 5, LeaderCommitState::Election)));
 	EXPECT_TRUE(mgr.LeaderIsAvailable(RaftManager::ClockT::now()));
@@ -205,21 +273,14 @@ TEST(RaftLeaderPing, ElectionLeaseOverriddenByCommitted) {
 	EXPECT_TRUE(mgr.LeaderIsCommittedAvailable(RaftManager::ClockT::now()));
 	EXPECT_EQ(mgr.GetLeaderId(), 6);
 
-	NodeData probe;
-	probe.serverId = 9;
-	probe.electionsTerm = 1;
-	NodeData response;
-	mgr.SuggestLeader(probe, response);
+	const auto response = readVote(mgr);
 	EXPECT_EQ(response.serverId, 6);
-	// Term must sync down to the accepted Committed ping (not max(local, ping)).
+	// Term must sync down to the accepted Committed ping, even if local term is higher.
 	EXPECT_EQ(response.electionsTerm, 3);
 }
 
-TEST(RaftLeaderPing, SuggestDoesNotInstallPingLease) {
-	reindexer::net::ev::dynamic_loop loop;
-	ReplicationStatsCollector stats;
-	Logger log(LogNone);
-	RaftManager mgr(loop, stats, log, [](uint32_t, bool) {});
+TEST_F(RaftLeaderPing, SuggestDoesNotInstallPingLease) {
+	auto mgr = makeManager();
 
 	NodeData suggestion;
 	suggestion.serverId = 5;
@@ -266,20 +327,23 @@ TEST(RaftLeaderPing, SuggestDoesNotInstallPingLease) {
 	EXPECT_TRUE(mgr.LeaderIsCommittedAvailable(RaftManager::ClockT::now()));
 }
 
-TEST(RaftLeaderPing, SuggestIdentityChangeDoesNotInstallGhostLease) {
-	reindexer::net::ev::dynamic_loop loop;
-	ReplicationStatsCollector stats;
-	Logger log(LogNone);
-	RaftManager mgr(loop, stats, log, [](uint32_t, bool) {});
+TEST_F(RaftLeaderPing, SuggestIdentityChangeDoesNotInstallGhostLease) {
+	// A suggestion that switches the voted leader must not carry the previous leader's lease onto the new id.
+	// A suggestion must not promote a later Election ping to Committed either.
 
+	auto mgr = makeManager();
+
+	// Committed leader, whose lease the identity change could illegally reuse.
 	ASSERT_NO_THROW(mgr.LeadersPing(MakePing(1, 1, LeaderCommitState::Committed)));
 	ASSERT_TRUE(mgr.LeaderIsCommittedAvailable(RaftManager::ClockT::now()));
 	EXPECT_EQ(mgr.GetLeaderId(), 1);
 
+	// Desired-leader switch drops that lease and leaves the voted id unchanged.
 	EXPECT_FALSE(mgr.SetDesiredLeaderId(2));
 	EXPECT_EQ(mgr.GetLeaderId(), 1);
 	EXPECT_FALSE(mgr.LeaderIsAvailable(RaftManager::ClockT::now()));
 
+	// Higher-term suggestion moves the vote to the desired leader.
 	NodeData suggestion;
 	suggestion.serverId = 9;
 	suggestion.electionsTerm = 4;
@@ -291,10 +355,12 @@ TEST(RaftLeaderPing, SuggestIdentityChangeDoesNotInstallGhostLease) {
 	EXPECT_FALSE(mgr.LeaderIsCommittedAvailable(RaftManager::ClockT::now()));
 	EXPECT_FALSE(mgr.FollowerStayReady(RaftManager::ClockT::now()));
 
+	// First ping from the new leader.
 	ASSERT_NO_THROW(mgr.LeadersPing(MakePing(2, 4, LeaderCommitState::Election)));
 	EXPECT_TRUE(mgr.LeaderIsAvailable(RaftManager::ClockT::now()));
 	EXPECT_FALSE(mgr.LeaderIsCommittedAvailable(RaftManager::ClockT::now()));
 
+	// Higher-term suggestion from a third node while that ping lease is live.
 	NodeData rival;
 	rival.serverId = 3;
 	rival.electionsTerm = 5;
@@ -305,11 +371,8 @@ TEST(RaftLeaderPing, SuggestIdentityChangeDoesNotInstallGhostLease) {
 	EXPECT_FALSE(mgr.LeaderIsCommittedAvailable(RaftManager::ClockT::now()));
 }
 
-TEST(RaftLeaderPing, SetDesiredLeaderIdClearsLease) {
-	reindexer::net::ev::dynamic_loop loop;
-	ReplicationStatsCollector stats;
-	Logger log(LogNone);
-	RaftManager mgr(loop, stats, log, [](uint32_t, bool) {});
+TEST_F(RaftLeaderPing, SetDesiredLeaderIdClearsLease) {
+	auto mgr = makeManager();
 
 	ASSERT_NO_THROW(mgr.LeadersPing(MakePing(1, 1, LeaderCommitState::Committed)));
 	ASSERT_TRUE(mgr.LeaderIsCommittedAvailable(RaftManager::ClockT::now()));
@@ -325,23 +388,15 @@ TEST(RaftLeaderPing, SetDesiredLeaderIdClearsLease) {
 	EXPECT_FALSE(mgr.LeaderIsAvailable(RaftManager::ClockT::now()));
 }
 
-TEST(RaftLeaderPing, FormerLeaderAcceptsCommittedAfterDesired) {
+TEST_F(RaftLeaderPing, FormerLeaderAcceptsCommittedAfterDesired) {
 	// SetDesired(other) must demote VoteData Leader, else LeadersPing is rejected as "leader itself".
-	reindexer::net::ev::dynamic_loop loop;
-	ReplicationStatsCollector stats;
-	Logger log(LogNone);
-	RaftManager mgr(loop, stats, log, [](uint32_t, bool) {});
 
-	reindexer::ReplicationConfigData base;
-	base.serverID = 0;
-	reindexer::cluster::ClusterConfigData cluster;
-	mgr.Configure(base, cluster);
+	auto mgr = makeManager();
+	ConfigureRaft(mgr, 0);
 
-	std::optional<reindexer::cluster::RaftInfo::Role> elected;
-	loop.spawn(reindexer_tests_tools::exceptionWrapper([&] {
-		elected = mgr.RunElectionsRound();
-		ASSERT_TRUE(elected.has_value());
-		ASSERT_EQ(*elected, reindexer::cluster::RaftInfo::Role::Leader);
+	runAndStop(mgr, [&] {
+		const auto elected = mgr.RunElectionsRound();
+		ASSERT_EQ(elected, RaftInfo::Role::Leader);
 		ASSERT_TRUE(mgr.LeaderIsCommittedAvailable(RaftManager::ClockT::now()));
 		EXPECT_EQ(mgr.GetLeaderId(), 0);
 
@@ -353,26 +408,26 @@ TEST(RaftLeaderPing, FormerLeaderAcceptsCommittedAfterDesired) {
 		EXPECT_TRUE(mgr.LeaderIsCommittedAvailable(RaftManager::ClockT::now()));
 		EXPECT_EQ(mgr.GetLeaderId(), 2);
 		EXPECT_TRUE(mgr.FollowerStayReady(RaftManager::ClockT::now()));
-	}));
-	loop.run();
+
+		// The desired leader suppresses a new term, so the node follows 2 and the vote stays at term 5.
+		EXPECT_EQ(mgr.RunElectionsRound(), RaftInfo::Role::Follower);
+		EXPECT_EQ(mgr.GetLeaderId(), 2);
+		EXPECT_EQ(readVote(mgr).electionsTerm, 5);
+	});
 }
 
-TEST(RaftLeaderPing, SuggestDesiredOverrideRetainsLiveCommitted) {
-	// desired=id + live Committed(id): higher-term Suggest must bind desired without demoting Committed.
-	// SetDesired clears lease — restore Committed before Suggest (prod keeps it via leader pings).
-	reindexer::net::ev::dynamic_loop loop;
-	ReplicationStatsCollector stats;
-	Logger log(LogNone);
-	RaftManager mgr(loop, stats, log, [](uint32_t, bool) {});
+TEST_F(RaftLeaderPing, SuggestDesiredOverrideRetainsLiveCommitted) {
+	// A higher-term suggestion must preserve a live committed lease for the desired leader.
 
-	ASSERT_NO_THROW(mgr.LeadersPing(MakePing(3, 1, LeaderCommitState::Committed)));
-	ASSERT_TRUE(mgr.LeaderIsCommittedAvailable(RaftManager::ClockT::now()));
+	auto mgr = makeManager();
 
 	EXPECT_FALSE(mgr.SetDesiredLeaderId(3));
+	// The committed ping installs the lease of the desired leader. SetDesired does not keep one.
 	ASSERT_NO_THROW(mgr.LeadersPing(MakePing(3, 2, LeaderCommitState::Committed)));
 	ASSERT_TRUE(mgr.LeaderIsCommittedAvailable(RaftManager::ClockT::now()));
 	EXPECT_TRUE(mgr.FollowerStayReady(RaftManager::ClockT::now()));
 
+	// Other leader suggestion doesn't affect current leader's availability.
 	NodeData suggestion;
 	suggestion.serverId = 9;
 	suggestion.electionsTerm = 3;
@@ -384,95 +439,259 @@ TEST(RaftLeaderPing, SuggestDesiredOverrideRetainsLiveCommitted) {
 	EXPECT_TRUE(mgr.FollowerStayReady(RaftManager::ClockT::now()));
 }
 
-TEST(RaftLeaderPing, StartNewTermDropsElectionLeaseButRetainsCommitted) {
-	reindexer::net::ev::dynamic_loop loop;
-	ReplicationStatsCollector stats;
-	Logger log(LogNone);
-	RaftManager mgr(loop, stats, log, [](uint32_t, bool) {});
+TEST_F(RaftLeaderPing, ElectionStartWaitsForElectionLeaseAndRetainsCommitted) {
+	auto mgr = makeManager();
+	ConfigureRaft(mgr, 0, 2, PeerAddr);
 
-	reindexer::ReplicationConfigData base;
-	base.serverID = 0;
-	reindexer::cluster::ClusterConfigData cluster;
-	reindexer::cluster::ClusterNodeConfig peer;
-	peer.serverId = 1;
-	peer.dsn = reindexer::DSN("cproto://127.0.0.1:1/db");
-	cluster.nodes.push_back(peer);
-	mgr.Configure(base, cluster);
-
-	loop.spawn(reindexer_tests_tools::exceptionWrapper([&] {
+	runAndStop(mgr, [&] {
 		ASSERT_NO_THROW(mgr.LeadersPing(MakePing(1, 1, LeaderCommitState::Election)));
 		ASSERT_TRUE(mgr.LeaderIsAvailable(RaftManager::ClockT::now()));
 		ASSERT_FALSE(mgr.LeaderIsCommittedAvailable(RaftManager::ClockT::now()));
 
-		// Unreachable peer -> no consensus. StartNewTerm must drop Election lease (leaderId → self).
+		// Wait for node 1's Election lease to expire before starting another term.
+		EXPECT_FALSE(mgr.RunElectionsRound().has_value());
+		EXPECT_EQ(mgr.GetLeaderId(), 1);
+		EXPECT_FALSE(mgr.LeaderIsAvailable(RaftManager::ClockT::now()));
+
+		// The next round votes for itself, but the unreachable peer prevents a majority.
 		EXPECT_FALSE(mgr.RunElectionsRound().has_value());
 		EXPECT_EQ(mgr.GetLeaderId(), 0);
 		EXPECT_FALSE(mgr.LeaderIsAvailable(RaftManager::ClockT::now()));
 
-		// Candidate (leaderId=self) must still ACK a rival Election ping.
+		// A candidate may still acknowledge a rival's Election ping.
 		ASSERT_NO_THROW(mgr.LeadersPing(MakePing(1, 99, LeaderCommitState::Election)));
 		EXPECT_EQ(mgr.GetLeaderId(), 1);
 		EXPECT_TRUE(mgr.LeaderIsAvailable(RaftManager::ClockT::now()));
 		EXPECT_FALSE(mgr.LeaderIsCommittedAvailable(RaftManager::ClockT::now()));
 
+		// Committed remote lease is retained, so node becomes Follower of 1 without phase-2.
 		ASSERT_NO_THROW(mgr.LeadersPing(MakePing(1, 2, LeaderCommitState::Committed)));
-		ASSERT_TRUE(mgr.LeaderIsCommittedAvailable(RaftManager::ClockT::now()));
-
-		// Committed remote lease is retained -> Follower of 1 without winning phase-2.
-		const auto elected = mgr.RunElectionsRound();
-		ASSERT_TRUE(elected.has_value());
-		EXPECT_EQ(*elected, reindexer::cluster::RaftInfo::Role::Follower);
+		EXPECT_EQ(mgr.RunElectionsRound(), RaftInfo::Role::Follower);
 		EXPECT_EQ(mgr.GetLeaderId(), 1);
-		EXPECT_TRUE(mgr.LeaderIsCommittedAvailable(RaftManager::ClockT::now()));
-	}));
-	loop.run();
+	});
+
+	// A previous Committed state must not mask legacy-ping handling.
+	for (auto state : {LeaderCommitState::Committed, LeaderCommitState::Unspecified}) {
+		SCOPED_TRACE(state == LeaderCommitState::Committed ? "Committed" : "Unspecified");
+		auto follower = makeManager();
+		ConfigureRaft(follower, 0, 2, PeerAddr);
+		runAndStop(follower, [&] {
+			ASSERT_NO_THROW(follower.LeadersPing(MakePing(1, 1, LeaderCommitState::Election)));
+			ASSERT_FALSE(follower.LeaderIsCommittedAvailable(RaftManager::ClockT::now()));
+			ASSERT_NO_THROW(follower.LeadersPing(MakePing(1, 2, state)));
+			ASSERT_TRUE(follower.LeaderIsCommittedAvailable(RaftManager::ClockT::now()));
+			EXPECT_TRUE(follower.FollowerStayReady(RaftManager::ClockT::now()));
+			EXPECT_EQ(follower.RunElectionsRound(), RaftInfo::Role::Follower);
+			EXPECT_EQ(follower.GetLeaderId(), 1);
+			EXPECT_TRUE(follower.LeaderIsCommittedAvailable(RaftManager::ClockT::now()));
+		});
+	}
 }
 
-TEST(RaftLeaderPing, HigherTermDuringLeaderCommitPublishesFollower) {
-	reindexer::net::ev::dynamic_loop loop;
-	ReplicationStatsCollector stats;
-	Logger log(LogNone);
-	RaftManager mgr(loop, stats, log, [](uint32_t, bool) {});
+TEST_F(RaftLeaderPing, SuggestStartsTerm) {
+	// A suggestion carries no ping lease, so the election-start wait must not block the next term.
+
+	auto mgr = makeManager();
+	ConfigureRaft(mgr, 0);
+
+	runAndStop(mgr, [&] {
+		NodeData response;
+		mgr.SuggestLeader(MakePing(1, 4, LeaderCommitState::Election), response);
+		EXPECT_EQ(mgr.RunElectionsRound(), RaftInfo::Role::Leader);
+		EXPECT_EQ(mgr.GetLeaderId(), 0);
+		EXPECT_EQ(readVote(mgr).electionsTerm, 5);
+	});
+}
+
+TEST_F(RaftLeaderPing, NewTermStopsFormerLeaderPingRoutines) {
+	auto mgr = makeManager();
+	std::atomic<int> committedPings{0};
+	RaftPeerServer peer(
+		[](const NodeData& suggestion, NodeData& response) {
+			response = suggestion;
+			return reindexer::Error{};
+		},
+		[&committedPings](const NodeData& ping) {
+			if (ping.leaderCommitState == LeaderCommitState::Committed) {
+				++committedPings;
+			}
+			return reindexer::Error{};
+		});
+	peer.Start(PeerAddr(0));
+	ConfigureRaft(mgr, 0, 2, [](int) { return PeerAddr(0); });
+	runAndStop(mgr, [&] {
+		EXPECT_EQ(mgr.RunElectionsRound(), RaftInfo::Role::Leader);
+		// Let the old leader's ping routine start and yield in its RPC or interval sleep.
+		loop_.granular_sleep(std::chrono::seconds(5), std::chrono::milliseconds(1), [&] { return committedPings.load() > 0; });
+		EXPECT_GT(committedPings.load(), 0);
+		EXPECT_EQ(mgr.RunElectionsRound(), RaftInfo::Role::Leader);
+	});
+}
+
+TEST_F(RaftLeaderPing, HigherTermDuringLeaderCommitPublishesFollower) {
+	// A leader commit overtaken by a higher term must follow the leader that term already committed.
+	// Opening a new term instead would drop a vote the other leader has counted and leave two leaders.
+
+	auto mgr = makeManager();
 
 	constexpr int kThisServerId = 3;
 	constexpr int kNewLeaderId = 0;
 	constexpr int kNewTerm = 2;
-	const std::string peerAddr = "127.0.0.1:25699";
-	RaftPeerServer peer([&mgr] {
-		try {
-			NodeData response;
-			mgr.SuggestLeader(MakePing(kNewLeaderId, kNewTerm, LeaderCommitState::Unspecified), response);
-			mgr.LeadersPing(MakePing(kNewLeaderId, kNewTerm, LeaderCommitState::Committed));
+	std::mutex pingMtx;
+	int pingCount = 0;
+	RaftPeerServer peer(
+		[](const NodeData& suggestion, NodeData& response) {
+			response = suggestion;
 			return reindexer::Error{};
-		} catch (const reindexer::Error& err) {
-			return err;
-		}
-	});
-	peer.Start(peerAddr);
+		},
+		[&mgr, &pingMtx, &pingCount](const NodeData&) {
+			// Later ACKs must not form a majority before the second ping installs the new term.
+			std::lock_guard lock(pingMtx);
+			if (++pingCount != 2) {
+				return reindexer::Error{};
+			}
+			try {
+				NodeData response;
+				mgr.SuggestLeader(MakePing(kNewLeaderId, kNewTerm, LeaderCommitState::Unspecified), response);
+				mgr.LeadersPing(MakePing(kNewLeaderId, kNewTerm, LeaderCommitState::Committed));
+				return reindexer::Error{};
+			} catch (const reindexer::Error& err) {
+				return err;
+			}
+		});
+	peer.Start(PeerAddr(0));
+	ConfigureRaft(mgr, kThisServerId, 5, [](int) { return PeerAddr(0); });
 
-	reindexer::ReplicationConfigData base;
-	base.serverID = kThisServerId;
-	base.clusterID = 1;
-	reindexer::cluster::ClusterConfigData cluster;
-	for (int serverId = 0; serverId < 5; ++serverId) {
-		reindexer::cluster::ClusterNodeConfig node;
-		node.serverId = serverId;
-		node.dsn = reindexer::DSN("cproto://" + peerAddr + "/db");
-		cluster.nodes.emplace_back(std::move(node));
-	}
-	mgr.Configure(base, cluster);
-
-	loop.spawn(reindexer_tests_tools::exceptionWrapper([&] {
+	runAndStop(mgr, [&] {
 		const auto elected = mgr.RunElectionsRound();
-		ASSERT_TRUE(elected.has_value());
-		EXPECT_EQ(*elected, reindexer::cluster::RaftInfo::Role::Follower);
+		EXPECT_EQ(elected, RaftInfo::Role::Follower);
 		EXPECT_EQ(mgr.GetLeaderId(), kNewLeaderId);
 		EXPECT_TRUE(mgr.LeaderIsCommittedAvailable(RaftManager::ClockT::now()));
-
-		mgr.SetTerminateFlag(true);
-		mgr.AwaitTermination();
-	}));
-	loop.run();
+	});
 }
+
+TEST_F(RaftLeaderPing, FollowerTimeoutWithElectionLeaseDoesNotStartRivalTerm) {
+	// Model a new round after a follower wait: node 3 has acknowledged node 0's Election ping but has not received Committed.
+
+	using reindexer::cluster::kMinLeaderAwaitInterval;
+	constexpr int kClusterSize = 5;
+	constexpr int kLeaderId = 0;
+	constexpr int kLateNodeId = 3;
+
+	std::mutex commitMtx;
+	std::condition_variable commitCv;
+	std::atomic<bool> releaseCommit{false};
+	std::atomic<RaftManager::ClockT::time_point> electionAccepted{};
+	std::vector<std::unique_ptr<RaftManager>> nodes;
+	nodes.reserve(kClusterSize);
+	std::vector<std::unique_ptr<RaftPeerServer>> servers;
+	servers.reserve(kClusterSize);
+	for (int serverId = 0; serverId < kClusterSize; ++serverId) {
+		auto& mgr = *nodes.emplace_back(std::make_unique<RaftManager>(loop_, stats_, log_, [](uint32_t, bool) {}));
+		ConfigureRaft(mgr, serverId, kClusterSize, PeerAddr);
+
+		RaftPeerServer::PingHandler onPing;
+		if (serverId == kLateNodeId) {
+			onPing = [&mgr, &commitMtx, &commitCv, &releaseCommit, &electionAccepted](const NodeData& ping) {
+				if (IsCommittedPingFrom(ping, kLeaderId)) {
+					std::unique_lock lock(commitMtx);
+					if (!commitCv.wait_for(lock, std::chrono::seconds(5), [&releaseCommit] { return releaseCommit.load(); })) {
+						return reindexer::Error(errTimeout, "Test did not release Committed ping");
+					}
+				}
+				const auto acceptedAt = RaftManager::ClockT::now();
+				auto err = ForwardPing(mgr, ping);
+				if (err.ok() && ping.serverId == kLeaderId && ping.leaderCommitState == LeaderCommitState::Election) {
+					electionAccepted = acceptedAt;
+				}
+				return err;
+			};
+		} else {
+			onPing = [&mgr, &releaseCommit](const NodeData& ping) {
+				if (IsCommittedPingFrom(ping, kLeaderId) && !releaseCommit.load()) {
+					return reindexer::Error(errNetwork, "Committed ping is still in flight");
+				}
+				return ForwardPing(mgr, ping);
+			};
+		}
+		servers.emplace_back(std::make_unique<RaftPeerServer>(
+			[&mgr](const NodeData& suggestion, NodeData& response) {
+				mgr.SuggestLeader(suggestion, response);
+				return reindexer::Error{};
+			},
+			std::move(onPing)));
+		servers.back()->Start(PeerAddr(serverId));
+	}
+
+	// Node 0 must win term 2 with nodes 1 and 3; nodes 2 and 4 remain available for a rival's next term.
+	NodeData response;
+	nodes[0]->SuggestLeader(MakePing(0, 1, LeaderCommitState::Unspecified), response);
+	nodes[1]->SuggestLeader(MakePing(1, 1, LeaderCommitState::Unspecified), response);
+	nodes[2]->SuggestLeader(MakePing(2, 2, LeaderCommitState::Unspecified), response);
+	nodes[4]->SuggestLeader(MakePing(2, 2, LeaderCommitState::Unspecified), response);
+
+	loop_.spawn(reindexer_tests_tools::exceptionWrapper([&] {
+		auto& leader = *nodes[kLeaderId];
+		auto& late = *nodes[kLateNodeId];
+		const auto leaderRole = leader.RunElectionsRound();
+		const auto now = RaftManager::ClockT::now();
+		const auto acceptedAt = electionAccepted.load();
+		const bool liveAtEntry = (acceptedAt != RaftManager::ClockT::time_point{}) && (now < (acceptedAt + kMinLeaderAwaitInterval));
+		const bool lateHoldsElectionLease =
+			(late.GetLeaderId() == kLeaderId) && late.LeaderIsAvailable(now) && !late.LeaderIsCommittedAvailable(now);
+		const auto before = readVote(late);
+
+		bool observed = false;
+		bool liveAtObservation = false;
+		NodeData after;
+		// spawn queues the observer: RunElectionsRound makes its local decision before its first coroutine wait.
+		// Committed stays gated until the observer has checked the decision, including an erroneous reset.
+		loop_.spawn([&] {
+			liveAtObservation = RaftManager::ClockT::now() < (acceptedAt + kMinLeaderAwaitInterval);
+			after = readVote(late);
+			observed = true;
+			{
+				std::lock_guard lock(commitMtx);
+				releaseCommit = true;
+			}
+			commitCv.notify_all();
+		});
+		const auto lateRole = late.RunElectionsRound();
+		// Also run the observer if an erroneous implementation returned without yielding.
+		while (!observed) {
+			loop_.yield();
+		}
+		const bool leaderStillLeads = (leader.GetLeaderId() == kLeaderId) && leader.LeaderIsCommittedAvailable(RaftManager::ClockT::now());
+		const int lateLeaderId = late.GetLeaderId();
+		for (auto* mgr : {&leader, &late}) {
+			mgr->SetTerminateFlag(true);
+			mgr->AwaitTermination();
+		}
+
+		// Classify the schedule using the independently recorded ping time, never the possibly reset vote.
+		if (liveAtEntry && liveAtObservation) {
+			EXPECT_EQ(after.serverId, before.serverId);
+			EXPECT_EQ(after.electionsTerm, before.electionsTerm);
+		}
+#if RX_WITH_SLOW_RUNTIME
+		if (!liveAtEntry || !liveAtObservation || !leaderRole) {
+			GTEST_SKIP() << "Live-lease election scenario was not established before observation"
+						 << "; liveAtEntry=" << liveAtEntry << ", liveAtObservation=" << liveAtObservation
+						 << ", hasElectionResult=" << leaderRole.has_value();
+		}
+#else	// !RX_WITH_SLOW_RUNTIME
+		EXPECT_TRUE(liveAtEntry);
+		EXPECT_TRUE(liveAtObservation);
+#endif	// !RX_WITH_SLOW_RUNTIME
+		ASSERT_EQ(leaderRole, RaftInfo::Role::Leader);
+		ASSERT_TRUE(lateHoldsElectionLease);
+		ASSERT_TRUE(leaderStillLeads);
+		EXPECT_EQ(lateRole, RaftInfo::Role::Follower) << "node 3 must follow node 0, not start a rival term";
+		EXPECT_EQ(lateLeaderId, kLeaderId);
+	}));
+	loop_.run();
+}
+
+// NOLINTEND(rx-perf-lambda-to-std-function-allocation)
 
 }  // namespace reindexer_tests

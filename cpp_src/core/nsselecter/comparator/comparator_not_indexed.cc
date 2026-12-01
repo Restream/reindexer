@@ -39,7 +39,9 @@ ComparatorNotIndexedImplBase<CondSet>::ComparatorNotIndexedImplBase(const Varian
 	for (const Variant& v : values) {
 		assertrx_dbg(!v.IsNullValue());
 		checkNonIndexedValueType(CondSet, v);
-		std::ignore = values_.insert(v);
+		if (!IsNaN(v)) {
+			std::ignore = values_.insert(v);
+		}
 	}
 }
 
@@ -56,13 +58,10 @@ ComparatorNotIndexedImpl<CondDWithin, false>::ComparatorNotIndexedImpl(const Var
 reindexer::comparators::ComparatorNotIndexedImpl<CondAllSet, false>::ComparatorNotIndexedImpl(const VariantArray& values,
 																							  const PayloadType& payloadType,
 																							  const TagsPath& fieldPath)
-	: payloadType_{payloadType}, fieldPath_{fieldPath}, values_{values.size()} {
-	int i = 0;
+	: payloadType_{payloadType}, fieldPath_{fieldPath}, values_{values} {
 	for (const Variant& v : values) {
 		assertrx_dbg(!v.IsNullValue());
 		checkNonIndexedValueType(CondAllSet, v);
-		std::ignore = values_.emplace(v, i);
-		++i;
 	}
 }
 
@@ -97,10 +96,11 @@ std::string ComparatorNotIndexedImpl<CondDWithin, false>::ConditionStr() const {
 }
 
 std::string ComparatorNotIndexedImpl<CondAllSet, false>::ConditionStr() const {
-	if (values_.empty()) {
+	const auto& values = values_.Values();
+	if (values.empty()) {
 		return fmt::format("ALLSET []");
 	} else {
-		return fmt::format("ALLSET [{} ...]", values_.cbegin()->first.As<std::string>());
+		return fmt::format("ALLSET [{} ...]", values.front().As<std::string>());
 	}
 }
 

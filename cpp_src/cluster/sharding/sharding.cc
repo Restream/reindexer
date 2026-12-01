@@ -14,6 +14,16 @@ namespace {
 constexpr size_t kMaxShardingProxyConnCount = 64;
 constexpr size_t kMaxShardingProxyConnConcurrency = 1024;
 
+void validate(const expressions::ArithmeticExpression& expression, std::string_view ns, const ShardingKeys& keys) {
+	for (const auto field : expression.Ast().ReferencedFields()) {
+		if (keys.IsShardIndex(ns, field)) {
+			throw Error(errLogic, "Shard key cannot be used in arithmetic expression");
+		}
+	}
+}
+
+void validate(const SubQueryArithmeticEntry& sqe, std::string_view ns, const ShardingKeys& keys) { validate(sqe.Expression(), ns, keys); }
+
 void validate(const SubQueryFunctionEntry& sqe, std::string_view ns, const ShardingKeys& keys) {
 	for (size_t i = 0; i < sqe.Fields(); ++i) {
 		const auto& field{sqe.FieldData(i)};
@@ -29,15 +39,15 @@ void validate(const QueryArithmeticEntry& qe, std::string_view ns, const Shardin
 			throw Error(errLogic, "Shard key cannot be used in arithmetic expression");
 		}
 	};
-	const auto checkExpr = [&](const expressions::ArithmeticExpression& expr) {
-		for (const auto field : expr.Ast().ReferencedFields()) {
-			checkField(field);
-		}
-	};
-	if (qe.GetLeftKind() == QueryArithmeticEntry::LeftKind::Field) {
-		checkField(qe.LeftField().FieldName());
-	} else {
-		checkExpr(qe.LeftExpr());
+	switch (qe.GetLeftKind()) {
+		case QueryArithmeticEntry::LeftKind::Field:
+			checkField(qe.LeftField().FieldName());
+			break;
+		case QueryArithmeticEntry::LeftKind::Arithmetic:
+			validate(qe.LeftExpr(), ns, keys);
+			break;
+		case QueryArithmeticEntry::LeftKind::Values:
+			break;
 	}
 	switch (qe.GetRightKind()) {
 		case QueryArithmeticEntry::RightKind::Values:
@@ -46,7 +56,7 @@ void validate(const QueryArithmeticEntry& qe, std::string_view ns, const Shardin
 			checkField(qe.RightField().FieldName());
 			break;
 		case QueryArithmeticEntry::RightKind::Arithmetic:
-			checkExpr(qe.RightExpr());
+			validate(qe.RightExpr(), ns, keys);
 			break;
 	}
 }
@@ -95,8 +105,9 @@ bool RoutingStrategy::getHostIdForQuery(ConstQueryImpl q, int& hostId, Variant& 
 					throw Error(errLogic, "Subqueries can not be used in the conditions with sharding key ({})", sqe.FieldName());
 				}
 			},
-			[&](const SubQueryFunctionEntry& sqe) { validate(sqe, ns, keys_); },
-			[&](const QueryArithmeticEntry& qe) { validate(qe, ns, keys_); },
+			[&](const concepts::OneOf<SubQueryFunctionEntry, SubQueryArithmeticEntry, QueryArithmeticEntry> auto& qe) {
+				validate(qe, ns, keys_);
+			},
 			[&](const BetweenFieldsQueryEntry& qe) {
 				if (keys_.IsShardIndex(ns, qe.LeftFieldName()) || keys_.IsShardIndex(ns, qe.RightFieldName())) {
 					throw Error(errLogic, "Shard key cannot be compared with another field");
@@ -118,8 +129,9 @@ bool RoutingStrategy::getHostIdForQuery(ConstQueryImpl q, int& hostId, Variant& 
 											sqe.FieldName());
 							}
 						},
-						[&](const SubQueryFunctionEntry& sqe) { validate(sqe, ns, keys_); },
-						[&](const QueryArithmeticEntry& qe) { validate(qe, ns, keys_); },
+						[&](const concepts::OneOf<SubQueryFunctionEntry, SubQueryArithmeticEntry, QueryArithmeticEntry> auto& qe) {
+							validate(qe, ns, keys_);
+						},
 						[&](const BetweenFieldsQueryEntry& qe) {
 							if (keys_.IsShardIndex(ns, qe.LeftFieldName()) || keys_.IsShardIndex(ns, qe.RightFieldName())) {
 								throw Error(errLogic, "Shard key cannot be compared with another field");

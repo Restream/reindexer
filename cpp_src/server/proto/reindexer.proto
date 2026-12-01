@@ -119,6 +119,9 @@ message IndexOptions {
 	CollateMode collateMode = 6;
 	string sortOrdersTable = 7;
 	string config = 8;
+	// Optional SQL WHERE expression without the WHERE keyword, for fulltext indexes only.
+	// An empty value disables conditional indexing.
+	string indexingCondition = 9;
 }
 
 // Index definition.

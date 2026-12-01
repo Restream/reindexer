@@ -32,7 +32,8 @@ static std::vector<std::string_view>& formTextString(std::string_view str, std::
 		return words;
 	}
 	unsigned int ordersMax = (str.length() - 1) / 3 + 1;
-	unsigned int orderDigitCount = str.length() - (ordersMax - 1) * 3;
+	// NumToText::convert limits the input here to 27 digits.
+	unsigned int orderDigitCount = str.length() - size_t((ordersMax - 1) * 3);
 	unsigned int baseOffset = 0;
 	for (int k = ordersMax; k > 0; k--) {
 		unsigned int hundreadsIndx = 0;

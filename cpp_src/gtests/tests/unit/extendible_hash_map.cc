@@ -1,6 +1,10 @@
 #include <gtest/gtest.h>
+#include <array>
 #include <chrono>
+#include <cstdint>
+#include <functional>
 #include <iostream>
+#include <vector>
 #include "core/index/payload_map.h"
 #include "core/index/string_map.h"
 #include "gtests/tests/gtest_cout.h"
@@ -9,6 +13,94 @@
 namespace reindexer_tests {
 
 using namespace std::string_view_literals;
+
+TEST(ExtendibleHashMapTest, InsertionAfterJoiningParts) try {
+	using Map = reindexer::extendible_hash_map<tsl::sparse_map<uint64_t, uint64_t>, reindexer::extendible_hash_map_rebalance_params<128, 2>,
+											   uint64_t, uint64_t>;
+	constexpr size_t kKeysPerPart = 40;
+	std::array<std::vector<uint64_t>, 4> keys;
+	size_t filledGroups = 0;
+	for (uint64_t key = 0; filledGroups < keys.size(); ++key) {
+		// Select keys for each directory bucket using the map's SplitMix64 selector.
+		uint64_t hash = std::hash<uint64_t>{}(key);
+		hash ^= hash >> 30;
+		hash *= 0xbf58476d1ce4e5b9ULL;
+		hash ^= hash >> 27;
+		hash *= 0x94d049bb133111ebULL;
+		hash ^= hash >> 31;
+		auto& group = keys[hash & (keys.size() - 1)];
+		if (group.size() < kKeysPerPart + 1) {
+			group.push_back(key);
+			filledGroups += group.size() == kKeysPerPart + 1;
+		}
+	}
+
+	enum class [[nodiscard]] InsertMode { Insert, FindOrInsert, Subscript };
+	for (const auto mode : {InsertMode::Insert, InsertMode::FindOrInsert, InsertMode::Subscript}) {
+		SCOPED_TRACE(static_cast<int>(mode));
+		Map map;
+		for (size_t i = 0; i < kKeysPerPart; ++i) {
+			for (const auto& group : keys) {
+				ASSERT_TRUE(map.insert(group[i], group[i]).second);
+			}
+		}
+		ASSERT_EQ(map.num_parts(), 4);
+
+		const std::array<size_t, 4> remaining = {2, 16, kKeysPerPart, kKeysPerPart};
+		for (size_t part = 0; part < keys.size(); ++part) {
+			for (size_t i = remaining[part]; i < kKeysPerPart; ++i) {
+				ASSERT_EQ(map.erase(keys[part][i]), 1);
+			}
+		}
+
+		// Cross the removal threshold in a large part, leaving the small parts unmerged.
+		const auto temporaryKey = keys[2].back();
+		for (size_t i = 0; i <= Map::kNumRemovesToJoinMinParts; ++i) {
+			ASSERT_TRUE(map.insert(temporaryKey, temporaryKey).second);
+			ASSERT_EQ(map.erase(temporaryKey), 1);
+		}
+		ASSERT_EQ(map.num_parts(), 4);
+
+		// Insertion merges part 0 into part 1 and moves part 3 into the old slot 0.
+		const auto key = keys[0].back();
+		constexpr uint64_t kValue = 123456;
+		const auto sizeBefore = map.size();
+		switch (mode) {
+			case InsertMode::Insert: {
+				auto [it, inserted] = map.insert(key, kValue);
+				ASSERT_TRUE(inserted);
+				EXPECT_EQ(it->first, key);
+				EXPECT_EQ(it->second, kValue);
+				break;
+			}
+			case InsertMode::FindOrInsert: {
+				auto [it, inserted] = map.find_or_insert(key, [key] { return key; }, kValue);
+				ASSERT_TRUE(inserted);
+				EXPECT_EQ(it->first, key);
+				EXPECT_EQ(it->second, kValue);
+				break;
+			}
+			case InsertMode::Subscript:
+				map[key] = kValue;
+				break;
+		}
+		ASSERT_EQ(map.num_parts(), 3);
+		EXPECT_EQ(map.size(), sizeBefore + 1);
+		const auto it = map.find(key);
+		ASSERT_NE(it, map.end());
+		EXPECT_EQ(it->second, kValue);
+		for (size_t part = 0; part < keys.size(); ++part) {
+			for (size_t i = 0; i < remaining[part]; ++i) {
+				const auto found = map.find(keys[part][i]);
+				ASSERT_NE(found, map.end());
+				EXPECT_EQ(found->second, keys[part][i]);
+			}
+		}
+		EXPECT_EQ(map.erase(key), 1);
+		EXPECT_EQ(map.size(), sizeBefore);
+	}
+}
+CATCH_AND_ASSERT
 
 #ifndef REINDEX_WITH_TSAN
 

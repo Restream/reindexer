@@ -13,6 +13,10 @@ bool IndexFastUpdate::Try(NamespaceImpl& ns, const IndexDef& from, const IndexDe
 
 	const ns_indexes::Validator validator{ns.indexRegistry_};
 	auto indexDiff = from.Compare(to);
+	if (!from.IndexingCondition().empty() && needRecreateIndex(indexDiff)) {
+		// This path does not evaluate indexing conditions; conditional FT recreation goes through DDL.
+		return false;
+	}
 	logFmt(LogInfo, "[{}]:{} Start fast update index '{}'", ns.name_, ns.wal_.GetServer(), from.Name());
 	if (needRecreateIndex(indexDiff)) {
 		logFmt(LogTrace, "[{}]:{} Index '{}' will be created anew without changing the payloads of the items.", ns.name_,
@@ -65,7 +69,7 @@ bool IndexFastUpdate::Try(NamespaceImpl& ns, const IndexDef& from, const IndexDe
 			newIndex->Upsert(resKeys, keys, rowId, needClearCacheUnused);
 		}
 
-		auto indexesCacheCleaner{ns.GetIndexesCacheCleaner()};
+		auto indexesCacheCleaner{ns.getIndexesCacheCleaner()};
 		indexesCacheCleaner.Add(*index);
 
 		std::ignore = ns.indexRegistry_.ReplaceIndex(idxNo, std::move(newIndex));

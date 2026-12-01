@@ -1,6 +1,7 @@
 #include <string>
 #include <string_view>
 #include "core/enums.h"
+#include "core/query/condition_inversion.h"
 #include "core/query/dsl/dslencoder.h"
 #include "core/query/dsl/dslparser.h"
 #include "core/query/expression/expression.h"
@@ -9,6 +10,7 @@
 #include "core/query/sql/sqlencoder.h"
 #include "core/query/sql/sqlparser.h"
 #include "core/type_consts_helpers.h"
+#include "estl/overloaded.h"
 #include "tools/scope_guard.h"
 #include "tools/serilize/serializer.h"
 #include "tools/serilize/wrserializer.h"
@@ -249,23 +251,28 @@ void Query::addConditionSubQuery(OpType op, Q&& subQ, CondType cond, VariantArra
 
 void Query::addConditionSubQueryImpl(OpType op, Query& subQuery, CondType cond, VariantArray&& values) {
 	validateWalQueryNoJoinMergeSubquery();
+	std::ignore = entries_.Append<SubQueryEntry>(op, makeSubQueryEntry(subQuery, subQueries_.size() - 1, cond, std::move(values)));
+}
+
+SubQueryEntry Query::makeSubQueryEntry(Query& subQuery, size_t queryIndex, CondType cond, VariantArray&& values) {
 	if (cond == CondEmpty || cond == CondAny) {
 		subQuery.checkSubQueryNoData();
 		subQuery.Limit(0);
 	} else {
 		subQuery.checkSubQueryWithData();
-		if (!subQuery.selectFilter_.Fields().empty() && !subQuery.hasLimit() && !subQuery.hasOffset()) {
+		if (!subQuery.selectFilter_.Fields().empty() && !subQuery.hasLimit() && !subQuery.hasOffset() &&
+			(cond != CondAllSet || values.size() <= 1)) {
 			// Converts main query condition to subquery condition
 			subQuery.clearSorting();
 			subQuery.addCondition<QueryEntry>(OpAnd, std::move(subQuery.selectFilter_.Fields()[0]), cond, std::move(values));
 			subQuery.selectFilter_.Clear();
-			return addConditionSubQueryImpl(op, subQuery, CondAny, VariantArray{});
+			return makeSubQueryEntry(subQuery, queryIndex, CondAny, VariantArray{});
 		} else if (subQuery.hasCalcTotal() || (!subQuery.aggregations_.empty() && (subQuery.aggregations_[0].Type() == AggCount ||
 																				   subQuery.aggregations_[0].Type() == AggCountCached))) {
 			subQuery.Limit(0);
 		}
 	}
-	std::ignore = entries_.Append<SubQueryEntry>(op, cond, subQueries_.size() - 1, std::move(values));
+	return SubQueryEntry{cond, queryIndex, std::move(values)};
 }
 
 void Query::addConditionSubQuery(OpType op, Query&& subQuery, CondType cond, VariantArray values) {
@@ -300,7 +307,15 @@ static const RHS& constRefSubQuery(auto&&, RHS&& query) noexcept {
 template <typename QE, typename LHS, typename RHS>
 void Query::addConditionSubQuery(OpType op, LHS&& lhs, CondType cond, RHS&& rhs) {
 	if (cond == CondDWithin) [[unlikely]] {
-		throw Error(errLogic, "DWithin between field and subquery");
+		constexpr std::string_view operand = std::is_same_v<QE, SubQueryFieldEntry>		 ? "field"
+											 : std::is_same_v<QE, SubQueryEntry>		 ? "values"
+											 : std::is_same_v<QE, SubQueryFunctionEntry> ? "function"
+																						 : "expression";
+		if constexpr (concepts::IsQuery<LHS>) {
+			throw Error(errLogic, "DWithin between subquery and {}", operand);
+		} else {
+			throw Error(errLogic, "DWithin between {} and subquery", operand);
+		}
 	}
 	validateWalQueryNoJoinMergeSubquery();
 	constRefSubQuery(lhs, rhs).checkSubQueryWithData();
@@ -332,6 +347,32 @@ void Query::addConditionFunctionSubQuery(OpType op, functions::FunctionVariant&&
 void Query::addConditionSubQueryFunction(OpType op, Query&& subQuery, CondType cond, functions::FunctionVariant&& function) {
 	checkFunctionForRightExpression(std::visit([](const auto& fn) { return fn.Type(); }, function));
 	addConditionSubQuery<SubQueryFunctionEntry>(op, std::move(subQuery), cond, std::move(function));
+}
+
+void Query::addConditionArithmeticSubQuery(OpType op, expressions::ArithmeticExpression&& expression, CondType cond, Query&& subQuery) {
+	addConditionSubQuery<SubQueryArithmeticEntry>(op, std::move(expression), cond, std::move(subQuery));
+}
+
+void Query::addConditionSubQueryArithmetic(OpType op, Query&& subQuery, CondType cond, expressions::ArithmeticExpression&& expression) {
+	addConditionSubQuery<SubQueryArithmeticEntry>(op, std::move(subQuery), cond, std::move(expression));
+}
+void Query::addConditionSubQueryField(OpType op, Query&& subQuery, CondType cond, std::string&& field) {
+	addConditionSubQuery<SubQueryFieldEntry>(op, std::move(subQuery), cond, std::move(field));
+}
+void Query::addConditionValuesSubQuery(OpType op, VariantArray&& values, CondType cond, Query&& subQuery) {
+	addConditionSubQuery<SubQueryEntry>(op, std::move(values), cond, std::move(subQuery));
+}
+
+static comparison::Operand toComparisonOperand(expressions::ExpressionValue& value) {
+	return std::visit(
+		overloaded{[](std::string& field) -> comparison::Operand { return comparison::Field{std::move(field)}; },
+				   [](VariantArray& values) -> comparison::Operand { return comparison::Values{std::move(values)}; },
+				   [](functions::FunctionVariant& function) -> comparison::Operand { return comparison::Function{std::move(function)}; },
+				   [](Query& query) -> comparison::Operand { return comparison::SubQuery{&query}; },
+				   [](expressions::ArithmeticExpression& expression) -> comparison::Operand {
+					   return comparison::Expression{std::move(expression)};
+				   }},
+		value);
 }
 
 bool Query::tryUpdateQueryEntryInplace(size_t i, VariantArray& values) {
@@ -518,7 +559,7 @@ void Query::deserialize(Serializer& ser, QueryFormat queryFormat) {
 				h_vector<std::string, 1> fields;
 				fields.reserve(fieldsCount);
 				while (fieldsCount--) {
-					fields.emplace_back(std::string(ser.GetVString()));
+					fields.emplace_back(ser.GetVString());
 				}
 				auto pos = ser.Pos();
 				bool aggEnd = false;
@@ -696,90 +737,7 @@ void Query::deserialize(Serializer& ser, QueryFormat queryFormat) {
 				auto right = expressions::Deserialize(ser, queryFormat);
 				auto rightType = expressions::GetValueType(right);
 				expressions::ValidateExpressions(leftType, rightType, expressions::ValidationType::Full);
-				auto throwUnsupportedCombo = [&]() {
-					throw Error{errParseBin, "Unsupported expression combination: {} vs {}", expressions::ExpressionTypeToString(leftType),
-								expressions::ExpressionTypeToString(rightType)};
-				};
-				switch (leftType) {
-					case ExpressionTypeField: {
-						std::string fieldName = std::get<std::string>(std::move(left));
-						switch (rightType) {
-							case ExpressionTypeValues:
-								addCondition<QueryEntry>(op, std::move(fieldName), condition, std::get<VariantArray>(std::move(right)));
-								break;
-							case ExpressionTypeExpression:
-								std::visit([&](auto& fn) { addConditionFunction(op, std::move(fieldName), condition, std::move(fn)); },
-										   std::get<functions::FunctionVariant>(right));
-								break;
-							case ExpressionTypeSubQuery:
-								addConditionSubQuery(op, std::move(fieldName), condition, std::get<Query>(std::move(right)));
-								break;
-							case ExpressionTypeField:
-								addCondition<BetweenFieldsQueryEntry>(op, std::move(fieldName), condition,
-																	  std::get<std::string>(std::move(right)));
-								break;
-							case ExpressionTypeArithmetic:
-								addCondition<QueryArithmeticEntry>(op, std::move(fieldName), condition,
-																   std::get<expressions::ArithmeticExpression>(std::move(right)));
-								break;
-							default:
-								[[unlikely]] throwUnsupportedCombo();
-						}
-						break;
-					}
-					case ExpressionTypeArithmetic: {
-						auto expr = std::get<expressions::ArithmeticExpression>(std::move(left));
-						switch (rightType) {
-							case ExpressionTypeValues:
-								addCondition<QueryArithmeticEntry>(op, std::move(expr), condition,
-																   std::get<VariantArray>(std::move(right)));
-								break;
-							case ExpressionTypeField:
-								addCondition<QueryArithmeticEntry>(op, std::move(expr), condition, std::get<std::string>(std::move(right)));
-								break;
-							case ExpressionTypeArithmetic:
-								addCondition<QueryArithmeticEntry>(op, std::move(expr), condition,
-																   std::get<expressions::ArithmeticExpression>(std::move(right)));
-								break;
-							case ExpressionTypeExpression:
-							case ExpressionTypeSubQuery:
-							default:
-								[[unlikely]] throwUnsupportedCombo();
-						}
-						break;
-					}
-					case ExpressionTypeExpression: {
-						functions::FunctionVariant func = std::get<functions::FunctionVariant>(std::move(left));
-						if (rightType == ExpressionTypeValues) {
-							std::visit(
-								[&](auto& fn) {
-									addConditionFunction(op, std::move(fn), condition, std::get<VariantArray>(std::move(right)));
-								},
-								func);
-						} else if (rightType == ExpressionTypeSubQuery) {
-							addConditionFunctionSubQuery(op, std::move(func), condition, std::get<Query>(std::move(right)));
-						} else {
-							throwUnsupportedCombo();
-						}
-						break;
-					}
-					case ExpressionTypeSubQuery: {
-						Query subquery = std::get<Query>(std::move(left));
-						if (rightType == ExpressionTypeValues) {
-							addConditionSubQuery(op, std::move(subquery), condition, std::get<VariantArray>(std::move(right)));
-						} else if (rightType == ExpressionTypeExpression) {
-							addConditionSubQueryFunction(op, std::move(subquery), condition,
-														 std::get<functions::FunctionVariant>(std::move(right)));
-						} else {
-							throwUnsupportedCombo();
-						}
-						break;
-					}
-					case ExpressionTypeValues:
-					[[unlikely]]
-					default:
-						[[unlikely]] throwUnsupportedCombo();
-				}
+				addComparison(op, toComparisonOperand(left), condition, toComparisonOperand(right));
 				break;
 			}
 			case QueryAggregationSort:
@@ -1225,9 +1183,10 @@ void Query::replaceMergeQuery(size_t i, JoinedQuery&& query) {
 bool Query::hasVolatileExpressions() const noexcept {
 	bool has = false;
 	entries_.VisitForEach(
-		[&has](const QueryArithmeticEntry& qe) noexcept { has = has || qe.UsesNow(); },
-		[&has](const QueryFunctionEntry& qe) noexcept { has = has || std::holds_alternative<functions::Now>(qe.FunctionVariant()); },
-		[&has](const SubQueryFunctionEntry& qe) noexcept { has = has || std::holds_alternative<functions::Now>(qe.FunctionVariant()); },
+		[&has](const concepts::OneOf<QueryArithmeticEntry, SubQueryArithmeticEntry> auto& qe) noexcept { has = has || qe.UsesNow(); },
+		[&has](const concepts::OneOf<QueryFunctionEntry, SubQueryFunctionEntry> auto& qe) noexcept {
+			has = has || std::holds_alternative<functions::Now>(qe.FunctionVariant());
+		},
 		[](const auto&) noexcept {});
 	if (has) {
 		return true;

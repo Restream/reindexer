@@ -1,5 +1,7 @@
 #pragma once
 
+#include <concepts>
+#include <thread>
 #include "client/raftclient.h"
 #include "cluster/config.h"
 #include "net/ev/ev.h"
@@ -14,7 +16,6 @@ namespace reindexer_tests {
 
 using reindexer::lsn_t;
 using reindexer::client::RaftClient;
-using reindexer::cluster::AsyncReplicationMode;
 using reindexer::DSN;
 
 using reindexer::net::ev::dynamic_loop;
@@ -71,6 +72,7 @@ public:
 		Error AddRowWithErr(size_t id, std::string_view nsName, int pk, DataParam param, std::string* resultJson = nullptr);
 		bool StartServer(size_t id);
 		bool StopServer(size_t id);
+		void KillServer(size_t id);
 		void StopServers(size_t from, size_t to);
 		void StopServers(const std::vector<size_t>& ids);
 		int AwaitLeader(std::chrono::seconds timeout, bool fulltime = false);
@@ -93,9 +95,13 @@ public:
 		size_t GetSynchronizedNodesCount(size_t nodeId);
 		void EnablePerfStats(size_t nodeId);
 		void ChangeLeader(int& curLeaderId, int newLeaderId);
-		void AddAsyncNode(size_t nodeId, const ServerControl::Interface::Ptr& node, AsyncReplicationMode replMode,
-						  std::optional<std::vector<std::string> >&& nsList = {});
+		// Async replication config with the RAFT cluster as a target in 'nodes'
+		static AsyncReplicationConfigTest ClusterTargetConfig(const Cluster& target,
+															  const std::optional<AsyncReplicationConfigTest::NsSet>& nsList = {});
+		// Applies async replication config via 'apply_async_replication_config' action on the node, the follower proxies it to the leader
+		void ApplyAsyncReplicationConfig(size_t nodeId, const AsyncReplicationConfigTest& config);
 		void AwaitLeaderBecomeAvailable(size_t nodeId, std::chrono::milliseconds awaitTime = std::chrono::milliseconds(5000));
+		size_t Size() const noexcept { return svc_.size(); }
 
 		/// @brief Creates cluster config YAML, uses previously defined Defaults.defaultRpcPort on Cluster class creation.
 		YAML::Node CreateClusterConfig(size_t initialServerId, size_t count,
@@ -122,7 +128,20 @@ public:
 		dynamic_loop& loop_;
 		Defaults defaults_;
 		size_t maxUpdatesSize_ = 0;
+		size_t initialServerId_ = 0;
 	};
 };
+
+// Polls the condition, until it holds. After the timeout fails with the description of the last state
+template <std::predicate F, std::invocable D>
+void AwaitCondition(std::chrono::milliseconds timeout, F&& condition, D&& describe) {
+	const auto deadline = std::chrono::steady_clock::now() + timeout;
+	while (!condition()) {
+		ASSERT_LT(std::chrono::steady_clock::now(), deadline) << describe();
+		std::this_thread::sleep_for(std::chrono::milliseconds(100));
+	}
+}
+
+std::string StatsJSON(const reindexer::cluster::ReplicationStats& stats);
 
 }  // namespace reindexer_tests

@@ -1,4 +1,5 @@
 #include "client/rpcclient.h"
+#include <exception>
 #include "client/connectopts.h"
 #include "client/itemimplbase.h"
 #include "client/snapshot.h"
@@ -56,7 +57,8 @@ Error RPCClient::Connect(const DSN& dsn, ev::dynamic_loop& loop, const client::C
 
 	connectData.opts = cproto::CoroClientConnection::Options(
 		config_.NetTimeout, config_.NetTimeout, opts.IsCreateDBIfMissing(), opts.HasExpectedClusterID(), opts.ExpectedClusterID(),
-		config_.ReconnectAttempts, config_.EnableCompression, config_.RequestDedicatedThread, config_.AppName, config_.ReplToken);
+		config_.ReconnectAttempts, config_.EnableCompression, config_.RequestDedicatedThread, config_.AppName, config_.ReplToken,
+		opts.GetReplicationSender());
 	conn_.Start(loop, std::move(connectData));
 	loop_ = &loop;
 	return errOK;
@@ -88,7 +90,7 @@ Error RPCClient::AddNamespace(const NamespaceDef& nsDef, const InternalRdxContex
 
 Error RPCClient::OpenNamespace(std::string_view nsName, const InternalRdxContext& ctx, const StorageOpts& sopts,
 							   const NsReplicationOpts& replOpts) {
-	NamespaceDef nsDef(std::string(nsName), sopts);
+	NamespaceDef nsDef(nsName, sopts);
 	return AddNamespace(nsDef, ctx, replOpts);
 }
 
@@ -107,7 +109,7 @@ Error RPCClient::DropNamespace(std::string_view nsName, const InternalRdxContext
 Error RPCClient::CreateTemporaryNamespace(std::string_view baseName, std::string& resultName, const InternalRdxContext& ctx,
 										  const StorageOpts& opts, lsn_t version) {
 	try {
-		NamespaceDef nsDef(std::string(baseName), opts);
+		NamespaceDef nsDef(baseName, opts);
 		WrSerializer ser;
 		nsDef.GetJSON(ser);
 		auto ans = conn_.Call(mkCommand(cproto::kCmdCreateTmpNamespace, &ctx), ser.Slice(), int64_t(version));
@@ -647,7 +649,7 @@ Error RPCClient::GetSqlSuggestions(std::string_view query, int pos, SQLSuggestio
 	}
 }
 
-Error RPCClient::Status(bool forceCheck, const InternalRdxContext& ctx) {
+Error RPCClient::Status(bool forceCheck, const InternalRdxContext& ctx) noexcept {
 	if (!conn_.IsRunning()) {
 		return Error(errParams, "Client is not running");
 	}
@@ -669,6 +671,17 @@ Error RPCClient::Version(std::string& version, const InternalRdxContext& ctx) {
 	}
 	version = std::move(*versionOpt);
 
+	return {};
+}
+
+Error RPCClient::GetServerCapabilities(BindingCapabilities& caps, const InternalRdxContext& ctx) noexcept {
+	if (!conn_.IsRunning()) {
+		return Error(errParams, "Client is not running");
+	}
+	if (auto err = Status(true, ctx); !err.ok()) {
+		return err;
+	}
+	caps = conn_.RemoteCapabilities();
 	return {};
 }
 
@@ -699,6 +712,11 @@ cproto::CommandParams RPCClient::mkCommand(cproto::CmdCode cmd, milliseconds net
 	return {cmd, netTimeout, netTimeout, lsn_t(), -1, ShardingKeyType::NotSetShard, nullptr, false};
 }
 
+cproto::CommandParams RPCClient::mkCommand(cproto::CmdCode cmd, const CoroTransaction& tx, lsn_t lsn) noexcept {
+	const auto& i = tx.i_;
+	return {cmd, i.requestTimeout_, i.execTimeout_, lsn, i.emitterServerId_, i.shardId_, nullptr, false, i.sessionTs_};
+}
+
 CoroTransaction RPCClient::NewTransaction(std::string_view nsName, const InternalRdxContext& ctx) noexcept {
 	Error err;
 	try {
@@ -707,8 +725,7 @@ CoroTransaction RPCClient::NewTransaction(std::string_view nsName, const Interna
 		if (err.ok()) {
 			try {
 				auto args = ret.GetArgs(1);
-				return CoroTransaction(this, int64_t(args[0]), config_.NetTimeout, ctx.execTimeout(), getNamespace(nsName),
-									   ctx.emitterServerId());
+				return CoroTransaction(this, int64_t(args[0]), config_.NetTimeout, getNamespace(nsName), ctx);
 			} catch (Error& e) {
 				err = std::move(e);
 			}
@@ -789,12 +806,14 @@ Error RPCClient::GetSnapshot(std::string_view nsName, const SnapshotOpts& opts, 
 								count > 0 ? p_string(args[4]) : p_string(), config_.NetTimeout);
 			const unsigned nextArgNum = count > 0 ? 5 : 4;
 			if (args.size() >= nextArgNum + 1) {
+				const bool isPrimary = (args.size() <= nextArgNum + 2) || args[nextArgNum + 2].As<bool>();
 				snapshot.ClusterOperationStat(ClusterOperationStatus{
-					.leaderId = int(args[nextArgNum]), .role = reindexer::ClusterOperationStatus::Role(int(args[nextArgNum + 1]))});
+					{.leaderId = int(args[nextArgNum]), .role = reindexer::ClusterOperationStatus::Role(int(args[nextArgNum + 1]))},
+					isPrimary});
 			}
 		}
-	} catch (const Error& err) {
-		return err;
+	} catch (std::exception& err) {
+		return std::move(err);
 	}
 	return ret.Status();
 }
@@ -826,17 +845,27 @@ Error RPCClient::SuggestLeader(const NodeData& suggestion, NodeData& response, c
 			auto json = ret.GetArgs(1)[0].As<std::string>();
 			auto root = parser.Parse(giftStr(json));
 			return response.FromJSON(root);
-		} catch (Error& err) {
-			return err;
+		} catch (std::exception& err) {
+			return std::move(err);
 		}
 	}
 	return ret.Status();
 }
 
-Error RPCClient::ClusterControlRequest(const ClusterControlRequestData& request, const InternalRdxContext& ctx) {
+Error RPCClient::ClusterControlRequest(const ClusterControlRequestData& request, ClusterControlResponseData& response,
+									   const InternalRdxContext& ctx) {
 	WrSerializer ser;
 	request.GetJSON(ser);
-	return conn_.Call(mkCommand(cproto::kCmdClusterControlRequest, &ctx), ser.Slice()).Status();
+	auto ret = conn_.Call(mkCommand(cproto::kCmdClusterControlRequest, &ctx), ser.Slice());
+	if (!ret.Status().ok()) {
+		return ret.Status();
+	}
+	const auto args = ret.GetArgs();
+	if (args.empty()) {
+		return Error();
+	}
+	auto json = args[0].As<std::string>();
+	return response.FromJSON(giftStr(json));
 }
 
 int64_t RPCClient::AddConnectionStateObserver(ConnectionStateHandlerT callback) {
@@ -867,8 +896,8 @@ Error RPCClient::GetRaftInfo(RaftInfo& info, const InternalRdxContext& ctx) {
 			auto json = ret.GetArgs(1)[0].As<std::string>();
 			auto root = parser.Parse(giftStr(json));
 			return info.FromJSON(root);
-		} catch (Error& err) {
-			return err;
+		} catch (std::exception& err) {
+			return std::move(err);
 		}
 	}
 	return ret.Status();
@@ -881,16 +910,12 @@ Error RPCClient::ShardingControlRequest(const sharding::ShardingControlRequestDa
 		request.GetJSON(ser);
 		auto ret = conn_.Call(mkCommand(cproto::kShardingControlRequest, &ctx), ser.Slice());
 		if (ret.Status().ok()) {
-			try {
-				if (auto args = ret.GetArgs(); args.size() == 1) {
-					auto json = args[0].As<std::string>();
-					auto err = response.FromJSON(giftStr(json));
-					if (!err.ok()) {
-						return err;
-					}
+			if (auto args = ret.GetArgs(); args.size() == 1) {
+				auto json = args[0].As<std::string>();
+				auto err = response.FromJSON(giftStr(json));
+				if (!err.ok()) {
+					return err;
 				}
-			} catch (Error& err) {
-				return err;
 			}
 		}
 		return ret.Status();

@@ -2,10 +2,10 @@
 #include "core/index/float_vector/float_vector_index.h"
 #include "core/keyvalue/float_vector.h"
 #include "core/namespace/asyncstorage.h"
+#include "core/namespace/item_storage_writer.h"
 #include "core/namespace/namespaceimpl.h"
 #include "core/payload/payloadiface.h"
 #include "core/rdxcontext.h"
-#include "core/storage/storage_prefixes.h"
 
 namespace reindexer {
 
@@ -97,11 +97,9 @@ void FloatVectorExtractor::loadItem(const PayloadValue& item) {
 	assertrx_throw(asyncStorage_.IsValid());
 	ConstPayload pl(payloadType_, item);
 
-	pkSer_.Reset();
-	pkSer_ << kRxStorageItemPrefix;
-	pl.SerializeFields(pkSer_, pkFields_);
-	if (auto err = asyncStorage_.Read(StorageOpts{}, pkSer_.Slice(), storageItem_); !err.ok()) {
-		throw Error(err.code(), "Error while searching for an item with pk='{}' in the storage: {}", pkSer_.Slice(), err.what());
+	const auto key = ItemStorageWriter::EncodeKey(pl, pkFields_, pkSer_);
+	if (auto err = asyncStorage_.Read(StorageOpts{}, key, storageItem_); !err.ok()) {
+		throw Error(err.code(), "Error while searching for an item with pk='{}' in the storage: {}", key, err.what());
 	}
 
 	itemImpl_.Unsafe(true);

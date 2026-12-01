@@ -1,9 +1,22 @@
 #include <ostream>
 #include "estl/tokenizer.h"
 #include "gtest/gtest.h"
+#include "tools/customhash.h"
 #include "tools/stringstools.h"
 
 namespace reindexer_tests {
+
+TEST(StringToolsTest, NumericCollationHashEmptyString) {
+	using namespace reindexer;
+	const CollateOpts collate{CollateNumeric};
+	const std::string_view zero{"0"};
+	const std::string_view values[] = {{}, "", "0", "00", "+0", "-0", " 0"};
+	for (const auto value : values) {
+		SCOPED_TRACE(value);
+		EXPECT_EQ(collateCompare(value, zero, collate), ComparationResult::Eq);
+		EXPECT_EQ(collateHash<CollateNumeric>(value), collateHash<CollateNumeric>(zero));
+	}
+}
 
 class [[nodiscard]] CustomStrCompareApi : public virtual ::testing::Test {
 public:

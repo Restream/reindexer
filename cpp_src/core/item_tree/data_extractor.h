@@ -4,13 +4,12 @@
 #include "core/cjson/tagspath.h"
 #include "core/item_tree/item_tree.h"
 #include "core/keyvalue/variant.h"
-#include "core/namespace/namespaceimpl.h"
+#include "core/namespace/namespace_metadata_view.h"
 #include "core/payload/payloadiface.h"
 #include "core/payload/payloadtype.h"
 #include "core/payload/payloadvalue.h"
 #include "core/queryresults/fields_filter.h"
 #include "estl/overloaded.h"
-#include "tools/assertrx.h"
 
 namespace reindexer {
 
@@ -25,6 +24,7 @@ public:
 								const h_vector<KeyValueType, 4>& expectedCompositeTypes) const = 0;
 	virtual size_t GetFieldSize(int field) const = 0;
 	virtual size_t GetFieldSize(std::string_view jsonPath) const = 0;
+	virtual size_t GetFieldSize(const FieldsSet& fields) const = 0;
 };
 
 class [[nodiscard]] TreeDataExtractor : public IItemValuesExtractor {
@@ -103,6 +103,7 @@ public:
 		}
 		return count;
 	}
+	size_t GetFieldSize(const FieldsSet&) const final { throw Error(errLogic, "Field bindings are not supported by TreeDataExtractor"); }
 
 private:
 	ConstPayload pv_;
@@ -113,11 +114,11 @@ private:
 
 class [[nodiscard]] PayloadDataExtractor : public IItemValuesExtractor {
 public:
-	PayloadDataExtractor(const PayloadValue& pv, const PayloadType& pt, const NamespaceImpl& ns, const TagsMatcher& tm)
-		: pv_(pt, pv), ns_(ns), tm_(tm) {}
+	PayloadDataExtractor(const PayloadValue& pv, const PayloadType& pt, NamespaceMetadataView metadata, const TagsMatcher& tm)
+		: pv_(pt, pv), metadata_(metadata), tm_(tm) {}
 	const PayloadTypeImpl& Type() const noexcept final { return pv_.Type(); }
 	bool ContainsMultidimensionalArray(std::string_view path) const final {
-		return pv_.ContainsMultidimensionalArray(FieldsFilter{path, ns_});
+		return pv_.ContainsMultidimensionalArray(FieldsFilter{path, metadata_});
 	}
 
 	void Get(int field, VariantArray& res) const final { pv_.Get(field, res); }
@@ -135,10 +136,11 @@ public:
 		}
 		return pv_.GetFieldSize(jsonPath, tm_);
 	}
+	size_t GetFieldSize(const FieldsSet& fields) const final { return pv_.GetFieldSize(fields); }
 
 private:
 	ConstPayload pv_;
-	const NamespaceImpl& ns_;
+	NamespaceMetadataView metadata_;
 	const TagsMatcher& tm_;
 };
 

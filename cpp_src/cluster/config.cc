@@ -1,12 +1,16 @@
 #include "cluster/config.h"
 
+#include <ranges>
+#include "cluster/consts.h"
 #include "core/cjson/jsonbuilder.h"
 #include "core/definitions/indexdef.h"
 #include "core/defnsconfigs.h"
 #include "core/type_consts.h"
 #include "gason/gason.h"
 #include "tools/catch_and_return.h"
+#include "tools/clock.h"
 #include "tools/jsontools.h"
+#include "tools/lsn.h"
 #include "tools/serilize/wrserializer.h"
 #include "tools/stringstools.h"
 #include "vendor/urlparser/urlparser.h"
@@ -141,10 +145,91 @@ void ClusterNodeConfig::FromYAML(const YAML::Node& root) {
 	dsn = std::move(tmpDsn);
 }
 
+namespace {
+DSN makeValidatedDSN(std::string&& str) {
+	DSN dsn(std::move(str));
+	ValidateDSN(dsn);
+	return dsn;
+}
+
+// Returns the first DSN, which repeats one of the previous DSNs
+template <std::ranges::input_range DSNs>
+const DSN* findDuplicatedDSN(DSNs&& dsns) {
+	std::set<std::reference_wrapper<const DSN>, DSN::RefWrapperCompare> unique;
+	for (const DSN& dsn : dsns) {
+		if (!unique.insert(std::cref(dsn)).second) {
+			return &dsn;
+		}
+	}
+	return nullptr;
+}
+
+void checkAsyncNodeDsnKeys(bool hasDsn, bool hasDsns) {
+	if (hasDsn == hasDsns) [[unlikely]] {
+		throw Error(errParams, "Async replication node config must contain exactly one of '{}' or '{}'", kAsyncReplicationDSNCfgName,
+					kAsyncReplicationDSNsCfgName);
+	}
+}
+
+void checkAsyncNodeDsnsList(bool isList, const std::vector<DSN>& dsns) {
+	if (!isList || dsns.size() < kMinClusterSize) [[unlikely]] {
+		throw Error(errParams, "'{}' must be an array of DSNs of all the RAFT cluster's nodes: at least {}", kAsyncReplicationDSNsCfgName,
+					kMinClusterSize);
+	}
+	if (const auto* dsn = findDuplicatedDSN(dsns)) [[unlikely]] {
+		throw Error(errParams, "DSNs in '{}' should be unique. Duplicated dsn: {}", kAsyncReplicationDSNsCfgName, *dsn);
+	}
+}
+
+void putAsyncReplClusterPart(JsonBuilder& jb, const AsyncReplConfigData& config, MaskingDSN maskingDSN) {
+	jb.Put("app_name", config.appName);
+	jb.Put("sync_threads", config.replThreadsCount);
+	jb.Put("syncs_per_thread", config.parallelSyncsPerThreadCount);
+	jb.Put("sync_timeout_sec", config.syncTimeoutSec);
+	jb.Put("online_updates_timeout_sec", config.onlineUpdatesTimeoutSec);
+	jb.Put("enable_compression", config.enableCompression);
+	jb.Put("force_sync_on_logic_error", config.forceSyncOnLogicError);
+	jb.Put("force_sync_on_wrong_data_hash", config.forceSyncOnWrongDataHash);
+	jb.Put("retry_sync_interval_msec", config.retrySyncIntervalMSec);
+	jb.Put("batching_routines_count", config.batchingRoutinesCount);
+	jb.Put("max_wal_depth_on_force_sync", config.maxWALDepthOnForceSync);
+	jb.Put("online_updates_delay_msec", config.onlineUpdatesDelayMSec);
+	jb.Put("self_replication_token", config.selfReplToken);
+	jb.Put("log_level", logLevelToString(config.logLevel));
+	{
+		auto arrNode = jb.Array("namespaces");
+		for (const auto& ns : config.namespaces->data) {
+			arrNode.Put(TagName::Empty(), ns);
+		}
+	}
+	{
+		auto arrNode = jb.Array(kAsyncReplicationNodesCfgName);
+		for (const auto& node : config.nodes) {
+			auto obj = arrNode.Object();
+			node.GetJSON(obj, maskingDSN);
+		}
+	}
+}
+}  // namespace
+
 void AsyncReplNodeConfig::FromYAML(const YAML::Node& root) {
-	auto tmpDsn = DSN(root[kAsyncReplicationDSNCfgName].as<std::string>());
-	ValidateDSN(tmpDsn);
-	dsn_ = std::move(tmpDsn);
+	const auto& dsnNode = root[kAsyncReplicationDSNCfgName];
+	const auto& dsnsNode = root[kAsyncReplicationDSNsCfgName];
+	const bool hasDsns = dsnsNode.IsDefined() && !dsnsNode.IsNull();
+	checkAsyncNodeDsnKeys(dsnNode.IsDefined() && !dsnNode.IsNull(), hasDsns);
+	dsns_.clear();
+	if (hasDsns) {
+		if (dsnsNode.IsSequence()) {
+			dsns_.reserve(dsnsNode.size());
+			for (const auto& n : dsnsNode) {
+				dsns_.emplace_back(makeValidatedDSN(n.as<std::string>()));
+			}
+		}
+		checkAsyncNodeDsnsList(dsnsNode.IsSequence(), dsns_);
+	} else {
+		dsns_.emplace_back(makeValidatedDSN(dsnNode.as<std::string>()));
+	}
+
 	auto node = root["namespaces"];
 	namespaces_.reset();
 	if (node.IsSequence()) {
@@ -154,17 +239,25 @@ void AsyncReplNodeConfig::FromYAML(const YAML::Node& root) {
 		}
 		SetOwnNamespaceList(std::move(nss));
 	}
-	replicationMode_.reset();
-	auto modeStr = root["replication_mode"].as<std::string>();
-	if (!modeStr.empty()) {
-		replicationMode_ = AsyncReplConfigData::Str2mode(modeStr);
-	}
 }
 
 void AsyncReplNodeConfig::FromJSON(const gason::JsonNode& root) {
-	auto tmpDsn = DSN(root[kAsyncReplicationDSNCfgName].As<std::string>());
-	ValidateDSN(tmpDsn);
-	dsn_ = std::move(tmpDsn);
+	const auto& dsnNode = root[kAsyncReplicationDSNCfgName];
+	const auto& dsnsNode = root[kAsyncReplicationDSNsCfgName];
+	const bool hasDsns = !dsnsNode.isEmpty();
+	checkAsyncNodeDsnKeys(!dsnNode.isEmpty(), hasDsns);
+	dsns_.clear();
+	if (hasDsns) {
+		if (dsnsNode.isArray()) {
+			for (const auto& n : dsnsNode) {
+				dsns_.emplace_back(makeValidatedDSN(n.As<std::string>()));
+			}
+		}
+		checkAsyncNodeDsnsList(dsnsNode.isArray(), dsns_);
+	} else {
+		dsns_.emplace_back(makeValidatedDSN(dsnNode.As<std::string>()));
+	}
+
 	{
 		auto& node = root["namespaces"];
 		if (!node.isEmpty()) {
@@ -175,18 +268,23 @@ void AsyncReplNodeConfig::FromJSON(const gason::JsonNode& root) {
 			SetOwnNamespaceList(std::move(nss));
 		}
 	}
-	replicationMode_.reset();
-	auto modeStr = root["replication_mode"].As<std::string_view>();
-	if (!modeStr.empty()) {
-		replicationMode_ = AsyncReplConfigData::Str2mode(modeStr);
-	}
 }
 
 void AsyncReplNodeConfig::GetJSON(JsonBuilder& jb, MaskingDSN maskingDSN) const {
-	if (maskingDSN == MaskingDSN::Disabled) {
-		jb.Put(kAsyncReplicationDSNCfgName, dsn_.dsn_);
-	} else if (maskingDSN == MaskingDSN::Enabled) {
-		jb.Put(kAsyncReplicationDSNCfgName, dsn_);
+	auto putDsn = [maskingDSN](auto& builder, std::string_view name, const DSN& dsn) {
+		if (maskingDSN == MaskingDSN::Enabled) {
+			builder.Put(name, dsn);
+		} else {
+			builder.Put(name, dsn.dsn_);
+		}
+	};
+	if (IsClusterTarget()) {
+		auto arrNode = jb.Array(kAsyncReplicationDSNsCfgName);
+		for (const auto& dsn : dsns_) {
+			putDsn(arrNode, std::string_view(), dsn);
+		}
+	} else {
+		putDsn(jb, kAsyncReplicationDSNCfgName, dsns_.front());
 	}
 	if (hasOwnNsList_) {
 		auto arrNode = jb.Array("namespaces");
@@ -194,13 +292,17 @@ void AsyncReplNodeConfig::GetJSON(JsonBuilder& jb, MaskingDSN maskingDSN) const 
 			arrNode.Put(TagName::Empty(), ns);
 		}
 	}
-	if (replicationMode_.has_value()) {
-		jb.Put("replication_mode", AsyncReplConfigData::Mode2str(replicationMode_.value()));
-	}
 }
 
 void AsyncReplNodeConfig::GetYAML(YAML::Node& yaml) const {
-	yaml[kAsyncReplicationDSNCfgName] = dsn_;
+	if (IsClusterTarget()) {
+		yaml[kAsyncReplicationDSNsCfgName] = YAML::Node(YAML::NodeType::Sequence);
+		for (const auto& dsn : dsns_) {
+			yaml[kAsyncReplicationDSNsCfgName].push_back(dsn);
+		}
+	} else {
+		yaml[kAsyncReplicationDSNCfgName] = dsns_.front();
+	}
 	if (hasOwnNsList_) {
 		yaml["namespaces"] = YAML::Node(YAML::NodeType::Sequence);
 		if (namespaces_ && !namespaces_->Empty()) {
@@ -208,9 +310,6 @@ void AsyncReplNodeConfig::GetYAML(YAML::Node& yaml) const {
 				yaml["namespaces"].push_back(std::string_view(ns));
 			}
 		}
-	}
-	if (replicationMode_.has_value()) {
-		yaml["replication_mode"] = AsyncReplConfigData::Mode2str(replicationMode_.value());
 	}
 }
 
@@ -286,7 +385,6 @@ Error AsyncReplConfigData::FromYAML(const std::string& yaml) {
 	try {
 		YAML::Node root = YAML::Load(yaml);
 		role = Str2role(root["role"].as<std::string>("none"));
-		mode = Str2mode(root["replication_mode"].as<std::string>("default"));
 		appName = root["app_name"].as<std::string>(appName);
 		replThreadsCount = root["sync_threads"].as<int>(replThreadsCount);
 		parallelSyncsPerThreadCount = root["syncs_per_thread"].as<int>(parallelSyncsPerThreadCount);
@@ -300,7 +398,11 @@ Error AsyncReplConfigData::FromYAML(const std::string& yaml) {
 		maxWALDepthOnForceSync = root["max_wal_depth_on_force_sync"].as<int>(maxWALDepthOnForceSync);
 		onlineUpdatesDelayMSec = root["online_updates_delay_msec"].as<int>(onlineUpdatesDelayMSec);
 		logLevel = logLevelFromString(root["log_level"].as<std::string>("info"));
-		selfReplToken = root["self_replication_token"].as<std::string>();
+		if (const auto tokenNode = root["self_replication_token"]; tokenNode.IsNull()) {
+			selfReplToken.clear();
+		} else {
+			selfReplToken = tokenNode.as<std::string>();
+		}
 		{
 			auto node = root["namespaces"];
 			NsNamesHashSetT nss;
@@ -347,14 +449,6 @@ Error AsyncReplConfigData::FromJSON(const gason::JsonNode& root) {
 	{
 		if (std::string roleStr = Role2str(role); tryReadOptionalJsonValue(&errorString, root, "role"sv, roleStr).ok()) {
 			role = Str2role(roleStr);
-		}
-
-		if (std::string modeStr = Mode2str(mode); tryReadOptionalJsonValue(&errorString, root, "replication_mode"sv, modeStr).ok()) {
-			try {
-				mode = Str2mode(modeStr);
-			} catch (Error& err) {
-				ensureEndsWith(errorString, "\n") += err.what();
-			}
 		}
 
 		auto err = tryReadOptionalJsonValue(&errorString, root, "app_name"sv, appName);
@@ -415,34 +509,16 @@ Error AsyncReplConfigData::FromJSON(const gason::JsonNode& root) {
 
 void AsyncReplConfigData::GetJSON(JsonBuilder& jb, MaskingDSN maskingDSN) const {
 	jb.Put("role", Role2str(role));
-	jb.Put("replication_mode", Mode2str(mode));
-	jb.Put("app_name", appName);
-	jb.Put("sync_threads", replThreadsCount);
-	jb.Put("syncs_per_thread", parallelSyncsPerThreadCount);
-	jb.Put("sync_timeout_sec", syncTimeoutSec);
-	jb.Put("online_updates_timeout_sec", onlineUpdatesTimeoutSec);
-	jb.Put("enable_compression", enableCompression);
-	jb.Put("force_sync_on_logic_error", forceSyncOnLogicError);
-	jb.Put("force_sync_on_wrong_data_hash", forceSyncOnWrongDataHash);
-	jb.Put("retry_sync_interval_msec", retrySyncIntervalMSec);
-	jb.Put("batching_routines_count", batchingRoutinesCount);
-	jb.Put("max_wal_depth_on_force_sync", maxWALDepthOnForceSync);
-	jb.Put("online_updates_delay_msec", onlineUpdatesDelayMSec);
-	jb.Put("self_replication_token", selfReplToken);
-	jb.Put("log_level", logLevelToString(logLevel));
+	putAsyncReplClusterPart(jb, *this, maskingDSN);
+}
+
+std::string AsyncReplConfigData::GetClusterPartJSON() const {
+	WrSerializer ser;
 	{
-		auto arrNode = jb.Array("namespaces");
-		for (const auto& ns : namespaces->data) {
-			arrNode.Put(TagName::Empty(), ns);
-		}
+		JsonBuilder jb(ser);
+		putAsyncReplClusterPart(jb, *this, MaskingDSN::Disabled);
 	}
-	{
-		auto arrNode = jb.Array("nodes");
-		for (const auto& node : nodes) {
-			auto obj = arrNode.Object();
-			node.GetJSON(obj, maskingDSN);
-		}
-	}
+	return std::string(ser.Slice());
 }
 
 void AsyncReplConfigData::GetYAML(WrSerializer& ser) const {
@@ -463,23 +539,14 @@ void AsyncReplConfigData::GetYAML(WrSerializer& ser) const {
 		}
 	}
 	// clang-format off
-	ser <<	"# Replication role. May be one of\n"
-			"# none - replication is disabled;\n"
-			"# follower - replication as follower;\n"
-			"# leader - replication as leader.\n"
+	ser <<	"# Local async replication role.\n"
+			"# At startup, 'leader' clears the replica role of local namespaces outside the RAFT configuration.\n"
+			"# With 'none' or 'follower', the async replicator preserves local namespace roles.\n"
+			"# A standalone node or the elected RAFT leader can send updates with any role. Set nodes to [] to stop sending.\n"
 			"role: " + Role2str(role) + "\n"
 			"\n"
-			"# Replication mode. Allows to configure async replication from sync raft-cluster. This option may be set for each target node individually or globally for all the nodes from config.\n"
-			"# Possible values:\n"
-			"# default - async replication from this node is always enabled, if there are any target nodes to replicate on;\n"
-			"# from_sync_leader - async replication will be enabled only when current node is synchronous RAFT-cluster leader (or if this node does not have any sync cluster config)\n"
-			"mode: " + Mode2str(mode) + "\n"
-			"\n"
-			"# Application name used by replicator as login tag\n"
+			"# Application name used by replicator as a login tag\n"
 			"app_name: " + appName + "\n"
-			"\n"
-			"# Force resync on logic error conditions\n"
-			"force_sync_on_logic_error: " + (forceSyncOnLogicError ? "true" : "false") + "\n"
 			"\n"
 			"# Node response timeout for online-replication (seconds)\n"
 			"online_updates_timeout_sec: " + std::to_string(onlineUpdatesTimeoutSec) + "\n"
@@ -487,10 +554,16 @@ void AsyncReplConfigData::GetYAML(WrSerializer& ser) const {
 			"# Node response timeout for wal/force syncs (seconds)\n"
 			"sync_timeout_sec: " + std::to_string(syncTimeoutSec) + "\n"
 			"\n"
+			"# Enable network traffic compression\n"
+			"enable_compression: " + (enableCompression ? "true" : "false") + "\n"
+			"\n"
+			"# Force resync on logic error conditions\n"
+			"force_sync_on_logic_error: " + (forceSyncOnLogicError ? "true" : "false") + "\n"
+			"\n"
 			"# Force resync on wrong data hash conditions\n"
 			"force_sync_on_wrong_data_hash: " + (forceSyncOnWrongDataHash ? "true" : "false") + "\n"
 			"\n"
-			"# Resync timeout on network errors\n"
+			"# Delay before the next synchronization attempt after an error\n"
 			"retry_sync_interval_msec: " + std::to_string(retrySyncIntervalMSec) + "\n"
 			"\n"
 			"# Number of data replication threads\n"
@@ -499,29 +572,37 @@ void AsyncReplConfigData::GetYAML(WrSerializer& ser) const {
 			"# Max number of concurrent force/wal sync's per thread\n"
 			"syncs_per_thread: " +  std::to_string(parallelSyncsPerThreadCount) + "\n"
 			"\n"
-			"# Number of coroutines for updates batching (per namespace). Higher value here may help to reduce\n"
+			"# Number of coroutines for updates batching (per replica). Higher value here may help to reduce\n"
 			"# networks trip-around await time, but will require more RAM\n"
 			"batching_routines_count: " + std::to_string(batchingRoutinesCount) + "\n"
+			"\n"
+			"# Replication log level on replicator's startup. May be changed either via this config (with replication restart) or via config-action\n"
+			"# (upsert '{ \"type\":\"action\", \"action\": { \"command\": \"set_log_level\", \"type\": \"async_replication\", \"level\": \"info\" } }' into #config-namespace).\n"
+			"# Possible values: none, error, warning, info, trace.\n"
+			"log_level: " + std::string(logLevelToString(logLevel)) + "\n"
 			"\n"
 			"# Maximum number of WAL-records, which may be gained from force-sync.\n"
 			"# Increasing this value may help to avoid force-syncs after leader's switch, however it also increases RAM consumption during syncs\n"
 			"max_wal_depth_on_force_sync: " + std::to_string(maxWALDepthOnForceSync) + "\n"
 			"\n"
-			"# Delay between write operation and replication. Larger values here will leader to higher replication latency and buffering, but also will provide\n"
+			"# Delay between write operation and replication. Larger values here will lead to higher replication latency and buffering, but also will provide\n"
 			"# more effective network batching and CPU utilization\n"
 			"# 0 - disables additional delay\n"
 			"online_updates_delay_msec: " + std::to_string(onlineUpdatesDelayMSec) + "\n"
-			"# Replication log level on replicator's startup. May be changed either via this config (with replication restart) or via config-action\n"
-			"# (upsert '{ \"type\":\"action\", \"action\": { \"command\": \"set_log_level\", \"type\": \"async_replication\", \"level\": \"info\" } }' into #config-namespace).\n"
-			"# Possible values: none, error, warning, info, trace.\n"
-			"log_level: " + std::string(logLevelToString(logLevel)) + "\n"
-			"# Synchronization token for asynchronous replication\n"
+			"\n"
+			"# Replication token of this node, which it sends to the followers for verification\n"
 			"self_replication_token: " + selfReplToken + "\n"
+			"\n"
 			"# List of namespaces for replication. If empty, all namespaces\n"
 			"# All replicated namespaces will become read only for followers\n"
 			"# It should be written as YAML sequence, JSON-style arrays are not supported\n"
 			+ YAML::Dump(nss) + "\n"
-			"# List of nodes for replication.\n"
+			"\n"
+			"# List of nodes for replication. In the RAFT cluster only the leader replicates to them. The leader distributes 'nodes'\n"
+			"# and all the parameters above except 'role' to the followers: use 'apply_async_replication_config' action to change them\n"
+			"# Set exactly one of 'dsn' (single node) and 'dsns' (every RAFT member once, at least three). Both accept cproto:// and cprotos://.\n"
+			"# For a RAFT cluster target, match the host, port and database path in cluster.conf. The source sends updates to its leader.\n"
+			"# Optional 'namespaces' replaces the list above for this target\n"
 			"# It should be written as YAML sequence, JSON-style arrays are not supported\n"
 			+ YAML::Dump(nds) + "\n\n";
 	// clang-format on
@@ -546,28 +627,6 @@ std::string AsyncReplConfigData::Role2str(AsyncReplConfigData::Role role) noexce
 			return "follower";
 		case Role::None:
 			return "none";
-		default:
-			std::abort();
-	}
-}
-
-AsyncReplicationMode AsyncReplConfigData::Str2mode(std::string_view mode) {
-	using namespace std::string_view_literals;
-	if (mode == "from_sync_leader"sv) {
-		return AsyncReplicationMode::FromClusterLeader;
-	}
-	if (mode == "default"sv || mode.empty()) {
-		return AsyncReplicationMode::Default;
-	}
-	throw Error(errParams, "Unexpected replication mode value: '{}'", mode);
-}
-
-std::string AsyncReplConfigData::Mode2str(AsyncReplicationMode mode) noexcept {
-	switch (mode) {
-		case AsyncReplicationMode::Default:
-			return "default";
-		case AsyncReplicationMode::FromClusterLeader:
-			return "from_sync_leader";
 		default:
 			std::abort();
 	}
@@ -1034,6 +1093,15 @@ bool operator==(const ShardingConfig::Namespace& lhs, const ShardingConfig::Name
 	return lhs.ns == rhs.ns && lhs.defaultShard == rhs.defaultShard && lhs.index == rhs.index && lhs.keys == rhs.keys;
 }
 
+int64_t ConfigSourceId::Generate(int serverId, int64_t lastId) {
+	using namespace std::chrono;
+	if (serverId < 0 || serverId > lsn_t::kMaxServerIDValue) [[unlikely]] {
+		throw Error(errParams, "Incorrect server ID ({}) for the config's source ID generation", serverId);
+	}
+	const int64_t now = duration_cast<microseconds>(system_clock_w::now().time_since_epoch()).count();
+	return timestamp(std::max(now, timestamp(lastId) + 1)) | (int64_t(serverId) << ShardingConfig::serverIdPos);
+}
+
 std::string ShardingConfig::GetYAML() const { return YAML::Dump(GetYAMLObj()) + '\n'; }
 
 YAML::Node ShardingConfig::GetYAMLObj() const {
@@ -1120,15 +1188,14 @@ void ShardingConfig::GetJSON(JsonBuilder& jb, MaskingDSN masking) const {
 }
 
 Error ShardingConfig::Validate() const {
-	std::set<std::reference_wrapper<const DSN>, DSN::RefWrapperCompare> dsns;
+	if (const auto* dsn = findDuplicatedDSN(shards | std::views::values | std::views::join)) {
+		return Error(errParams, "DSNs in shard's config should be unique. Duplicated dsn: {}", *dsn);
+	}
 	for (const auto& s : shards) {
 		if (s.first < 0) {
 			return Error(errParams, "Shard id should not be less than zero");
 		}
 		for (const auto& dsn : s.second) {
-			if (!dsns.insert(std::cref(dsn)).second) {
-				return Error(errParams, "DSNs in shard's config should be unique. Duplicated dsn: {}", dsn);
-			}
 			if (!dsn.Parser().isValid()) {
 				return Error(errParams, "{} is not valid uri", dsn);
 			}

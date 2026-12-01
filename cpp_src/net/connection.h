@@ -42,7 +42,11 @@ public:
 	virtual ~Connection();
 
 protected:
-	enum class [[nodiscard]] ReadResT { Default, Rebalanced };
+	/// Default - continue to read the socket;
+	/// Rebalanced - the connection was moved into another thread;
+	/// Yield - stop reading in the current event loop iteration and return to the loop. The socket is read again on the next
+	/// read event. onRead() must not leave unprocessed data in the read buffer when it returns this value.
+	enum class [[nodiscard]] ReadResT { Default, Rebalanced, Yield };
 
 	// @return false if connection was moved into another thread
 	virtual ReadResT onRead() = 0;

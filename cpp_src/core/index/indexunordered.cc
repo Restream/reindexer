@@ -3,6 +3,7 @@
 #include "core/definitions/indexdef.h"
 #include "core/formatters/id_type_fmt.h"
 #include "core/index/string_map.h"
+#include "core/payload/condition_comparison.h"
 #include "core/rdxcontext.h"
 #include "rtree/greenesplitter.h"
 #include "rtree/linearsplitter.h"
@@ -265,25 +266,24 @@ void IndexUnordered<T>::Delete(const Variant& key, IdType id, MustExist mustExis
 	}
 	assertf(!mustExist || delcnt || this->Opts().IsArray(), "Delete non-existing id from index '{}' id={}, key={} ({})", this->name_, id,
 			key.AsSingleString(this->payloadType_, this->Fields()),
-			Variant(keyIt->first).AsSingleString(this->payloadType_, this->Fields()));
-	if (keyIt == idx_map.end()) {
-		return;
-	}
-
-	if (keyIt->second.Unsorted().IsEmpty()) {
-		this->tracker_.markDeleted(keyIt);
-		if constexpr (is_str_map_v<T>) {
-			idx_map.template erase<StringMapEntryCleaner<true>>(
-				keyIt, {strHolder, this->KeyType().template Is<KeyValueType::String>() && this->opts_.GetCollateMode() == CollateNone});
+			keyIt == idx_map.end() ? "<missing>" : Variant{keyIt->first}.AsSingleString(this->payloadType_, this->Fields()));
+	if (keyIt != idx_map.end()) {
+		if (keyIt->second.Unsorted().IsEmpty()) {
+			this->tracker_.markDeleted(keyIt);
+			if constexpr (is_str_map_v<T>) {
+				idx_map.template erase<StringMapEntryCleaner<true>>(
+					keyIt, {strHolder, this->KeyType().template Is<KeyValueType::String>() && this->opts_.GetCollateMode() == CollateNone});
+			} else {
+				(void)idx_map.template erase<DeepClean>(keyIt);
+			}
 		} else {
-			(void)idx_map.template erase<DeepClean>(keyIt);
+			addMemStat(keyIt);
+			this->tracker_.markUpdated(this->idx_map, keyIt);
 		}
-
-	} else {
-		addMemStat(keyIt);
-		this->tracker_.markUpdated(this->idx_map, keyIt);
 	}
 
+	// Duplicate or collate-equivalent array elements share one ID entry in idx_map.
+	// Release each occurrence from the string store even after the search key is gone.
 	IndexStore<StoreIndexKeyType<T>>::Delete(key, id, mustExist, strHolder, clearCache);
 }
 
@@ -380,6 +380,14 @@ SelectKeyResults IndexUnordered<T>::SelectKey(const VariantArray& keys, CondType
 	}
 
 	SelectKeyResult res;
+	const auto findKey = [this](const Variant& key) {
+		if constexpr (std::is_same_v<T, unordered_payload_map<typename T::mapped_type>>) {
+			if (PayloadHasNaN(ConstPayload{this->GetPayloadType(), static_cast<ref_type>(key)}, this->Fields())) {
+				return this->idx_map.end();
+			}
+		}
+		return this->idx_map.find(static_cast<ref_type>(key));
+	};
 
 	switch (condition) {
 		case CondEmpty:
@@ -396,11 +404,18 @@ SelectKeyResults IndexUnordered<T>::SelectKey(const VariantArray& keys, CondType
 			struct {
 				T* i_map;
 				const VariantArray& keys;
+				const decltype(findKey)& lookup;
 				SortType sortId;
 				Index::SelectOpts opts;
 				IsSparse isSparse;
 				bool selectorWasSkipped;
-			} ctx = {&this->idx_map, keys, sortId, selectCtx.opts, this->opts_.IsSparse(), false};
+			} ctx = {.i_map = &this->idx_map,
+					 .keys = keys,
+					 .lookup = findKey,
+					 .sortId = sortId,
+					 .opts = selectCtx.opts,
+					 .isSparse = this->opts_.IsSparse(),
+					 .selectorWasSkipped = false};
 			// should return true, if fallback to comparator required
 			auto selector = [&ctx, this](SelectKeyResult& res, size_t& idsCount) -> bool {
 				idsCount = 0;
@@ -416,7 +431,7 @@ SelectKeyResults IndexUnordered<T>::SelectKey(const VariantArray& keys, CondType
 				}
 				res.reserve(ctx.keys.size());
 				for (const auto& key : ctx.keys) {
-					auto keyIt = ctx.i_map->find(static_cast<ref_type>(key));
+					auto keyIt = ctx.lookup(key);
 					if (keyIt != ctx.i_map->end()) {
 						if (dedupSet.has_value()) {
 							auto res = dedupSet->emplace(uintptr_t(&(keyIt->second)));
@@ -462,7 +477,7 @@ SelectKeyResults IndexUnordered<T>::SelectKey(const VariantArray& keys, CondType
 			for (const auto& key : keys) {
 				assertrx_dbg(!key.IsNullValue());
 				SelectKeyResult res1;
-				auto keyIt = this->idx_map.find(static_cast<ref_type>(key.convert(this->KeyType())));
+				auto keyIt = findKey(key.convert(this->KeyType()));
 				if (keyIt == this->idx_map.end()) {
 					rslts.Clear();
 					rslts.EmplaceBack(std::move(res1));

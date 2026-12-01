@@ -51,6 +51,7 @@ UpdateRecord::UpdateRecord(URType _type, NamespaceName _nsName, int _emitterServ
 		case URType::ResetOldShardingConfig:
 		case URType::ResetCandidateConfig:
 		case URType::RollbackCandidateConfig:
+		case URType::ApplyAsyncReplicationConfig:
 			assertrx(false);
 	}
 }
@@ -98,6 +99,7 @@ UpdateRecord::UpdateRecord(URType _type, NamespaceName _nsName, lsn_t _lsn, lsn_
 		case URType::ResetOldShardingConfig:
 		case URType::ResetCandidateConfig:
 		case URType::RollbackCandidateConfig:
+		case URType::ApplyAsyncReplicationConfig:
 			assertrx(false);
 	}
 }
@@ -150,6 +152,7 @@ UpdateRecord::UpdateRecord(URType _type, NamespaceName _nsName, lsn_t _lsn, lsn_
 		case URType::ResetOldShardingConfig:
 		case URType::ResetCandidateConfig:
 		case URType::RollbackCandidateConfig:
+		case URType::ApplyAsyncReplicationConfig:
 			assertrx(false);
 	}
 }
@@ -201,6 +204,7 @@ UpdateRecord::UpdateRecord(URType _type, NamespaceName _nsName, lsn_t _lsn, lsn_
 		case URType::ResetOldShardingConfig:
 		case URType::ResetCandidateConfig:
 		case URType::RollbackCandidateConfig:
+		case URType::ApplyAsyncReplicationConfig:
 			assertrx(false);
 	}
 }
@@ -255,6 +259,7 @@ UpdateRecord::UpdateRecord(URType _type, NamespaceName _nsName, lsn_t _lsn, lsn_
 		case URType::ResetOldShardingConfig:
 		case URType::ResetCandidateConfig:
 		case URType::RollbackCandidateConfig:
+		case URType::ApplyAsyncReplicationConfig:
 			assertrx(false);
 	}
 }
@@ -306,6 +311,7 @@ UpdateRecord::UpdateRecord(URType _type, NamespaceName _nsName, lsn_t _lsn, lsn_
 		case URType::ResetOldShardingConfig:
 		case URType::ResetCandidateConfig:
 		case URType::RollbackCandidateConfig:
+		case URType::ApplyAsyncReplicationConfig:
 			assertrx(false);
 	}
 }
@@ -355,6 +361,7 @@ UpdateRecord::UpdateRecord(URType _type, NamespaceName _nsName, lsn_t _nsVersion
 		case URType::ResetOldShardingConfig:
 		case URType::ResetCandidateConfig:
 		case URType::RollbackCandidateConfig:
+		case URType::ApplyAsyncReplicationConfig:
 			assertrx(false);
 	}
 }
@@ -404,6 +411,7 @@ UpdateRecord::UpdateRecord(URType _type, NamespaceName _nsName, lsn_t _lsn, lsn_
 		case URType::ResetOldShardingConfig:
 		case URType::ResetCandidateConfig:
 		case URType::RollbackCandidateConfig:
+		case URType::ApplyAsyncReplicationConfig:
 			assertrx(false);
 	}
 }
@@ -413,6 +421,9 @@ UpdateRecord::UpdateRecord(URType _type, int _emitterServerId, std::string _data
 	switch (type_) {
 		case URType::SaveShardingConfig:
 			data_ = make_intrusive<ImplT>(std::in_place_type<SaveNewShardingCfgRecord>, std::move(_data), sourceId);
+			break;
+		case URType::ApplyAsyncReplicationConfig:
+			data_ = make_intrusive<ImplT>(std::in_place_type<AsyncReplicationCfgRecord>, std::move(_data), sourceId);
 			break;
 		case URType::PutMeta:
 		case URType::PutMetaTx:
@@ -501,6 +512,7 @@ UpdateRecord::UpdateRecord(URType _type, int _emitterServerId, int64_t sourceId)
 		case URType::SetTagsMatcherTx:
 		case URType::EmptyUpdate:
 		case URType::SaveShardingConfig:
+		case URType::ApplyAsyncReplicationConfig:
 			assertrx(false);
 	}
 }
@@ -558,6 +570,8 @@ size_t UpdateRecord::DataSize() const noexcept {
 		case URType::ResetCandidateConfig:
 		case URType::RollbackCandidateConfig:
 			return sizeof(ImplT) + std::get_if<ResetShardingCfgRecord>(data_.get())->Size();
+		case URType::ApplyAsyncReplicationConfig:
+			return sizeof(ImplT) + std::get_if<AsyncReplicationCfgRecord>(data_.get())->Size();
 		case URType::None:
 		default:
 			std::abort();

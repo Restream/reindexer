@@ -1,6 +1,12 @@
 #include "indextext.h"
+#include <algorithm>
+#include <bit>
 #include <cmath>
+#include <cstdlib>
+#include <exception>
 #include <memory>
+#include <optional>
+#include <tuple>
 #include <utility>
 #include "core/dbconfig.h"
 #include "core/formatters/id_type_fmt.h"
@@ -9,12 +15,16 @@
 #include "core/ft/variants/kblayout.h"
 #include "core/ft/variants/synonyms.h"
 #include "core/ft/variants/translit.h"
+#include "core/namespace/stringsholder.h"
 #include "core/nsselecter/ranks_holder.h"
+#include "core/payload/payload_key.h"
 #include "core/rdxcontext.h"
 #include "estl/contexted_locks.h"
+#include "estl/expected.h"
 #include "estl/smart_lock.h"
 #include "sort/pdqsort.hpp"
 #include "tools/clock.h"
+#include "tools/customhash.h"
 #include "tools/errors.h"
 #include "tools/flagguard.h"
 #include "tools/logger.h"
@@ -125,6 +135,8 @@ IndexText<StoreType>::IndexText(const IndexText<StoreType>& other, IndexCloneKin
 	  cacheMaxSize_(other.cacheMaxSize_),
 	  hitsToCache_(other.hitsToCache_),
 	  rowId2VdocId_(other.rowId2VdocId_),
+	  indexedRowId2VdocId_(other.indexedRowId2VdocId_),
+	  activeVdocs_(other.activeVdocs_),
 	  vdocs_(other.vdocs_),
 	  vdocMergeInfo_(other.vdocMergeInfo_),
 	  freeVdocIds_(other.freeVdocIds_),
@@ -138,6 +150,8 @@ IndexText<StoreType>::IndexText(const IndexText<StoreType>& other, IndexCloneKin
 
 	initSearchers();
 	initConfig(other.cfg_.get());
+	deletedDocsSinceOptimization_ = other.deletedDocsSinceOptimization_;
+	isBuilt_ = false;
 
 	for (const auto& vd : vdocs_) {
 		vdocsHeapSize_ += vd.heap_size();
@@ -290,7 +304,7 @@ IndexMemStat IndexText<StoreType>::GetMemStat(const RdxContext& ctx) const {
 	auto holderStats = this->holder_->GetMemStat();
 	auto& stats = holderStats.text;
 	auto& mem = ret.indexingStructDetails.emplace(std::move(holderStats.memory));
-	mem.vdocIdMapSize = rowId2VdocId_.capacity() * sizeof(uint32_t);
+	mem.vdocIdMapSize = (rowId2VdocId_.capacity() + indexedRowId2VdocId_.capacity()) * sizeof(uint32_t);
 	mem.freeVdocIdsSize = freeVdocIds_.capacity() * sizeof(uint32_t);
 	mem.pendingVdocsSize = unindexedVdocs_.capacity() * sizeof(VDocPosting);
 	ret.idsetCache = this->cache_ft_.GetMemStat();
@@ -303,12 +317,17 @@ IndexMemStat IndexText<StoreType>::GetMemStat(const RdxContext& ctx) const {
 	ret.indexingStructSize = mem.TotalSize();
 	ret.dataSize += stringsHeapSize_;
 	const size_t allocatedVdocs = vdocs_.empty() ? 0 : (vdocs_.size() - 1);	 // exclude sentinel slot 0
-	const size_t liveVdocs = vdocSet_.size();
+	const size_t liveVdocs = activeVdocs_;
+	const size_t storedVdocs = vdocSet_.size();
 	const size_t removedVdocs = freeVdocIds_.size();
-	assertrx_dbg(allocatedVdocs >= liveVdocs + removedVdocs);
+	assertrx_dbg(allocatedVdocs >= storedVdocs + removedVdocs);
+	stats.indexedItemsCount = 0;
+	for (const auto vdocId : vdocSet_) {
+		stats.indexedItemsCount += vdocs_[vdocId].NumRows();
+	}
 	stats.totalVdocs = liveVdocs;
 	stats.removedVdocs = removedVdocs;
-	stats.deadVdocs = allocatedVdocs - liveVdocs - removedVdocs;
+	stats.deadVdocs = allocatedVdocs - storedVdocs - removedVdocs;
 	ret.textIndexStats = std::move(stats);
 
 	return ret;
@@ -325,17 +344,19 @@ void IndexText<StoreType>::excludeFromVdoc(IdType rowId, DataType& dataDetached)
 	if (vdocId == kEmptyVDocId) {
 		return;
 	}
+	if (vdocs_[vdocId].NumStoredRows() == 1) {
+		ensure_capacity_for_one_more(freeVdocIds_);
+	}
+	bool clearCache{false};
+	setRowIndexed(rowId, MatchesCondition_False, clearCache);
 	rowId2VdocId_[rowId.ToNumber()] = kEmptyVDocId;
 
 	assertrx_dbg(vdocId < vdocs_.size());
 	auto& vdoc = vdocs_[vdocId];
 	vdocsHeapSize_ -= vdoc.heap_size();
-	if (vdoc.NumRows() == 1) {
+	if (vdoc.NumStoredRows() == 1) {
 		vdocSet_.erase(vdocId);
 		stringsHeapSize_ -= vdoc.strings_heap_size();
-		if (!vdocMergeInfo_[vdocId].wordCounts_.empty()) {
-			subFromWordCountSum(vdocMergeInfo_[vdocId].wordCounts_);
-		}
 	}
 
 	vdoc.RemoveRow(rowId, dataDetached);
@@ -348,11 +369,15 @@ void IndexText<StoreType>::excludeFromVdoc(IdType rowId, DataType& dataDetached)
 
 template <typename StoreType>
 template <typename DataType>
-bool IndexText<StoreType>::setVdocId(IdType rowId, const DataType& data) {
+uint32_t IndexText<StoreType>::setVdocId(IdType rowId, const DataType& data) {
 	ensure_capacity_for_one_more(unindexedVdocs_);
+	ensure_capacity_for_one_more(freeVdocIds_);
 
 	if (rowId2VdocId_.size() <= static_cast<size_t>(rowId.ToNumber())) {
 		rowId2VdocId_.resize(static_cast<size_t>(rowId.ToNumber()) + 1, kEmptyVDocId);
+	}
+	if (indexedRowId2VdocId_.size() <= static_cast<size_t>(rowId.ToNumber())) {
+		indexedRowId2VdocId_.resize(static_cast<size_t>(rowId.ToNumber()) + 1, kEmptyVDocId);
 	}
 
 	assertrx_dbg(rowId2VdocId_[rowId.ToNumber()] == kEmptyVDocId);
@@ -374,99 +399,320 @@ bool IndexText<StoreType>::setVdocId(IdType rowId, const DataType& data) {
 		if (vdocMergeInfo_[probeId].version_ == kEmptyVDocVersion) {
 			vdocMergeInfo_[probeId].version_ = 1;
 		}
-		unindexedVdocs_.push_back(VDocPosting{.vdocId = probeId, .version = vdocMergeInfo_[probeId].version_});
 		rowId2VdocId_[rowId.ToNumber()] = probeId;
 		vdocsHeapSize_ += vdocs_[probeId].heap_size();
 		stringsHeapSize_ += vdocs_[probeId].strings_heap_size();
-		return true;
+		return probeId;
 	}
 
 	clearVdocSlot(probeId);
 	freeVdocIds_.push_back(probeId);
 	const uint32_t vdocId = *res.first;
+	auto& vdoc = vdocs_[vdocId];
+	const auto previousHeapSize = vdoc.heap_size();
+	try {
+		vdoc.AddRow(rowId, data);
+	} catch (...) {
+		vdocsHeapSize_ = vdocsHeapSize_ - previousHeapSize + vdoc.heap_size();
+		throw;
+	}
+	vdocsHeapSize_ = vdocsHeapSize_ - previousHeapSize + vdoc.heap_size();
 	rowId2VdocId_[rowId.ToNumber()] = vdocId;
-	vdocsHeapSize_ -= vdocs_[vdocId].heap_size();
-	vdocs_[vdocId].AddRow(rowId, data);
-	vdocsHeapSize_ += vdocs_[vdocId].heap_size();
-	return false;
+	return vdocId;
+}
+
+template <typename StoreType>
+void IndexText<StoreType>::resetSearch() {
+	isBuilt_ = false;
+	reuseSourceHolder_ = false;
+	cache_ft_.Clear();
+	clearInvertedIndex();
+	unindexedVdocs_.clear();
+	std::fill(sumWordsCount_.begin(), sumWordsCount_.end(), 0);
+	for (size_t pos = 1; pos < vdocMergeInfo_.size(); ++pos) {
+		auto& info = vdocMergeInfo_[pos];
+		info.version_ = 1;
+		VDocWordCounts{}.swap(info.wordCounts_);
+	}
+	vdocMergeInfoHeapSize_ = 0;
+}
+
+template <typename StoreType>
+void IndexText<StoreType>::invalidateVdoc(uint32_t vdocId) {
+	auto& info = vdocMergeInfo_[vdocId];
+	if (!info.wordCounts_.empty()) {
+		subFromWordCountSum(info.wordCounts_);
+		++numDeletedDocs_;
+		++deletedDocsSinceOptimization_;
+	}
+	vdocMergeInfoHeapSize_ -= info.heap_size();
+	VDocWordCounts{}.swap(info.wordCounts_);
+	if (info.version_ >= kMaxVDocVersion) {
+		// Storage can outlive any number of condition transitions. Reset postings before reusing a version.
+		resetSearch();
+	} else {
+		++info.version_;
+	}
+}
+
+template <typename StoreType>
+void IndexText<StoreType>::setRowIndexed(IdType rowId, MatchesCondition matches, bool& clearCache) {
+	const auto vdocId = getVdocId(rowId);
+	if (vdocId == kEmptyVDocId || isRowIndexed(rowId) == static_cast<bool>(matches)) {
+		return;
+	}
+	auto& vdoc = vdocs_[vdocId];
+	const auto previousHeapSize = vdoc.heap_size();
+	const bool wasActive = vdoc.Active();
+	if (matches) {
+		if (!wasActive) {
+			ensure_capacity_for_one_more(unindexedVdocs_);
+		}
+		vdoc.ActivateRow(rowId);
+		indexedRowId2VdocId_[rowId.ToNumber()] = vdocId;
+	} else {
+		vdoc.DeactivateRow(rowId);
+		indexedRowId2VdocId_[rowId.ToNumber()] = kEmptyVDocId;
+	}
+	updateVdocActivity(vdocId, wasActive);
+	vdocsHeapSize_ = vdocsHeapSize_ - previousHeapSize + vdoc.heap_size();
+	cache_ft_.Clear();
+	clearCache = true;
+}
+
+template <typename StoreType>
+void IndexText<StoreType>::updateVdocActivity(uint32_t vdocId, bool wasActive) {
+	if (vdocs_[vdocId].Active() == wasActive) {
+		return;
+	}
+	if (wasActive) {
+		--activeVdocs_;
+		invalidateVdoc(vdocId);
+	} else {
+		unindexedVdocs_.push_back(VDocPosting{.vdocId = vdocId, .version = vdocMergeInfo_[vdocId].version_});
+		++activeVdocs_;
+		isBuilt_ = false;
+	}
+}
+
+template <typename StoreType>
+std::unique_ptr<Index> IndexText<StoreType>::PrepareIndexingConditionUpdate(std::span<const MatchesCondition> verdicts) const {
+	auto prepared = std::unique_ptr<IndexText>(new IndexText(*this, IndexCloneKind::Snapshot));
+	prepared->reuseSourceHolder_ = true;
+	if constexpr (std::is_same_v<StoreType, PayloadValue>) {
+		for (const auto vdocId : prepared->vdocSet_) {
+			prepared->vdocs_[vdocId].UpdateIndexedRows([&](IdType rowId) {
+				const auto row = static_cast<size_t>(rowId.ToNumber());
+				assertrx_throw(row < verdicts.size());
+				const bool matches = static_cast<bool>(verdicts[row]);
+				prepared->indexedRowId2VdocId_[row] = matches ? vdocId : kEmptyVDocId;
+				return matches;
+			});
+		}
+	} else {
+		// Scalar VDocs own shared strings rather than per-row payloads. Rebuild their active lists
+		// from the storage map without storing inactive IDs or repeatedly searching active lists.
+		for (const auto vdocId : prepared->vdocSet_) {
+			prepared->vdocs_[vdocId].ClearIndexedRows();
+		}
+		for (size_t row = 0; row < prepared->rowId2VdocId_.size(); ++row) {
+			const auto vdocId = prepared->rowId2VdocId_[row];
+			if (vdocId == kEmptyVDocId) {
+				continue;
+			}
+			assertrx_throw(row < verdicts.size());
+			if (verdicts[row]) {
+				prepared->vdocs_[vdocId].ActivateRow(IdType::FromNumber(static_cast<IdType::UnderlyingType>(row)));
+				prepared->indexedRowId2VdocId_[row] = vdocId;
+			} else {
+				prepared->indexedRowId2VdocId_[row] = kEmptyVDocId;
+			}
+		}
+	}
+	prepared->vdocsHeapSize_ = 0;
+	for (size_t vdocId = 0; vdocId < prepared->vdocs_.size(); ++vdocId) {
+		prepared->vdocsHeapSize_ += prepared->vdocs_[vdocId].heap_size();
+		// Exchanging active rows within a VDoc must not invalidate its postings.
+		prepared->updateVdocActivity(static_cast<uint32_t>(vdocId), vdocs_[vdocId].Active());
+	}
+	return prepared;
+}
+
+template <typename StoreType>
+void IndexText<StoreType>::CommitIndexingConditionUpdate(Index& source) noexcept {
+	if (reuseSourceHolder_) {
+		auto& previous = static_cast<IndexText&>(source);
+		holder_.swap(previous.holder_);
+		cfg_.swap(previous.cfg_);
+		reuseSourceHolder_ = false;
+	}
 }
 
 template <typename StoreType>
 Variant IndexText<StoreType>::Upsert(const Variant& key, IdType id, bool& clearCache) {
+	assertrx_dbg(!HasIndexingCondition());
 	VariantArray keys;
 	keys.emplace_back(key);
 	VariantArray result;
-
-	IndexText<StoreType>::Upsert(result, keys, id, clearCache);
+	upsertRow(result, keys, id, MatchesCondition_True, clearCache);
 	assertrx_dbg(result.size() == 1);
 	return result[0];
 }
 
+template <typename StoreType>
+void IndexText<StoreType>::Upsert(VariantArray& result, const VariantArray& keys, IdType id, bool& clearCache) {
+	assertrx_dbg(!HasIndexingCondition());
+	upsertRow(result, keys, id, MatchesCondition_True, clearCache);
+}
+
+template <typename StoreType>
+void IndexText<StoreType>::upsertRow(VariantArray& result, const VariantArray& keys, IdType id, MatchesCondition matches,
+									 bool& clearCache) {
+	upsertRowData(result, keys, id, clearCache);
+	setRowIndexed(id, matches, clearCache);
+}
+
 template <>
-void IndexText<key_string>::Upsert(VariantArray& result, const VariantArray& keys, IdType id, bool& clearCache) {
-	result.Clear();
-
-	if (rowId2VdocId_.size() <= static_cast<size_t>(id.ToNumber())) {
-		rowId2VdocId_.resize(static_cast<size_t>(id.ToNumber()) + 1, kEmptyVDocId);
-	}
-
-	const bool hasNonNulls = std::ranges::any_of(keys, [](const auto& key) noexcept { return !key.IsNullValue(); });
-	if (!hasNonNulls) [[unlikely]] {
-		result = keys;
-		return;
-	}
-
-	clearCache = true;
-	isBuilt_ = false;
-	cache_ft_.Clear();
-
+void IndexText<key_string>::upsertRowData(VariantArray& result, const VariantArray& keys, IdType id, bool& /*clearCache*/) {
+	assertrx_dbg(getVdocId(id) == kEmptyVDocId);
 	h_vector<key_string, 1> data;
-	excludeFromVdoc(id, data);
-	size_t dataIdx = data.size();
-
-	for (auto& key : keys) {
-		if (!key.Type().Is<KeyValueType::Null>()) [[likely]] {
+	for (const auto& key : keys) {
+		if (!key.IsNullValue()) {
 			data.emplace_back(static_cast<key_string>(key));
 		}
 	}
-
-	std::ignore = setVdocId(id, data);
-	const uint32_t vdocId = rowId2VdocId_[id.ToNumber()];
-	assertrx_dbg(vdocId != kEmptyVDocId);
-	auto& vdocData = vdocs_[vdocId].DataRef();
-
+	if (data.empty()) [[unlikely]] {
+		result = keys;
+		return;
+	}
+	result.Clear();
 	result.reserve(keys.size());
-	for (auto& key : keys) {
-		if (!key.Type().Is<KeyValueType::Null>()) [[likely]] {
-			result.emplace_back(Variant(vdocData[dataIdx++]));
-		} else {
-			result.emplace_back(Variant());
-		}
+	const auto vdocId = setVdocId(id, data);
+	const auto& stored = vdocs_[vdocId].DataRef();
+	size_t pos = 0;
+	for (const auto& key : keys) {
+		result.emplace_back(key.IsNullValue() ? Variant{} : Variant{stored[pos++]});
+	}
+}
+
+template <typename StoreType>
+void IndexText<StoreType>::upsertConditional(VariantArray& result, const VariantArray& keys, IdType id, MatchesCondition matches,
+											 bool& clearCache) {
+	upsertRow(result, keys, id, matches, clearCache);
+}
+
+template <typename StoreType>
+bool IndexText<StoreType>::Reconcile(VariantArray& /*result*/, const VariantArray& /*keys*/, IdType id, MatchesCondition matches,
+									 StringsHolder& /*strHolder*/, bool& clearCache) {
+	if constexpr (!std::is_same_v<StoreType, key_string>) {
+		throw_as_assert;
+	} else {
+		setRowIndexed(id, matches, clearCache);
+		return false;
+	}
+}
+
+template <typename StoreType>
+void IndexText<StoreType>::Reconcile(const Variant& key, IdType id, MatchesCondition matches, StringsHolder& /*strHolder*/,
+									 bool& clearCache) {
+	if constexpr (!std::is_same_v<StoreType, PayloadValue>) {
+		throw_as_assert;
+	} else {
+		[[maybe_unused]] const bool refreshed = RefreshCompositeKey(key, id);
+		assertrx_dbg(refreshed);
+		setRowIndexed(id, matches, clearCache);
 	}
 }
 
 template <>
-void IndexText<PayloadValue>::Upsert(VariantArray& result, const VariantArray& keys, IdType id, bool& clearCache) {
+void IndexText<PayloadValue>::upsertRowData(VariantArray& result, const VariantArray& keys, IdType id, bool& clearCache) {
 	result.Clear();
+	result.reserve(1);
 
 	assertrx_dbg(keys.size() == 1 && !keys[0].Type().Is<KeyValueType::Null>());
 
-	if (rowId2VdocId_.size() <= static_cast<size_t>(id.ToNumber())) {
-		rowId2VdocId_.resize(static_cast<size_t>(id.ToNumber()) + 1, kEmptyVDocId);
-	}
-
+	const bool wasIndexed = isRowIndexed(id);
 	PayloadValue data;
 	excludeFromVdoc(id, data);
+	clearCache = clearCache || wasIndexed;
 
-	clearCache = true;
-	isBuilt_ = false;
-	cache_ft_.Clear();
-
-	assertrx_dbg(rowId2VdocId_[id.ToNumber()] == kEmptyVDocId);
+	assertrx_dbg(getVdocId(id) == kEmptyVDocId);
 	const PayloadValue& pv = static_cast<const PayloadValue&>(keys[0]);
 	std::ignore = setVdocId(id, pv);
 
 	result.emplace_back(keys[0]);
+}
+
+// A NaN read from CJSON must identify the same vdoc when its payload is rebound.
+static std::optional<uint64_t> nanBits(const Variant& value) noexcept {
+	if (value.Type().Is<KeyValueType::Double>()) {
+		const auto v = double(value);
+		if (std::isnan(v)) {
+			return std::bit_cast<uint64_t>(v);
+		}
+	} else if (value.Type().Is<KeyValueType::Float>()) {
+		const auto v = float(value);
+		if (std::isnan(v)) {
+			return std::bit_cast<uint32_t>(v);
+		}
+	}
+	return std::nullopt;
+}
+
+static Expected<size_t> tryHashVdocKey(const ConstPayload& payload, const FieldsSet& fields) noexcept try {
+	return payload_key::Hash(payload, fields, [](const VariantArray& values) {
+		size_t hash = values.size();
+		for (const Variant& value : values) {
+			const auto bits = nanBits(value);
+			hash = (hash * VariantArray::kHashMagic) ^ (bits ? _Hash_bytes(&*bits, sizeof(*bits)) : value.Hash());
+		}
+		return hash;
+	});
+} catch (std::exception& err) {
+	return Unexpected{std::move(err)};
+}
+
+static Expected<bool> tryEqualVdocKey(const ConstPayload& lhs, const ConstPayload& rhs, const FieldsSet& fields) noexcept try {
+	return payload_key::Equal(lhs, rhs, fields, [](const VariantArray& left, const VariantArray& right) {
+		// An empty path contributes no text, even if its parent was visited as an array of objects.
+		if (left.size() != right.size() || left.IsObjectValue() != right.IsObjectValue() ||
+			(!left.empty() && left.IsArrayValue() != right.IsArrayValue())) {
+			return false;
+		}
+		return std::equal(left.begin(), left.end(), right.begin(), [](const Variant& a, const Variant& b) {
+			if (a == b) {
+				return true;
+			}
+			const auto bits = nanBits(a);
+			return bits && a.Type().IsSame(b.Type()) && bits == nanBits(b);
+		});
+	});
+} catch (std::exception& err) {
+	return Unexpected{std::move(err)};
+}
+
+size_t VDoc<PayloadValue>::Hash(const PayloadType& type, const FieldsSet& fields) const noexcept {
+	if (datas_.empty()) {
+		return 0;
+	}
+	const auto hash = tryHashVdocKey(ConstPayload{type, datas_[0]}, fields);
+	if (!hash.has_value()) [[unlikely]] {
+		logFmt(LogError, "Cannot hash FT key for row {}: {}", rowIds_.front(), hash.error().what());
+		std::abort();
+	}
+	return *hash;
+}
+
+bool VDoc<PayloadValue>::Equal(const VDoc& other, const PayloadType& type, const FieldsSet& fields) const noexcept {
+	if (datas_.empty() || other.datas_.empty()) {
+		return datas_.empty() && other.datas_.empty();
+	}
+	const auto equal = tryEqualVdocKey(ConstPayload{type, datas_[0]}, ConstPayload{type, other.datas_[0]}, fields);
+	if (!equal.has_value()) [[unlikely]] {
+		logFmt(LogError, "Cannot compare FT keys for rows {} and {}: {}", rowIds_.front(), other.rowIds_.front(), equal.error().what());
+		std::abort();
+	}
+	return *equal;
 }
 
 template <>
@@ -477,10 +723,35 @@ bool IndexText<key_string>::RefreshCompositeKey(const Variant& /*key*/, IdType /
 
 template <>
 bool IndexText<PayloadValue>::RefreshCompositeKey(const Variant& key, IdType id) noexcept {
-	assertrx_dbg(static_cast<size_t>(id.ToNumber()) < rowId2VdocId_.size() && rowId2VdocId_[id.ToNumber()] != kEmptyVDocId);
-	const uint32_t vdocId = rowId2VdocId_[id.ToNumber()];
-	assertrx_dbg(vdocId != kEmptyVDocId);
-	vdocs_[vdocId].UpdateRowData(id, static_cast<const PayloadValue&>(key));
+	const uint32_t vdocId = getVdocId(id);
+	if (vdocId == kEmptyVDocId) {
+		assertrx_dbg(false);
+		return false;
+	}
+	assertrx_dbg(vdocId < vdocs_.size());
+	auto& vdoc = vdocs_[vdocId];
+	const auto& newKey = static_cast<const PayloadValue&>(key);
+	if (vdoc.datas_.empty() || newKey.IsFree()) [[unlikely]] {
+		assertrx_dbg(false);
+		return false;
+	}
+	const ConstPayload curPl(payloadType_, vdoc.datas_[0]);
+	const ConstPayload newPl(payloadType_, newKey);
+	const auto checked = [&](const auto& result, std::string_view operation) noexcept {
+		if (!result.has_value()) [[unlikely]] {
+			logFmt(LogError, "Cannot {} in FT index '{}' (stored row {}, refresh row {}): {}", operation, Name(), vdoc.RowIds().front(), id,
+				   result.error().what());
+			std::abort();
+		}
+		return *result;
+	};
+	const auto storedHash = checked(tryHashVdocKey(curPl, fields_), "hash stored key");
+	const auto newHash = checked(tryHashVdocKey(newPl, fields_), "hash replacement key");
+	if (storedHash != newHash || !checked(tryEqualVdocKey(curPl, newPl, fields_), "compare keys")) [[unlikely]] {
+		assertrx_dbg(false);
+		return false;
+	}
+	vdoc.UpdateRowData(id, newKey);
 	cache_ft_.Clear();
 	return true;
 }
@@ -508,94 +779,45 @@ void IndexText<StoreType>::Delete(const Variant& key, IdType id, MustExist mustE
 }
 
 template <>
-void IndexText<key_string>::Delete(const VariantArray& keys, IdType id, MustExist /*mustExist*/, StringsHolder& strHolder,
-								   bool& clearCache) {
-	assertrx_dbg(static_cast<size_t>(id.ToNumber()) < rowId2VdocId_.size());
-
-	size_t numNotNulls = 0;
-	for (auto& key : keys) {
-		if (!key.IsNullValue()) {
-			++numNotNulls;
-		}
-	}
-	if (!numNotNulls) [[unlikely]] {
+void IndexText<key_string>::Delete([[maybe_unused]] const VariantArray& keys, IdType id, [[maybe_unused]] MustExist mustExist,
+								   StringsHolder& strHolder, bool& clearCache) {
+	[[maybe_unused]] const auto valueCount = [&keys] {
+		return size_t(std::ranges::count_if(keys, [](const Variant& key) noexcept { return !key.IsNullValue(); }));
+	};
+	const auto vdocId = getVdocId(id);
+	if (vdocId == kEmptyVDocId) {
+		assertrx_dbg(!mustExist || valueCount() == 0);
 		return;
 	}
 
-	const uint32_t vdocId = rowId2VdocId_[id.ToNumber()];
-	assertrx_dbg(vdocId != kEmptyVDocId);
-	bool anythingDeletedFromTheRow = false;
-	equal_key_string eq;
-
-	// ToDo only all keys could be deleted after #2390
-	for (key_string& st : vdocs_[vdocId].DataRef()) {
-		for (auto& key : keys) {
-			if (!key.IsNullValue() && eq(static_cast<key_string>(key), st)) {
-				anythingDeletedFromTheRow = true;
-				break;
-			}
-		}
-
-		if (anythingDeletedFromTheRow) {
-			break;
-		}
+	assertrx_dbg(vdocs_[vdocId].DataRef().size() == valueCount());
+	const bool wasIndexed = isRowIndexed(id);
+	h_vector<key_string, 1> retired;
+	excludeFromVdoc(id, retired);
+	for (auto& str : retired) {
+		strHolder.Add(std::move(str));
 	}
-
-	assertrx_dbg(anythingDeletedFromTheRow);
-	assertrx_dbg(vdocs_[vdocId].DataRef().size() >= numNotNulls);
-
-	h_vector<key_string, 1> data;
-	excludeFromVdoc(id, data);
-	bool vdocRemoved = vdocs_[vdocId].Removed();
-
-	h_vector<key_string, 1> remainingElements;
-	// ToDo only all keys could be deleted after #2390
-	for (key_string& st : data) {
-		bool found = false;
-
-		for (auto& key : keys) {
-			if (!key.IsNullValue() && eq(st, static_cast<key_string>(key))) {
-				found = true;
-				if (vdocRemoved) {
-					stringsHeapSize_ -= st.heap_size();
-					strHolder.Add(std::move(st));
-				}
-				break;
-			}
-		}
-
-		if (!found) {
-			remainingElements.emplace_back(st);
-		}
-	}
-
-	this->isBuilt_ = false;
-	this->cache_ft_.Clear();
-	clearCache = true;
-	if (remainingElements.empty()) {
-		// Full row delete: do not recreate an empty vdoc (would coalesce into one shared empty slot).
-		return;
-	}
-	bool newVdocCreated = setVdocId(id, remainingElements);
-	if (vdocRemoved && !newVdocCreated) {
-		for (key_string& st : remainingElements) {
-			stringsHeapSize_ -= st.heap_size();
-			strHolder.Add(std::move(st));
-		}
+	if (wasIndexed) {
+		clearCache = true;
 	}
 }
 
 // for composite text indexes
 template <>
-void IndexText<PayloadValue>::Delete([[maybe_unused]] const VariantArray& keys, IdType id, MustExist /*mustExist*/,
+void IndexText<PayloadValue>::Delete([[maybe_unused]] const VariantArray& keys, IdType id, [[maybe_unused]] MustExist mustExist,
 									 StringsHolder& /*strHolder*/, bool& clearCache) {
-	assertrx_dbg(static_cast<size_t>(id.ToNumber()) < rowId2VdocId_.size() && keys.size() == 1 && !keys[0].IsNullValue());
+	assertrx_dbg(keys.size() == 1 && !keys[0].IsNullValue());
+	if (getVdocId(id) == kEmptyVDocId) {
+		assertrx_dbg(!mustExist);
+		return;
+	}
 
+	const bool wasIndexed = isRowIndexed(id);
 	PayloadValue data;
 	excludeFromVdoc(id, data);
-	this->isBuilt_ = false;
-	this->cache_ft_.Clear();
-	clearCache = true;
+	if (wasIndexed) {
+		clearCache = true;
+	}
 }
 
 template <typename StoreType>
@@ -943,7 +1165,7 @@ void IndexText<StoreType>::commitFulltextImpl() {
 			vdocsTexts.reserve(vdocSet_.size());
 			vdocsToIndex.reserve(vdocSet_.size());
 			for (uint32_t vdocId = 1; vdocId < vdocs_.size(); ++vdocId) {
-				if (vdocs_[vdocId].Removed()) {
+				if (!vdocs_[vdocId].Active()) {
 					continue;
 				}
 				appendVdoc(vdocId);
@@ -955,10 +1177,10 @@ void IndexText<StoreType>::commitFulltextImpl() {
 				if (pending.vdocId >= vdocs_.size()) {
 					continue;
 				}
-				auto& vdoc = vdocs_[pending.vdocId];
-				if (vdoc.Removed() || vdocMergeInfo_[pending.vdocId].version_ != pending.version) {
+				if (vdocMergeInfo_[pending.vdocId].version_ != pending.version) {
 					continue;
 				}
+				assertrx_dbg(vdocs_[pending.vdocId].Active());
 				appendVdoc(pending.vdocId);
 			}
 		}

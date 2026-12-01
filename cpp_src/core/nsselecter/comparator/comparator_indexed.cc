@@ -1,7 +1,11 @@
 #include "comparator_indexed.h"
+#include <concepts>
+#include <ranges>
+#include <tuple>
 #include "core/formatters/key_string_fmt.h"
 #include "core/formatters/uuid_fmt.h"
 #include "core/nsselecter/comparator/helpers.h"
+#include "estl/dynamic_bitset.h"
 #include "helpers.h"
 
 namespace {
@@ -56,21 +60,39 @@ std::string_view typeToStr<reindexer::FloatVector>() noexcept {
 	return "float_vector"sv;
 }
 
-template <typename T, typename SetT>
-void initComparatorSet(const reindexer::VariantArray& from, reindexer::comparators::DataHolder<T>& to, SetT&& set) {
+struct [[nodiscard]] ScalarKeyHasNaN {
+	template <std::floating_point T>
+	bool operator()(T value) const noexcept {
+		return std::isnan(value);
+	}
+};
+
+template <typename T, typename SetT, typename Values>
+void initComparatorSet(Values&& from, reindexer::comparators::DataHolder<T>& to, SetT&& set) {
 	for (const reindexer::Variant& v : from) {
-		set.insert(reindexer::comparators::GetValue<T>(v));
+		auto value = reindexer::comparators::GetValue<T>(v);
+		if constexpr (std::is_floating_point_v<T>) {
+			if (std::isnan(value)) [[unlikely]] {
+				continue;
+			}
+		}
+		set.insert(std::move(value));
 	}
 	using SetWrpType = typename reindexer::comparators::DataHolder<T>::SetWrpType;
 	to.setPtr_ = reindexer::make_intrusive<SetWrpType>(std::forward<SetT>(set));
 }
 
-template <typename T, typename SetT>
-void initComparatorAllSet(const reindexer::VariantArray& from, reindexer::comparators::DataHolder<T>& to, SetT&& set) {
-	int i = 0;
+template <typename T, typename SetT, typename HasNaN = ScalarKeyHasNaN>
+void initComparatorAllSet(const reindexer::VariantArray& from, reindexer::comparators::DataHolder<T>& to, SetT&& set, HasNaN hasNaN = {}) {
 	for (const reindexer::Variant& v : from) {
-		set.values_.emplace(reindexer::comparators::GetValue<T>(v), i);
-		++i;
+		auto value = reindexer::comparators::GetValue<T>(v);
+		if constexpr (reindexer::comparators::kKeyMayHaveNaN<T>) {
+			if (hasNaN(value)) [[unlikely]] {
+				set.canMatch_ = false;
+				continue;
+			}
+		}
+		std::ignore = set.values_.emplace(std::move(value), static_cast<int>(set.values_.size()));
 	}
 	using AllSetType = typename reindexer::comparators::DataHolder<T>::AllSetType;
 	to.allSetPtr_ = std::make_unique<AllSetType>(std::forward<SetT>(set));
@@ -476,13 +498,40 @@ ComparatorIndexedCompositeBase::ComparatorIndexedCompositeBase(const VariantArra
 			value2_ = GetValue<PayloadValue>(cond, values, 1);
 			break;
 		case CondSet:
-			initComparatorSet(values, *this,
-							  SetType{values.size(), reindexer::hash_composite_ref{payloadType, fields},
-									  reindexer::equal_composite_ref{payloadType, fields}});
+		case CondAllSet: {
+			mayHaveNaN_ = PayloadMayHaveNaN(payloadType, fields);
+			const auto hasNaN = [this](const PayloadValue& key) {
+				return mayHaveNaN_ && PayloadHasNaN(ConstPayload{payloadType_, key}, *fields_);
+			};
+			if (cond == CondSet) {
+				const auto makeSet = [&](size_t size) {
+					return SetType{size, reindexer::hash_composite_ref{payloadType, fields},
+								   reindexer::equal_composite_ref{payloadType, fields}};
+				};
+				if (!mayHaveNaN_) {
+					initComparatorSet(values, *this, makeSet(values.size()));
+				} else {
+					// Keep the initial capacity close to the number of comparable keys.
+					DynamicBitset<> comparable(values.size());
+					size_t comparableCount = 0;
+					for (size_t i = 0; i < values.size(); ++i) {
+						if (!hasNaN(GetValue<PayloadValue>(values[i]))) {
+							comparable.set(i);
+							++comparableCount;
+						}
+					}
+					const size_t end = comparableCount ? values.size() : 0;
+					auto comparableValues = std::views::iota(size_t{0}, end) |
+											std::views::filter([&comparable](size_t i) { return comparable[i]; }) |
+											std::views::transform([&values](size_t i) -> const Variant& { return values[i]; });
+					initComparatorSet(comparableValues, *this, makeSet(comparableCount));
+				}
+			} else {
+				initComparatorAllSet(values, *this, AllSetType{{reindexer::PayloadType{payloadType}, reindexer::FieldsSet{fields}}, {}},
+									 hasNaN);
+			}
 			break;
-		case CondAllSet:
-			initComparatorAllSet(values, *this, AllSetType{{reindexer::PayloadType{payloadType}, reindexer::FieldsSet{fields}}, {}});
-			break;
+		}
 		case CondAny:
 		case CondEmpty:
 		case CondLike:
@@ -1021,10 +1070,7 @@ comparators::ComparatorIndexedVariant<Point> ComparatorIndexed<Point>::createImp
 		const auto offset = payloadType->Field(fields[0]).Offset();
 		switch (cond) {
 			case CondAny:
-				if (!distinct) {
-					throw Error{errQueryExec, "Condition {} with not array field", CondTypeToStr(cond)};
-				}
-				return ComparatorIndexedOffsetArrayAnyDistinct<Point>{offset};
+				throw Error{errQueryExec, "Only DWithin condition is available for RTree index"};
 			case CondDWithin:
 				if (distinct) {
 					return ComparatorIndexedOffsetArrayDWithinDistinct{offset, values};

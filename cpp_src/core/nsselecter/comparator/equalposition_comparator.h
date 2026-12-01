@@ -90,7 +90,7 @@ public:
 	void Resize(size_t fieldIndex, size_t k) {
 		while (vals_[fieldIndex].size() < k) {
 			if (lastCacheIndex_ >= cache_.size()) {
-				cache_.emplace_back(VariantArray{});
+				cache_.emplace_back();
 			}
 			cache_[lastCacheIndex_].Clear();
 			vals_[fieldIndex].emplace_back(lastCacheIndex_);

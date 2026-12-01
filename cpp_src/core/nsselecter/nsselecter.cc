@@ -1,5 +1,6 @@
 #include "nsselecter.h"
 #include <sstream>
+#include <utility>
 #include "helpers.h"
 #include "resulthandler.h"
 
@@ -107,7 +108,7 @@ void NsSelecter::operator()(LocalQueryResults& result, SelectAndPreSelectCtx<Joi
 	explain.SetPreselectTime(ctx.joinPreSelectTimeTotal);
 	explain.StartTiming();
 
-	joins::SelectStrategy<SelectCtxT> joinSelectStrategy{ctx, *ns_};
+	joins::SelectStrategy<SelectCtxT> joinSelectStrategy{ctx};
 	ResultHandler<decltype(result), SelectCtxT> resultHandler{result};
 
 	const auto aggregationQueryRef = ctx.isMergeQuerySubQuery() ? *ctx.parentQuery : ctx.query;
@@ -201,7 +202,7 @@ void NsSelecter::operator()(LocalQueryResults& result, SelectAndPreSelectCtx<Joi
 
 	explain.AddPrepareTime();
 
-	const auto fieldsFilter{FieldsFilter::Create(ctx.query.SelectFilters(), *ns_)};
+	const auto fieldsFilter{FieldsFilter::Create(ctx.query.SelectFilters(), ns_->metadataView())};
 	if (ctx.contextCollectingMode) {
 		result.addNSContext(ns_->payloadType(), ns_->tagsMatcher(), fieldsFilter, ns_->schema_, ns_->incarnationTag_);
 	}
@@ -279,8 +280,9 @@ void NsSelecter::operator()(LocalQueryResults& result, SelectAndPreSelectCtx<Joi
 
 		joinSelectStrategy.FetchPreSelectResults(qres);
 
-		const auto reranker =
-			rankedQueryEntry.queryRankType == QueryRankType::Hybrid ? std::optional(ctx.sortingContext.ToReranker(*ns_)) : std::nullopt;
+		const auto reranker = rankedQueryEntry.queryRankType == QueryRankType::Hybrid
+								  ? std::optional(ctx.sortingContext.ToReranker(ns_->metadataView()))
+								  : std::nullopt;
 
 		qres.PrepareIteratorsForSelectLoop(qPreproc, ctx.sortingContext.sortId(), rankedQueryEntry.queryRankType,
 										   determineRankSortType(rankedQueryEntry.queryRankType, isRanked, reranker, ctx), *ns_, ftFunc_,
@@ -293,8 +295,15 @@ void NsSelecter::operator()(LocalQueryResults& result, SelectAndPreSelectCtx<Joi
 		explain.AddSelectTime();
 
 		int maxIterations = qres.GetPlanningBudget();
-		if (!joinSelectStrategy.BuildPreSelect(qres, sortBy, logLevel)) {
-			return;
+		if constexpr (IsJoinPreSelectCtx<SelectCtxT>) {
+			if (!joinSelectStrategy.BuildPreSelect(qres, sortBy, logLevel,
+												   {.maxScanIterations = GetMaxScanIterations(*ns_, ctx.sortingContext),
+													.maxIterationsIdSetPreSelect = ns_->config().maxIterationsIdSetPreSelect,
+													.payloadType = ns_->payloadType(),
+													.tagsMatcher = ns_->tagsMatcher(),
+													.nsName = ns_->name_})) {
+				return;
+			}
 		}
 		if (!joinSelectStrategy.ExecutePreSelect(maxIterations)) {
 			return;
@@ -450,7 +459,7 @@ void NsSelecter::operator()(LocalQueryResults& result, SelectAndPreSelectCtx<Joi
 		processLeftJoins(result, ctx, resultInitSize, rdxCtx);
 	}
 	if (!ctx.sortingContext.expressions.empty()) {
-		joinSelectStrategy.SetPreSelectValuesAfterSorting();
+		joinSelectStrategy.SetPreSelectValuesAfterSorting(ns_->items_);
 		resultHandler.SetItemsValuesAfterSorting(ns_->items_, resultInitSize);
 	}
 	assertrx(fieldsFilter);
@@ -627,23 +636,25 @@ private:
 
 class [[nodiscard]] NsSelecter::JoinedNsValueGetter {
 public:
-	JoinedNsValueGetter(const NamespaceImpl& ns, const joins::NamespaceResults& jr, size_t nsIdx) noexcept
-		: ns_{ns}, joinedResults_{jr}, nsIdx_{nsIdx} {}
+	JoinedNsValueGetter(const PayloadType& payloadType, const NamespaceName& nsName, const joins::NamespaceResults& jr,
+						size_t nsIdx) noexcept
+		: payloadType_{payloadType}, nsName_{nsName}, joinedResults_{jr}, nsIdx_{nsIdx} {}
 	const PayloadValue& Value(const ItemRef& itemRef) const {
 		const joins::ItemIterator it{&joinedResults_, itemRef.Id()};
 		const auto jfIt = it.At(nsIdx_);
 		if (jfIt == it.End() || jfIt.ItemsCount() == 0) {
-			throw Error(errQueryExec, "Not found value joined from ns {}", ns_.name_);
+			throw Error(errQueryExec, "Not found value joined from ns {}", nsName_);
 		}
 		if (jfIt.ItemsCount() > 1) {
-			throw Error(errQueryExec, "Found more than 1 value joined from ns {}", ns_.name_);
+			throw Error(errQueryExec, "Found more than 1 value joined from ns {}", nsName_);
 		}
 		return jfIt[0].Value();
 	}
-	ConstPayload Payload(const ItemRef& itemRef) const { return ConstPayload{ns_.payloadType(), Value(itemRef)}; }
+	ConstPayload Payload(const ItemRef& itemRef) const { return ConstPayload{payloadType_, Value(itemRef)}; }
 
 private:
-	const NamespaceImpl& ns_;
+	const PayloadType& payloadType_;
+	const NamespaceName& nsName_;
 	const joins::NamespaceResults& joinedResults_;
 	const size_t nsIdx_;
 };
@@ -655,7 +666,7 @@ It NsSelecter::applyForcedSort(It begin, It end, const ItemComparator& compare, 
 		overloaded{
 			[](const SortingContext::ExpressionEntry&) -> It { throw Error(errLogic, "Force sort could not be performed by expression"); },
 			[&](const SortingContext::FieldEntry& e) {
-				return applyForcedSortImpl<desc, multiColumnSort, It>(*ns_, begin, end, compare, ctx.query.ForcedSortOrder(),
+				return applyForcedSortImpl<desc, multiColumnSort, It>(ns_->metadataView(), begin, end, compare, ctx.query.ForcedSortOrder(),
 																	  e.data.expression, MainNsValueGetter<It>{*ns_});
 			},
 			[&](const SortingContext::JoinedFieldEntry& e) {
@@ -663,9 +674,11 @@ It NsSelecter::applyForcedSort(It begin, It end, const ItemComparator& compare, 
 				assertrx_throw(ctx.joinItemsProcessors.size() >= e.nsIdx);
 				assertrx_throw(jr);
 				const auto& joinItemsProcessor = ctx.joinItemsProcessors[e.nsIdx];
-				return applyForcedSortImpl<desc, multiColumnSort, It>(*joinItemsProcessor.RightNs(), begin, end, compare,
-																	  ctx.query.ForcedSortOrder(), std::string{e.field},
-																	  JoinedNsValueGetter{*joinItemsProcessor.RightNs(), *jr, e.nsIdx});
+				const auto metadata = joinItemsProcessor.RightNsMetadata();
+				const auto resultMetadata = joinItemsProcessor.ResultMetadata();
+				return applyForcedSortImpl<desc, multiColumnSort, It>(
+					metadata, begin, end, compare, ctx.query.ForcedSortOrder(), std::string{e.field},
+					JoinedNsValueGetter{metadata.GetPayloadType(), resultMetadata.nsName, *jr, e.nsIdx});
 			},
 
 		},
@@ -673,14 +686,16 @@ It NsSelecter::applyForcedSort(It begin, It end, const ItemComparator& compare, 
 }
 
 template <bool desc, bool multiColumnSort, typename It, typename ValueGetter>
-It NsSelecter::applyForcedSortImpl(NamespaceImpl& ns, It begin, It end, const ItemComparator& compare, const VariantArray& forcedSortOrder,
-								   const std::string& fieldName, const ValueGetter& valueGetter) {
-	if (int idx; ns.tryGetIndexByNameOrJsonPath(fieldName, idx)) {
-		if (ns.indexes()[idx]->Opts().IsArray()) {
+It NsSelecter::applyForcedSortImpl(const NamespaceMetadataView& metadata, It begin, It end, const ItemComparator& compare,
+								   const VariantArray& forcedSortOrder, const std::string& fieldName, const ValueGetter& valueGetter) {
+	if (const auto indexPos = metadata.TryGetIndexPosByNameOrJsonPath(fieldName)) {
+		const int idx = *indexPos;
+		if (metadata.IsArrayIndex(idx)) {
 			throw Error(errQueryExec, force_sort_helpers::kForcedSortArrayErrorMsg);
 		}
-		const KeyValueType fieldType{ns.indexes()[idx]->KeyType()};
-		if (idx < ns.indexes().firstSparsePos()) {
+		const auto index = metadata.GetIndexMetadata(idx);
+		const KeyValueType fieldType{index.KeyType()};
+		if (idx < metadata.GetPayloadType().NumFields()) {
 			// implementation for regular indexes
 			fast_hash_map<Variant, std::ptrdiff_t> sortMap;
 			force_sort_helpers::ForcedMapInserter inserter{sortMap};
@@ -697,7 +712,7 @@ It NsSelecter::applyForcedSortImpl(NamespaceImpl& ns, It begin, It end, const It
 			std::sort(from, to,
 					  force_sort_helpers::ForcedComparatorIndexed<desc, multiColumnSort, ValueGetter>(idx, valueGetter, compare, sortMap));
 			return boundary;
-		} else if (idx < ns.indexes().firstCompositePos()) {
+		} else if (idx < metadata.GetCompositeIndexesRange().begin) {
 			// implementation for sparse indexes
 			fast_hash_map<Variant, std::ptrdiff_t> sortMap;
 			force_sort_helpers::ForcedMapInserter inserter{sortMap};
@@ -705,15 +720,14 @@ It NsSelecter::applyForcedSortImpl(NamespaceImpl& ns, It begin, It end, const It
 				assertrx_dbg(!value.IsNullValue());
 				inserter.Insert(value.convert(fieldType));
 			}
-			const auto& idxRef = *ns.indexes()[idx];
-			const auto& tagsPath = idxRef.Fields().getTagsPath(0);
-			const auto kvt = idxRef.KeyType();
+			const auto& tagsPath = index.Fields().getTagsPath(0);
+			const auto kvt = index.KeyType();
 
 			// clang-tidy reports that std::get_temporary_buffer is deprecated
 			// NOLINTNEXTLINE (clang-diagnostic-deprecated-declarations)
-			const auto boundary = std::stable_partition(begin, end,
-														force_sort_helpers::ForcedPartitionerIndexedJsonPath<desc, ValueGetter>{
-															tagsPath, kvt, idxRef.Name(), valueGetter, sortMap});
+			const auto boundary = std::stable_partition(
+				begin, end,
+				force_sort_helpers::ForcedPartitionerIndexedJsonPath<desc, ValueGetter>{tagsPath, kvt, index.Name(), valueGetter, sortMap});
 			const It from = desc ? boundary : begin;
 			const It to = desc ? end : boundary;
 			std::sort(from, to,
@@ -722,8 +736,8 @@ It NsSelecter::applyForcedSortImpl(NamespaceImpl& ns, It begin, It end, const It
 			return boundary;
 		} else {
 			// implementation for composite indexes
-			const auto& payloadType = ns.payloadType();
-			const FieldsSet& fields = ns.indexes()[idx]->Fields();
+			const auto& payloadType = metadata.GetPayloadType();
+			const FieldsSet& fields = index.Fields();
 			unordered_payload_map_fast<std::ptrdiff_t> sortMap(PayloadType{payloadType}, FieldsSet{fields});
 			force_sort_helpers::ForcedMapInserter inserter{sortMap};
 			for (auto value : forcedSortOrder) {
@@ -747,7 +761,7 @@ It NsSelecter::applyForcedSortImpl(NamespaceImpl& ns, It begin, It end, const It
 			assertrx_dbg(!forcedSortOrder[i].IsNullValue());
 			inserter.Insert(forcedSortOrder[i]);
 		}
-		const auto tagsPath = ns.tagsMatcher().path2tag(fieldName);
+		const auto tagsPath = metadata.GetTagsPath(fieldName);
 		// clang-tidy reports that std::get_temporary_buffer is deprecated
 		// NOLINTNEXTLINE (clang-diagnostic-deprecated-declarations)
 		const auto boundary = std::stable_partition(
@@ -826,7 +840,7 @@ void NsSelecter::sortResults(LoopCtx<SelectCtxT>& ctx, It begin, It end, const S
 	}
 #endif	// RX_WITH_STDLIB_DEBUG
 
-	ItemComparator comparator{*ns_, sctx, jr};
+	ItemComparator comparator{ItemComparator::Context{.metadata = ns_->metadataView(), .items = ns_->items_}, sctx, jr};
 	if (sortingOptions.forcedMode) {
 		comparator.BindForForcedSort();
 		assertrx_throw(!sctx.query.GetSortingEntries().empty());
@@ -989,12 +1003,15 @@ void NsSelecter::selectLoop(LoopCtx<SelectCtxT>& ctx, ResultsT& result, const Rd
 				result.totalCount += int(ctx.calcTotal);
 			} else {
 				assertrx_dbg(result.rowId2VdocId);
-				assertf(static_cast<size_t>(properRowId.ToNumber()) < result.rowId2VdocId->size(),
-						"properRowId = {}; rowId = {}; result.rowId2VdocId->size() = {}", properRowId, rowId, result.rowId2VdocId->size());
-				if (const auto vdocId = (*result.rowId2VdocId)[properRowId.ToNumber()]; vdocId != kEmptyVDocId) {
-					result.docsExcluded.reset(vdocId);
+				assertrx_dbg(result.rowIds.size() == result.rowId2VdocId->size());
+				// Rows, which have never been placed into the fulltext index (e.g. due to indexing_condition), are out of the map
+				// range and have no document to match
+				if (const auto rowNum = size_t(properRowId.ToNumber()); rowNum < result.rowId2VdocId->size()) {
+					if (const auto vdocId = (*result.rowId2VdocId)[rowNum]; vdocId != kEmptyVDocId) {
+						result.docsExcluded.reset(vdocId);
+					}
+					result.rowIds[rowNum] = true;
 				}
-				result.rowIds[properRowId.ToNumber()] = true;
 			}
 		}
 	}
@@ -1013,12 +1030,14 @@ void NsSelecter::selectLoop(LoopCtx<SelectCtxT>& ctx, ResultsT& result, const Rd
 			if (sortingOptions.postLoopSortingRequired()) {
 				const size_t offset = sctx.isForceAll ? ctx.qPreproc.Start() : multisortLimitLeft;
 				if (result.Count() > offset) {
+					const auto& joined = std::as_const(result).Joined();
+					const auto* joinedNs = sctx.nsid < joined.size() ? &joined[sctx.nsid] : nullptr;
 					if (result.haveRank) {
 						sortResults(ctx, result.Items().begin().Ranked() + initCount, result.Items().end().Ranked(), sortingOptions,
-									sctx.nsid < result.Joined().size() ? &result.Joined()[sctx.nsid] : nullptr);
+									joinedNs);
 					} else {
 						sortResults(ctx, result.Items().begin().NotRanked() + initCount, result.Items().end().NotRanked(), sortingOptions,
-									sctx.nsid < result.Joined().size() ? &result.Joined()[sctx.nsid] : nullptr);
+									joinedNs);
 					}
 				}
 				setLimitAndOffset(result.Items(), offset, ctx.qPreproc.Count() + initCount);
@@ -1159,7 +1178,8 @@ const CollateOpts& NsSelecter::getSortIndexCollateOpts(const SortingContext& sor
 				const auto& js = joinItemsProcessors[e.nsIdx];
 				return std::visit(overloaded{[&](const joins::PreSelect::Values&) noexcept { return std::cref(kDefaultCollateOpts); },
 											 [&js, &e]<concepts::OneOf<IdSetPlain, SelectIteratorContainer> T>(const T&) noexcept {
-												 return std::cref(js.rightNs_->indexes()[e.index]->Opts().collateOpts_);
+												 const auto metadata = js.RightNsMetadata();
+												 return std::cref(metadata.GetIndexCollateOpts(e.index));
 											 }},
 								  js.PreSelectResults().payload);
 			},
@@ -1192,7 +1212,7 @@ void NsSelecter::addSelectResult(SelectCtxT& ctx, ResultHandler<ResultType, Sele
 
 void NsSelecter::checkStrictModeAgg(StrictMode strictMode, std::string_view name, const NamespaceName& nsName,
 									const TagsMatcher& tagsMatcher) const {
-	if (int index = IndexValueType::SetByJsonPath; ns_->tryGetIndexByName(name, index)) {
+	if (ns_->tryGetIndexByName(name)) {
 		return;
 	}
 
@@ -1232,7 +1252,6 @@ h_vector<Aggregator, 4> NsSelecter::getAggregators(const std::vector<AggregateEn
 		for (const auto& s : ag.Sorting()) {
 			sortingEntries.emplace_back((iequals("count"sv, s.expression) ? Aggregator::SortingEntry::Count : NotFilled), s.desc);
 		}
-		int idx = -1;
 		for (size_t i = 0; i < ag.Fields().size(); ++i) {
 			size_t fieldsCount = fields.size();
 			checkStrictModeAgg(strictMode == StrictModeNotSet ? ns_->config_.strictMode : strictMode, ag.Fields()[i], ns_->name_,
@@ -1243,8 +1262,8 @@ h_vector<Aggregator, 4> NsSelecter::getAggregators(const std::vector<AggregateEn
 					sortingEntries[j].field = i;
 				}
 			}
-			if (ns_->tryGetIndexByNameOrJsonPath(ag.Fields()[i], idx)) {
-				auto& idxRef = *ns_->indexes()[idx];
+			if (const auto idx = ns_->tryGetIndexByNameOrJsonPath(ag.Fields()[i])) {
+				auto& idxRef = *ns_->indexes()[*idx];
 				if (idxRef.IsFloatVector()) [[unlikely]] {
 					throw Error(errQueryExec, "Aggregation by float vector index is not allowed: {}", ag.Fields()[i]);
 				}
@@ -1266,7 +1285,7 @@ h_vector<Aggregator, 4> NsSelecter::getAggregators(const std::vector<AggregateEn
 						throw Error(errQueryExec, "Only DISTINCT aggregations are allowed over composite fields");
 					}
 				} else {
-					fields.push_back(idx);
+					fields.push_back(*idx);
 				}
 			} else {
 				fields.push_back(ns_->tagsMatcher().path2tag(ag.Fields()[i]));
@@ -1305,10 +1324,11 @@ h_vector<Aggregator, 4> NsSelecter::getAggregators(const std::vector<AggregateEn
 	return ret;
 }
 
-void NsSelecter::prepareSortIndex(const NamespaceImpl& ns, std::string& column, int& index, StrictMode strictMode, IsRanked isRanked) {
-	SortExpression::PrepareSortIndex(column, index, ns, isRanked);
+void NsSelecter::prepareSortIndex(const NamespaceMetadataView& metadata, const NamespaceName& nsName, std::string& column, int& index,
+								  StrictMode strictMode, IsRanked isRanked) {
+	SortExpression::PrepareSortIndex(column, index, metadata, isRanked);
 	if (index == IndexValueType::SetByJsonPath) {
-		validateField(strictMode, column, ns.name_, ns.tagsMatcher());
+		validateField(strictMode, column, nsName, metadata.GetTagsMatcher());
 	}
 }
 
@@ -1317,18 +1337,10 @@ void NsSelecter::prepareSortJoinedIndex(size_t nsIdx, std::string_view column, i
 	assertrx_throw(!column.empty());
 	index = IndexValueType::SetByJsonPath;
 	assertrx_throw(nsIdx < joinItemsProcessors.size());
-	const auto& js = joinItemsProcessors[nsIdx];
-	std::visit(overloaded{[&](const joins::PreSelect::Values& values) {
-							  if (!values.payloadType.FieldByName(column, index) || index == IndexValueType::SetByJsonPath) {
-								  validateField(strictMode, column, values.nsName, values.tagsMatcher);
-							  }
-						  },
-						  [&]<concepts::OneOf<IdSetPlain, SelectIteratorContainer> T>(const T&) {
-							  if (!js.rightNs_->payloadType().FieldByName(column, index) || index == IndexValueType::SetByJsonPath) {
-								  validateField(strictMode, column, js.rightNs_->name_, js.rightNs_->tagsMatcher());
-							  }
-						  }},
-			   js.PreSelectResults().payload);
+	const auto metadata = joinItemsProcessors[nsIdx].ResultMetadata();
+	if (!metadata.payloadType.FieldByName(column, index) || index == IndexValueType::SetByJsonPath) {
+		validateField(strictMode, column, metadata.nsName, metadata.tagsMatcher);
+	}
 }
 
 void NsSelecter::validateField(StrictMode strictMode, std::string_view name, const NamespaceName& nsName, const TagsMatcher& tagsMatcher) {
@@ -1386,8 +1398,8 @@ void NsSelecter::prepareSortingContext(SortingEntries& sortBy, SelectCtx& ctx, Q
 		if (expr.ByField()) {
 			SortingContext::FieldEntry entry{.data = sortingEntry};
 			removeQuotesFromExpression(sortingEntry.expression);
-			sortingEntry.index = IndexValueType::SetByJsonPath;
-			if (ns_->tryGetIndexByNameOrJsonPath(sortingEntry.expression, sortingEntry.index)) {
+			sortingEntry.index = ns_->tryGetIndexByNameOrJsonPath(sortingEntry.expression).value_or(IndexValueType::SetByJsonPath);
+			if (sortingEntry.index != IndexValueType::SetByJsonPath) {
 				reindexer::Index* sortIndex = ns_->indexes()[sortingEntry.index].get();
 				if (sortIndex->IsFloatVector()) [[unlikely]] {
 					throw Error(errQueryExec, "Ordering by float vector index is not allowed: '{}'", sortingEntry.expression);
@@ -1425,7 +1437,7 @@ void NsSelecter::prepareSortingContext(SortingEntries& sortBy, SelectCtx& ctx, Q
 			const auto& js = ctx.joinItemsProcessors[je.nsIdx];
 			assertrx_throw(!std::holds_alternative<joins::PreSelect::Values>(js.PreSelectResults().payload));
 			int jeIndex = IndexValueType::NotSet;
-			prepareSortIndex(*js.RightNs(), je.column, jeIndex, strictMode, IsRanked_False);
+			prepareSortIndex(js.RightNsMetadata(), js.ResultMetadata().nsName, je.column, jeIndex, strictMode, IsRanked_False);
 			je.index = jeIndex;
 			rejectDuplicateSortExpression(expr, sortingEntry.expression, ctx.parsedSortExpressions);
 			ctx.parsedSortExpressions.emplace_back(expr);
@@ -1443,7 +1455,7 @@ void NsSelecter::prepareSortingContext(SortingEntries& sortBy, SelectCtx& ctx, Q
 			expr.VisitForEach(
 				Skip<SortExpressionOperation, SortExpressionBracket, SortExprFuncs::Value, SortExprFuncs::SortHash>{},
 				[this, &lCtx](SortExprFuncs::Index& exprIndex) {
-					prepareSortIndex(*ns_, exprIndex.column, exprIndex.index, lCtx.strictMode, IsRanked_False);
+					prepareSortIndex(ns_->metadataView(), ns_->name_, exprIndex.column, exprIndex.index, lCtx.strictMode, IsRanked_False);
 				},
 				[&lCtx](JoinedIndex& exprIndex) {
 					prepareSortJoinedIndex(exprIndex.nsIdx, exprIndex.column, exprIndex.index, lCtx.joinItemsProcessors, lCtx.strictMode);
@@ -1455,7 +1467,7 @@ void NsSelecter::prepareSortingContext(SortingEntries& sortBy, SelectCtx& ctx, Q
 				},
 				[mergedQueryId = ctx.mergedQueryId](MergedQueryId& id) { id.SetId(mergedQueryId); },
 				[&](RankNamed& r) {
-					prepareSortIndex(*ns_, r.IndexName(), r.IndexNoRef(), lCtx.strictMode, IsRanked_True);
+					prepareSortIndex(ns_->metadataView(), ns_->name_, r.IndexName(), r.IndexNoRef(), lCtx.strictMode, IsRanked_True);
 					if (r.IndexNo() != rankedIndexNo && queryRankType != QueryRankType::Hybrid) {
 						throw Error(errQueryExec, "Rank by not used in query fulltext of vector index '{}'", r.IndexName());
 					}
@@ -1466,17 +1478,17 @@ void NsSelecter::prepareSortingContext(SortingEntries& sortBy, SelectCtx& ctx, Q
 					}
 				},
 				[this, &lCtx](DistanceFromPoint& exprIndex) {
-					prepareSortIndex(*ns_, exprIndex.column, exprIndex.index, lCtx.strictMode, IsRanked_False);
+					prepareSortIndex(ns_->metadataView(), ns_->name_, exprIndex.column, exprIndex.index, lCtx.strictMode, IsRanked_False);
 				},
 				[&lCtx](DistanceJoinedIndexFromPoint& exprIndex) {
 					prepareSortJoinedIndex(exprIndex.nsIdx, exprIndex.column, exprIndex.index, lCtx.joinItemsProcessors, lCtx.strictMode);
 				},
 				[this, &lCtx](DistanceBetweenIndexes& exprIndex) {
-					prepareSortIndex(*ns_, exprIndex.column1, exprIndex.index1, lCtx.strictMode, IsRanked_False);
-					prepareSortIndex(*ns_, exprIndex.column2, exprIndex.index2, lCtx.strictMode, IsRanked_False);
+					prepareSortIndex(ns_->metadataView(), ns_->name_, exprIndex.column1, exprIndex.index1, lCtx.strictMode, IsRanked_False);
+					prepareSortIndex(ns_->metadataView(), ns_->name_, exprIndex.column2, exprIndex.index2, lCtx.strictMode, IsRanked_False);
 				},
 				[this, &lCtx](DistanceBetweenIndexAndJoinedIndex& exprIndex) {
-					prepareSortIndex(*ns_, exprIndex.column, exprIndex.index, lCtx.strictMode, IsRanked_False);
+					prepareSortIndex(ns_->metadataView(), ns_->name_, exprIndex.column, exprIndex.index, lCtx.strictMode, IsRanked_False);
 					prepareSortJoinedIndex(exprIndex.jNsIdx, exprIndex.jColumn, exprIndex.jIndex, lCtx.joinItemsProcessors,
 										   lCtx.strictMode);
 				},

@@ -161,7 +161,8 @@ void NsScheme::AddIndex(const FieldPath& path, size_t index, reindexer::IsSparse
 
 FieldPath NsScheme::AddRndPkField(RandomGenerator& rnd) {
 	auto& children = std::get<Node::Children>(ns_.content);
-	children.emplace_back(Node{rnd.FieldName(generatedNames_), Node::Child{rnd.RndPkIndexFieldType()}});
+	auto name = rnd.FieldName(generatedNames_);
+	children.emplace_back(std::move(name), Node::Child{rnd.RndPkIndexFieldType()});
 	children.back().array = reindexer::IsArray_False;
 	children.back().sparse = reindexer::IsSparse_False;
 	return {children.size() - 1};
@@ -192,7 +193,7 @@ void NsScheme::fillChildren(Node::Children& children, RandomGenerator& rnd, unsi
 				children.back().sparse = reindexer::IsSparse_False;
 			}
 		} else {
-			children.emplace_back(Node{std::move(fName), Node::Child{type}});
+			children.emplace_back(std::move(fName), Node::Child{type});
 			if (type == FieldType::Point) {
 				canBeSparse = false;
 				canBeArray = false;

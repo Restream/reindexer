@@ -46,7 +46,7 @@ ParsedFunction FunctionParser::Parse(std::string_view query) {
 void FunctionParser::parsePositionalAndNamedArgs(Tokenizer& parser, ParsedFunction& parsedQueryFunction, const Args& args) {
 	Token tok;
 	tok = parser.NextToken(Tokenizer::Flags::NoFlags);
-	if (!(tok.Type() == TokenSymbol && tok.Text() == "("sv)) {
+	if (!isSymbol(tok, "("sv)) {
 		throw Error(errParseDSL, "{}: An open parenthesis is required, but found `{}`", parsedQueryFunction.funcName, tok.Text());
 	}
 	std::string argFirstPart;
@@ -204,21 +204,21 @@ void FunctionParser::parseFunctionImpl(Tokenizer& parser, ParsedFunction& parsed
 	}
 
 	tok = parser.NextToken(Tokenizer::Flags::NoFlags);
-	if (tok.Text() == "("sv) {
-		if (parser.PeekToken(Tokenizer::Flags::NoFlags).Text() == ")"sv) {
+	if (isSymbol(tok, "("sv)) {
+		if (isSymbol(parser.PeekToken(Tokenizer::Flags::NoFlags), ")"sv)) {
 			parser.SkipToken(Tokenizer::Flags::NoFlags);
 			parsedQueryFunction.isFunction = true;
 		} else {
 			std::string arg;
 			while (!parser.End()) {
 				tok = parser.NextToken(Tokenizer::Flags::NoFlags);
-				if (tok.Text() == ")"sv) {
+				if (isSymbol(tok, ")"sv)) {
 					parsedQueryFunction.funcArgs.emplace_back(std::move(arg));
 					parsedQueryFunction.isFunction = true;
 					arg.clear();
 					break;
 				}
-				if (tok.Text() == ","sv && tok.Type() == TokenSymbol) {
+				if (isSymbol(tok, ","sv)) {
 					parsedQueryFunction.funcArgs.emplace_back(std::move(arg));
 					arg.clear();
 				} else {

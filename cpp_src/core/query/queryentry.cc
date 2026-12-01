@@ -4,24 +4,56 @@
 #include <cstdlib>
 #include <sstream>
 #include "core/cjson/jsonbuilder.h"
+#include "core/namespace/namespace_metadata_view.h"
 #include "core/nsselecter/joins/helpers.h"
 #include "core/nsselecter/joins/items_processor.h"
 #include "core/nsselecter/joins/items_processor_mock.h"
-#include "core/payload/payloadiface.h"
+#include "core/query/condition_inversion.h"
 #include "core/query/expression/expression.h"
 #include "core/query/query_impl.h"
+#include "core/query/queryconditions_evaluator.h"
 #include "core/type_consts.h"
 #include "estl/algorithm.h"
 #include "tools/serilize/wrserializer.h"
-#include "tools/string_regexp_functions.h"
 
 namespace reindexer {
 
 namespace {
-void checkSubqueryCondition(CondType cond) {
+enum class [[nodiscard]] SubqueryConditionKind : uint8_t { Field, Bare };
+
+void rejectUnsupportedSubqueryCondition(CondType cond, SubqueryConditionKind kind) {
 	if (cond == CondAny || cond == CondEmpty || cond == CondKnn) [[unlikely]] {
-		throw Error{errQueryExec, "Condition {} with field and subquery", CondTypeToStr(cond)};
+		if (kind == SubqueryConditionKind::Field) {
+			throw Error{errQueryExec, "Condition {} with field and subquery", CondTypeToStr(cond)};
+		}
+		throw Error{errQueryExec, "Condition {} is not supported with subquery", CondTypeToStr(cond)};
 	}
+}
+
+void rejectUnsupportedArithmeticCondition(CondType cond) {
+	switch (cond) {
+		case CondLike:
+		case CondDWithin:
+		case CondAny:
+		case CondEmpty:
+		case CondKnn:
+			[[unlikely]] throw Error(errQueryExec, "Condition {} is not supported by arithmetic expressions in WHERE",
+									 CondTypeToStrShort(cond));
+		case CondEq:
+		case CondLt:
+		case CondLe:
+		case CondGt:
+		case CondGe:
+		case CondSet:
+		case CondAllSet:
+		case CondRange:
+			break;
+	}
+}
+
+[[noreturn]] void throwUnsupportedLeftSubqueryCondition(CondType cond, std::string_view rightSide) {
+	throw Error(errQueryExec, "Condition {} is not supported with subquery on the left side and {} on the right side",
+				CondTypeToStrShort(cond), rightSide);
 }
 
 }  // namespace
@@ -39,8 +71,7 @@ std::string JoinQueryEntry::Dump(std::span<JS> joinItemsProcessors) const {
 		} else {
 			assertrx(jqe.Operation() == OpAnd);
 		}
-		ser << q.RightNsName() << '.' << jqe.RightFieldName() << ' ' << joins::InvertJoinCondition(jqe.Condition()) << ' '
-			<< jqe.LeftFieldName();
+		ser << q.RightNsName() << '.' << jqe.RightFieldName() << ' ' << InvertCondition(jqe.Condition()) << ' ' << jqe.LeftFieldName();
 	}
 	ser << ')';
 	return std::string{ser.Slice()};
@@ -60,8 +91,7 @@ std::string JoinQueryEntry::DumpOnCondition(std::span<JS> joinItemsProcessors) c
 		if (&jqe != &q.JoinEntries().front()) {
 			ser << ' ' << jqe.Operation() << ' ';
 		}
-		ser << q.RightNsName() << '.' << jqe.RightFieldName() << ' ' << joins::InvertJoinCondition(jqe.Condition()) << ' '
-			<< jqe.LeftFieldName();
+		ser << q.RightNsName() << '.' << jqe.RightFieldName() << ' ' << InvertCondition(jqe.Condition()) << ' ' << jqe.LeftFieldName();
 	}
 	ser << ')';
 	return std::string{ser.Slice()};
@@ -376,68 +406,50 @@ std::string QueryFunctionEntry::DumpBrief() const {
 }
 
 void QueryArithmeticEntry::checkCondition(CondType cond) const {
-	switch (cond) {
-		case CondEq:
-		case CondLt:
-		case CondLe:
-		case CondGt:
-		case CondGe:
-		case CondSet:
-		case CondAllSet:
-			break;
-		case CondRange:
-			if (rightKind_ != RightKind::Values || values_.size() != 2) [[unlikely]] {
-				throw Error(errParams, "Condition {} for a WHERE arithmetic expression requires exactly two literal values",
-							CondTypeToStrShort(cond));
-			}
-			if (values_[0].IsNullValue() || values_[1].IsNullValue()) [[unlikely]] {
-				throw Error(errParams, "Condition {} can't have null argument", CondTypeToStrShort(cond));
-			}
-			break;
-		case CondAny:
-		[[unlikely]]
-		case CondEmpty:
-		[[unlikely]]
-		case CondLike:
-		[[unlikely]]
-		case CondDWithin:
-		[[unlikely]]
-		case CondKnn:
-			[[unlikely]] throw Error(errQueryExec, "Condition {} is not supported by arithmetic expressions in WHERE",
-									 CondTypeToStrShort(cond));
+	rejectUnsupportedArithmeticCondition(cond);
+	if (cond == CondRange) {
+		VerifyQueryEntryValues(cond, values_);
 	}
 }
 
 std::string QueryArithmeticEntry::Dump() const {
 	WrSerializer ser;
-	if (leftKind_ == LeftKind::Field) {
-		ser << leftField_.FieldName();
-	} else {
-		ser << leftExpr_.Dump();
+	const auto dumpValues = [&ser](const VariantArray& values) {
+		const bool severalValues = (values.size() > 1);
+		if (severalValues) {
+			ser << '(';
+		}
+		for (auto& v : values) {
+			if (&v != &*values.begin()) {
+				ser << ',';
+			}
+			v.Type().EvaluateOneOf(
+				overloaded{[&](KeyValueType::String) { ser << '\'' << v.As<std::string>() << '\''; },
+						   [&](KeyValueType::Uuid) { ser << '\'' << v.As<std::string>() << '\''; },
+						   [&](concepts::OneOf<KeyValueType::Bool, KeyValueType::Int, KeyValueType::Int64, KeyValueType::Double,
+											   KeyValueType::Float, KeyValueType::Null, KeyValueType::Composite, KeyValueType::Tuple,
+											   KeyValueType::Undefined, KeyValueType::FloatVector> auto) { ser << v.As<std::string>(); }});
+		}
+		if (severalValues) {
+			ser << ')';
+		}
+	};
+	switch (leftKind_) {
+		case LeftKind::Field:
+			ser << leftField_.FieldName();
+			break;
+		case LeftKind::Arithmetic:
+			ser << leftExpr_.Dump();
+			break;
+		case LeftKind::Values:
+			dumpValues(leftValues_);
+			break;
 	}
 	ser << ' ' << CondTypeToStrShort(condition_) << ' ';
 	switch (rightKind_) {
-		case RightKind::Values: {
-			const bool severalValues = (values_.size() > 1);
-			if (severalValues) {
-				ser << '(';
-			}
-			for (auto& v : values_) {
-				if (&v != &*values_.begin()) {
-					ser << ',';
-				}
-				v.Type().EvaluateOneOf(overloaded{
-					[&](KeyValueType::String) { ser << '\'' << v.As<std::string>() << '\''; },
-					[&](KeyValueType::Uuid) { ser << '\'' << v.As<std::string>() << '\''; },
-					[&](concepts::OneOf<KeyValueType::Bool, KeyValueType::Int, KeyValueType::Int64, KeyValueType::Double,
-										KeyValueType::Float, KeyValueType::Null, KeyValueType::Composite, KeyValueType::Tuple,
-										KeyValueType::Undefined, KeyValueType::FloatVector> auto) { ser << v.As<std::string>(); }});
-			}
-			if (severalValues) {
-				ser << ')';
-			}
+		case RightKind::Values:
+			dumpValues(values_);
 			break;
-		}
 		case RightKind::Field:
 			ser << rightField_.FieldName();
 			break;
@@ -450,12 +462,73 @@ std::string QueryArithmeticEntry::Dump() const {
 
 std::string SubQueryFunctionEntry::Dump(const std::vector<Query>& subQueries) const {
 	WrSerializer ser;
-	ser << FunctionEntry::Dump();
-	ser << " (" << subQueries.at(QueryIndex()).GetSQL() << ')';
+	const auto subquery = '(' + subQueries.at(QueryIndex()).GetSQL() + ')';
+	if (GetSubqueryType() == SubQueryType::Left) {
+		ser << subquery << ' ' << CondTypeToStrShort(condition_) << ' ' << Function().ToString();
+	} else {
+		ser << Function().ToString() << ' ' << CondTypeToStrShort(condition_) << ' ' << subquery;
+	}
 	return std::string{ser.Slice()};
 }
 
-void SubQueryFunctionEntry::verify() const { checkSubqueryCondition(condition_); }
+void QueryFunctionEntry::verifyValues(CondType condition, const VariantArray& values) {
+	if (condition == CondLt || condition == CondLe || condition == CondGt || condition == CondGe || condition == CondRange) {
+		VerifyQueryEntryValues(condition, values);
+	}
+}
+
+void SubQueryFunctionEntry::verify() const {
+	rejectUnsupportedSubqueryCondition(condition_, SubqueryConditionKind::Bare);
+	if (subqueryType_ == SubQueryType::Right) {
+		if (std::holds_alternative<functions::FlatArrayLen>(FunctionVariant())) {
+			functions::FlatArrayLen::VerifyCondition(condition_);
+		}
+		return;
+	}
+	switch (condition_) {
+		case CondRange:
+		case CondLike:
+		case CondDWithin:
+			[[unlikely]] throwUnsupportedLeftSubqueryCondition(condition_, "function");
+		case CondEq:
+		case CondSet:
+		case CondAllSet:
+		case CondLt:
+		case CondLe:
+		case CondGt:
+		case CondGe:
+		case CondAny:
+		case CondEmpty:
+		case CondKnn:
+			break;
+	}
+}
+
+std::string SubQueryArithmeticEntry::Dump(const std::vector<Query>& subQueries) const {
+	WrSerializer ser;
+	const auto subquery = '(' + subQueries.at(queryIndex_).GetSQL() + ')';
+	if (subqueryType_ == SubQueryType::Left) {
+		ser << subquery << ' ' << CondTypeToStrShort(condition_) << ' ' << expression_.Dump();
+	} else {
+		ser << expression_.Dump() << ' ' << CondTypeToStrShort(condition_) << ' ' << subquery;
+	}
+	return std::string{ser.Slice()};
+}
+
+void SubQueryArithmeticEntry::VerifyCondition(CondType condition, SubQueryType subqueryType) {
+	rejectUnsupportedArithmeticCondition(condition);
+	if (subqueryType == SubQueryType::Left && condition == CondRange) [[unlikely]] {
+		throwUnsupportedLeftSubqueryCondition(condition, "expression");
+	}
+}
+
+QueryArithmeticEntry SubQueryArithmeticEntry::ApplySubqueryValues(VariantArray&& values) const {
+	const CondType condition = subqueryType_ == SubQueryType::Left ? InvertConditionWithScalarRhs(condition_) : condition_;
+	VerifyQueryEntryValues(condition, values);
+	return QueryArithmeticEntry{expressions::ArithmeticExpression{expression_}, condition, std::move(values)};
+}
+
+void SubQueryFunctionEntry::ValidateSubqueryValues(const VariantArray& values) const { VerifyQueryEntryValues(Condition(), values); }
 
 AggregateEntry::AggregateEntry(AggType type, h_vector<std::string, 1>&& fields, SortingEntries&& sort, unsigned limit, unsigned offset)
 	: type_(type), fields_(std::move(fields)), sortingEntries_{std::move(sort)}, limit_(limit), offset_(offset) {
@@ -596,6 +669,14 @@ void QueryEntries::serialize(const_iterator it, const_iterator to, WrSerializer&
 		const OpType op = it->operation;
 		it->Visit(
 			[&ser, op, &subQueries, queryFormat](const SubQueryEntry& sqe) {
+				if (sqe.GetSubqueryType() == SubQueryEntry::SubQueryType::Right) {
+					ser.PutVarUint(QueryExpressions);
+					expressions::Values{sqe.Values()}.Serialize(ser);
+					ser.PutVarUint(op);
+					ser.PutVarUint(sqe.Condition());
+					expressions::SubQuery(subQueries.at(sqe.QueryIndex()), queryFormat).Serialize(ser);
+					return;
+				}
 				ser.PutVarUint(QuerySubQueryCondition);
 				ser.PutVarUint(op);
 				{
@@ -605,6 +686,14 @@ void QueryEntries::serialize(const_iterator it, const_iterator to, WrSerializer&
 				serialize(sqe.Condition(), sqe.Values(), ser);
 			},
 			[&ser, op, &subQueries, queryFormat](const SubQueryFieldEntry& sqe) {
+				if (sqe.GetSubqueryType() == SubQueryFieldEntry::SubQueryType::Left) {
+					ser.PutVarUint(QueryExpressions);
+					expressions::SubQuery(subQueries.at(sqe.QueryIndex()), queryFormat).Serialize(ser);
+					ser.PutVarUint(op);
+					ser.PutVarUint(sqe.Condition());
+					expressions::Field{sqe.FieldName()}.Serialize(ser);
+					return;
+				}
 				ser.PutVarUint(QueryFieldSubQueryCondition);
 				ser.PutVarUint(op);
 				ser.PutVString(sqe.FieldName());
@@ -631,6 +720,23 @@ void QueryEntries::serialize(const_iterator it, const_iterator to, WrSerializer&
 						break;
 				}
 			},
+			[&ser, op, &subQueries, queryFormat](const SubQueryArithmeticEntry& sqe) {
+				ser.PutVarUint(QueryExpressions);
+				switch (sqe.GetSubqueryType()) {
+					case SubQueryArithmeticEntry::SubQueryType::Left:
+						expressions::SubQuery(subQueries.at(sqe.QueryIndex()), queryFormat).Serialize(ser);
+						ser.PutVarUint(op);
+						ser.PutVarUint(sqe.Condition());
+						sqe.Expression().Serialize(ser);
+						break;
+					case SubQueryArithmeticEntry::SubQueryType::Right:
+						sqe.Expression().Serialize(ser);
+						ser.PutVarUint(op);
+						ser.PutVarUint(sqe.Condition());
+						expressions::SubQuery(subQueries.at(sqe.QueryIndex()), queryFormat).Serialize(ser);
+						break;
+				}
+			},
 			[&](const QueryFunctionEntry& entry) {
 				ser.PutVarUint(QueryExpressions);
 				if (entry.HasComparisonField()) {
@@ -647,10 +753,16 @@ void QueryEntries::serialize(const_iterator it, const_iterator to, WrSerializer&
 			},
 			[&](const QueryArithmeticEntry& entry) {
 				ser.PutVarUint(QueryExpressions);
-				if (entry.GetLeftKind() == QueryArithmeticEntry::LeftKind::Field) {
-					expressions::Field{entry.LeftField().FieldName()}.Serialize(ser);
-				} else {
-					entry.LeftExpr().Serialize(ser);
+				switch (entry.GetLeftKind()) {
+					case QueryArithmeticEntry::LeftKind::Field:
+						expressions::Field{entry.LeftField().FieldName()}.Serialize(ser);
+						break;
+					case QueryArithmeticEntry::LeftKind::Arithmetic:
+						entry.LeftExpr().Serialize(ser);
+						break;
+					case QueryArithmeticEntry::LeftKind::Values:
+						expressions::Values{entry.LeftValues()}.Serialize(ser);
+						break;
 				}
 				ser.PutVarUint(op);
 				ser.PutVarUint(entry.Condition());
@@ -715,201 +827,15 @@ void QueryEntries::serialize(const_iterator it, const_iterator to, WrSerializer&
 	}
 }
 
-bool QueryEntries::checkIfSatisfyConditions(const_iterator begin, const_iterator end, const ConstPayload& pl) {
-	assertrx_dbg(begin != end && begin->operation != OpOr);
-	bool result = true;
-	for (auto it = begin; it != end; ++it) {
-		if (it->operation == OpOr) {
-			if (result) {
-				continue;
-			}
-		} else if (!result) {
-			break;
-		}
-		const bool lastResult = it->Visit(
-			[] RX_PRE_LMBD_ALWAYS_INLINE(
-				const concepts::OneOf<SubQueryEntry, SubQueryFieldEntry, JoinQueryEntry, SubQueryFunctionEntry> auto&)
-				RX_POST_LMBD_ALWAYS_INLINE -> bool { throw_as_assert; },
-			[&it, &pl] RX_PRE_LMBD_ALWAYS_INLINE(const QueryEntriesBracket&) RX_POST_LMBD_ALWAYS_INLINE {
-				return checkIfSatisfyConditions(it.cbegin(), it.cend(), pl);
-			},
-			[&pl] RX_PRE_LMBD_ALWAYS_INLINE(
-						  const QueryEntry& qe) RX_POST_LMBD_ALWAYS_INLINE { return checkIfSatisfyCondition(qe, pl); },
-			[] RX_PRE_LMBD_ALWAYS_INLINE(const QueryFunctionEntry&) -> bool { throw_as_assert; }, [] RX_PRE_LMBD_ALWAYS_INLINE(const QueryArithmeticEntry&) -> bool { throw_as_assert; },
-			[&pl] RX_PRE_LMBD_ALWAYS_INLINE(
-						  const BetweenFieldsQueryEntry& qe) RX_POST_LMBD_ALWAYS_INLINE { return checkIfSatisfyCondition(qe, pl); },
-			[] RX_PRE_LMBD_ALWAYS_INLINE(const AlwaysFalse&) RX_POST_LMBD_ALWAYS_INLINE noexcept { return false; },
-			[] RX_PRE_LMBD_ALWAYS_INLINE(const AlwaysTrue&) RX_POST_LMBD_ALWAYS_INLINE noexcept { return true; },
-			[] RX_PRE_LMBD_ALWAYS_INLINE(const MultiDistinctQueryEntry&) RX_POST_LMBD_ALWAYS_INLINE noexcept { return true; },
-			[] RX_PRE_LMBD_ALWAYS_INLINE(const KnnQueryEntry&) RX_POST_LMBD_ALWAYS_INLINE -> bool { throw_as_assert; }	 // TODO
-		);
-		result = (lastResult != (it->operation == OpNot));
-	}
-	return result;
-}
-
-bool QueryEntries::checkIfSatisfyCondition(const QueryEntry& qEntry, const ConstPayload& pl) {
-	VariantArray values;
-	pl.GetByFieldsSet(qEntry.Fields(), values, qEntry.FieldType(), qEntry.CompositeFieldsTypes());
-	return CheckIfSatisfyCondition(values, qEntry.Condition(), qEntry.Values());
-}
-
-bool QueryEntries::checkIfSatisfyCondition(const BetweenFieldsQueryEntry& qEntry, const ConstPayload& pl) {
-	VariantArray lValues;
-	pl.GetByFieldsSet(qEntry.LeftFields(), lValues, qEntry.LeftFieldType(), qEntry.LeftCompositeFieldsTypes());
-	VariantArray rValues;
-	pl.GetByFieldsSet(qEntry.RightFields(), rValues, qEntry.RightFieldType(), qEntry.RightCompositeFieldsTypes());
-	return CheckIfSatisfyCondition(lValues, qEntry.Condition(), rValues);
-}
-
-bool QueryEntries::CheckIfSatisfyCondition(const VariantArray& lValues, CondType condition, const VariantArray& rValues) {
-	switch (condition) {
-		case CondAny:
-			for (const Variant& value : lValues) {
-				if (!value.IsNullValue()) {
-					return true;
-				}
-			}
-			return !lValues.empty();
-		case CondEmpty:
-			if (lValues.IsObjectValue()) [[unlikely]] {
-				return false;
-			}
-			for (const Variant& value : lValues) {
-				if (value.IsNullValue()) {
-					return true;
-				}
-			}
-			return lValues.empty();
-		case CondEq:
-		case CondSet:
-			for (const auto& lhs : lValues) {
-				for (const auto& rhs : rValues) {
-					auto res = (rhs.IsNullValue() || lhs.IsNullValue())
-								   ? lhs.RelaxCompare<WithString::Yes, NotComparable::Return, kWhereCompareNullHandling>(rhs)
-								   : lhs.RelaxCompare<WithString::Yes, NotComparable::Throw, kWhereCompareNullHandling>(rhs);
-					if (res == ComparationResult::Eq) {
-						return true;
-					}
-				}
-			}
-			return false;
-		case CondAllSet:
-			if (lValues.size() < rValues.size()) {
-				return false;
-			}
-			for (const auto& v : rValues) {
-				auto it = lValues.cbegin();
-				for (; it != lValues.cend(); ++it) {
-					auto res = (it->IsNullValue() || v.IsNullValue())
-								   ? it->RelaxCompare<WithString::Yes, NotComparable::Return, kWhereCompareNullHandling>(v)
-								   : it->RelaxCompare<WithString::Yes, NotComparable::Throw, kWhereCompareNullHandling>(v);
-					if (res == ComparationResult::Eq) {
-						break;
-					}
-				}
-				if (it == lValues.cend()) {
-					return false;
-				}
-			}
-			return true;
-		case CondLt:
-			for (const auto& lhs : lValues) {
-				for (const auto& rhs : rValues) {
-					auto res = (rhs.IsNullValue() || lhs.IsNullValue())
-								   ? lhs.RelaxCompare<WithString::Yes, NotComparable::Return, kWhereCompareNullHandling>(rhs)
-								   : lhs.RelaxCompare<WithString::Yes, NotComparable::Throw, kWhereCompareNullHandling>(rhs);
-					if (res == ComparationResult::Lt) {
-						return true;
-					}
-				}
-			}
-			return false;
-		case CondLe:
-			for (const auto& lhs : lValues) {
-				for (const auto& rhs : rValues) {
-					auto res = (rhs.IsNullValue() || lhs.IsNullValue())
-								   ? lhs.RelaxCompare<WithString::Yes, NotComparable::Return, kWhereCompareNullHandling>(rhs)
-								   : lhs.RelaxCompare<WithString::Yes, NotComparable::Throw, kWhereCompareNullHandling>(rhs);
-					if (res & ComparationResult::Le) {
-						return true;
-					}
-				}
-			}
-			return false;
-		case CondGt:
-			for (const auto& lhs : lValues) {
-				for (const auto& rhs : rValues) {
-					auto res = (rhs.IsNullValue() || lhs.IsNullValue())
-								   ? lhs.RelaxCompare<WithString::Yes, NotComparable::Return, kWhereCompareNullHandling>(rhs)
-								   : lhs.RelaxCompare<WithString::Yes, NotComparable::Throw, kWhereCompareNullHandling>(rhs);
-					if (res == ComparationResult::Gt) {
-						return true;
-					}
-				}
-			}
-			return false;
-		case CondGe:
-			for (const auto& lhs : lValues) {
-				for (const auto& rhs : rValues) {
-					auto res = (rhs.IsNullValue() || lhs.IsNullValue())
-								   ? lhs.RelaxCompare<WithString::Yes, NotComparable::Return, kWhereCompareNullHandling>(rhs)
-								   : lhs.RelaxCompare<WithString::Yes, NotComparable::Throw, kWhereCompareNullHandling>(rhs);
-					if (res & ComparationResult::Ge) {
-						return true;
-					}
-				}
-			}
-			return false;
-		case CondRange:
-			for (const auto& v : lValues) {
-				auto res = (v.IsNullValue() || rValues[0].IsNullValue())
-							   ? v.RelaxCompare<WithString::Yes, NotComparable::Return, kWhereCompareNullHandling>(rValues[0])
-							   : v.RelaxCompare<WithString::Yes, NotComparable::Throw, kWhereCompareNullHandling>(rValues[0]);
-				if (res == ComparationResult::Lt) {
-					return false;
-				}
-
-				res = (v.IsNullValue() || rValues[1].IsNullValue())
-						  ? v.RelaxCompare<WithString::Yes, NotComparable::Return, kWhereCompareNullHandling>(rValues[1])
-						  : v.RelaxCompare<WithString::Yes, NotComparable::Throw, kWhereCompareNullHandling>(rValues[1]);
-				if (res == ComparationResult::Gt) {
-					return false;
-				}
-			}
-			return true;
-		case CondLike:
-			for (const auto& v : lValues) {
-				if (!v.Type().Is<KeyValueType::String>()) [[unlikely]] {
-					throw Error(errLogic, "Condition LIKE must be applied to data of string type, but {} was provided", v.Type().Name());
-				}
-				if (matchLikePattern(std::string_view(v), std::string_view(rValues[0]))) {
-					return true;
-				}
-			}
-			return false;
-		case CondDWithin: {
-			Point point;
-			double distance;
-			if (rValues[0].Type().Is<KeyValueType::Tuple>()) {
-				point = rValues[0].As<Point>();
-				distance = rValues[1].As<double>();
-			} else {
-				point = rValues[1].As<Point>();
-				distance = rValues[0].As<double>();
-			}
-			return DWithin(static_cast<Point>(lValues), point, distance);
-		}
-		case CondKnn:
-			[[unlikely]] throw_as_assert;
-	}
-	return false;
+bool QueryEntries::CheckIfSatisfyCondition(const VariantArray& lValues, CondType condition, const VariantArray& rValues,
+										   const CollateOpts& collate) {
+	return QueryConditionsEvaluator::CheckIfSatisfyCondition(lValues, condition, rValues, collate);
 }
 
 template <JoinConditionInsertionDirection insertionDirection>
 size_t QueryEntries::InsertConditionsFromOnConditions(size_t position, const h_vector<QueryJoinEntry, 1>& joinEntries,
 													  const QueryEntries& joinedQueryEntries, size_t joinedQueryNo,
-													  const std::vector<std::unique_ptr<Index>>* indexesFrom) {
+													  const NamespaceMetadataView* metadataFrom) {
 	size_t insertedCount = 0;
 	for (size_t i = 0, s = joinEntries.size(); i < s; ++i) {
 		if (i + 1 < s && joinEntries[i + 1].Operation() == OpOr) {
@@ -946,23 +872,23 @@ size_t QueryEntries::InsertConditionsFromOnConditions(size_t position, const h_v
 		if constexpr (insertionDirection == JoinConditionInsertionDirection::FromMain) {
 			insertedCount +=
 				insertConditionsFromOnCondition(position + insertedCount, jEntry.RightFieldName(), jEntry.LeftFieldName(), condition,
-												joinedQueryEntries, QueryEntry::InsertedFromMain, joinedQueryNo, indexesFrom);
+												joinedQueryEntries, QueryEntry::InsertedFromMain, joinedQueryNo, metadataFrom);
 		} else {
 			insertedCount +=
 				insertConditionsFromOnCondition(position + insertedCount, jEntry.LeftFieldName(), jEntry.RightFieldName(), condition,
-												joinedQueryEntries, joinedQueryNo, QueryEntry::InsertedFromMain, indexesFrom);
+												joinedQueryEntries, joinedQueryNo, QueryEntry::InsertedFromMain, metadataFrom);
 		}
 	}
 	return insertedCount;
 }
 template size_t QueryEntries::InsertConditionsFromOnConditions<JoinConditionInsertionDirection::FromMain>(
-	size_t, const h_vector<QueryJoinEntry, 1>&, const QueryEntries&, size_t, const std::vector<std::unique_ptr<Index>>*);
+	size_t, const h_vector<QueryJoinEntry, 1>&, const QueryEntries&, size_t, const NamespaceMetadataView*);
 template size_t QueryEntries::InsertConditionsFromOnConditions<JoinConditionInsertionDirection::IntoMain>(
-	size_t, const h_vector<QueryJoinEntry, 1>&, const QueryEntries&, size_t, const std::vector<std::unique_ptr<Index>>*);
+	size_t, const h_vector<QueryJoinEntry, 1>&, const QueryEntries&, size_t, const NamespaceMetadataView*);
 
 size_t QueryEntries::insertConditionsFromOnCondition(size_t position, const std::string& fieldName, const std::string& joinedFieldName,
 													 CondType condition, const QueryEntries& joinedQueryEntries, size_t insertedFrom,
-													 size_t insertedInto, const std::vector<std::unique_ptr<Index>>* indexesFrom) {
+													 size_t insertedInto, const NamespaceMetadataView* metadataFrom) {
 	switch (condition) {
 		case CondEq:
 		case CondSet:
@@ -1081,10 +1007,10 @@ size_t QueryEntries::insertConditionsFromOnCondition(size_t position, const std:
 					case CondEq:
 					case CondSet:
 					case CondAllSet: {
-						if (!qe.IsFieldIndexed() || !indexesFrom) {	 // TODO relax compare for not indexed after !1438 merge
+						if (!qe.IsFieldIndexed() || !metadataFrom) {  // TODO relax compare for not indexed after !1438 merge
 							break;
 						}
-						const CollateOpts& collate = (*indexesFrom)[qe.IndexNo()]->Opts().collateOpts_;
+						const CollateOpts& collate = metadataFrom->GetIndexCollateOpts(qe.IndexNo());
 						const auto inserted = Emplace<QueryEntry>(
 							position, OpAnd, fieldName, CondLt,
 							VariantArray{*std::max_element(qe.Values().begin(), qe.Values().end(), Variant::Less{collate})}, insertedFrom);
@@ -1120,10 +1046,10 @@ size_t QueryEntries::insertConditionsFromOnCondition(size_t position, const std:
 					case CondEq:
 					case CondSet:
 					case CondAllSet: {
-						if (!qe.IsFieldIndexed() || !indexesFrom) {	 // TODO relax compare for not indexed after !1438 merge
+						if (!qe.IsFieldIndexed() || !metadataFrom) {  // TODO relax compare for not indexed after !1438 merge
 							break;
 						}
-						const CollateOpts& collate = (*indexesFrom)[qe.IndexNo()]->Opts().collateOpts_;
+						const CollateOpts& collate = metadataFrom->GetIndexCollateOpts(qe.IndexNo());
 						const auto inserted = Emplace<QueryEntry>(
 							position, OpAnd, fieldName, CondLe,
 							VariantArray{*std::max_element(qe.Values().begin(), qe.Values().end(), Variant::Less{collate})}, insertedFrom);
@@ -1164,10 +1090,10 @@ size_t QueryEntries::insertConditionsFromOnCondition(size_t position, const std:
 					case CondEq:
 					case CondSet:
 					case CondAllSet: {
-						if (!qe.IsFieldIndexed() || !indexesFrom) {	 // TODO relax compare for not indexed after !1438 merge
+						if (!qe.IsFieldIndexed() || !metadataFrom) {  // TODO relax compare for not indexed after !1438 merge
 							break;
 						}
-						const CollateOpts& collate = (*indexesFrom)[qe.IndexNo()]->Opts().collateOpts_;
+						const CollateOpts& collate = metadataFrom->GetIndexCollateOpts(qe.IndexNo());
 						const auto inserted = Emplace<QueryEntry>(
 							position, OpAnd, fieldName, CondGt,
 							VariantArray{*std::min_element(qe.Values().begin(), qe.Values().end(), Variant::Less{collate})}, insertedFrom);
@@ -1203,10 +1129,10 @@ size_t QueryEntries::insertConditionsFromOnCondition(size_t position, const std:
 					case CondEq:
 					case CondSet:
 					case CondAllSet: {
-						if (!qe.IsFieldIndexed() || !indexesFrom) {	 // TODO relax compare for not indexed after !1438 merge
+						if (!qe.IsFieldIndexed() || !metadataFrom) {  // TODO relax compare for not indexed after !1438 merge
 							break;
 						}
-						const CollateOpts& collate = (*indexesFrom)[qe.IndexNo()]->Opts().collateOpts_;
+						const CollateOpts& collate = metadataFrom->GetIndexCollateOpts(qe.IndexNo());
 						const auto inserted = Emplace<QueryEntry>(
 							position, OpAnd, fieldName, CondGe,
 							VariantArray{*std::min_element(qe.Values().begin(), qe.Values().end(), Variant::Less{collate})}, insertedFrom);
@@ -1284,7 +1210,7 @@ std::string QueryJoinEntry::DumpCondition(const JS& joinItemsProcessor, bool nee
 	if (needOp) {
 		ser << ' ' << op_ << ' ';
 	}
-	ser << q.RightNsName() << '.' << RightFieldName() << ' ' << joins::InvertJoinCondition(condition_) << ' ' << LeftFieldName();
+	ser << q.RightNsName() << '.' << RightFieldName() << ' ' << InvertCondition(condition_) << ' ' << LeftFieldName();
 	return std::string{ser.Slice()};
 }
 template std::string QueryJoinEntry::DumpCondition(const joins::ItemsProcessor&, bool) const;
@@ -1305,32 +1231,80 @@ void QueryEntries::dumpEqualPositions(size_t level, WrSerializer& ser, const Equ
 	}
 }
 
+void SubQueryEntry::verify() const {
+	if (subqueryType_ == SubQueryType::Left) {
+		VerifyQueryEntryValues(condition_, values_);
+		return;
+	}
+	switch (condition_) {
+		case CondEq:
+		case CondSet:
+		case CondAllSet:
+		case CondLt:
+		case CondLe:
+		case CondGt:
+		case CondGe:
+		case CondRange:
+			break;
+		case CondAny:
+		case CondEmpty:
+		case CondLike:
+		case CondDWithin:
+		case CondKnn:
+			[[unlikely]] throw Error(errParams, "Condition {} is not supported with value on the left side",
+									 CondTypeToStrShort(condition_));
+	}
+}
+
+bool SubQueryEntry::ApplySubqueryValues(const VariantArray& subqueryValues) const {
+	if (subqueryType_ == SubQueryType::Left) {
+		return QueryEntries::CheckIfSatisfyCondition(subqueryValues, condition_, values_);
+	}
+	VerifyQueryEntryValues(condition_, subqueryValues);
+	return !subqueryValues.empty() && QueryEntries::CheckIfSatisfyCondition(values_, condition_, subqueryValues);
+}
+
 std::string SubQueryEntry::Dump(const std::vector<Query>& subQueries) const {
 	std::stringstream ss;
-	ss << '(' << subQueries.at(QueryIndex()).GetSQL() << ") " << Condition() << ' ';
-	if (Values().size() > 1) {
-		ss << '[';
-	}
-	for (size_t i = 0, s = Values().size(); i != s; ++i) {
-		if (i != 0) {
-			ss << ',';
+	const auto dumpValues = [&] {
+		if (Values().size() > 1) {
+			ss << '[';
 		}
-		ss << '\'' << Values()[i].As<std::string>() << '\'';
-	}
-	if (Values().size() > 1) {
-		ss << ']';
+		for (size_t i = 0, s = Values().size(); i != s; ++i) {
+			if (i != 0) {
+				ss << ',';
+			}
+			ss << '\'' << Values()[i].As<std::string>() << '\'';
+		}
+		if (Values().size() > 1) {
+			ss << ']';
+		}
+	};
+	if (subqueryType_ == SubQueryType::Left) {
+		ss << '(' << subQueries.at(QueryIndex()).GetSQL() << ") " << Condition() << ' ';
+		dumpValues();
+	} else {
+		dumpValues();
+		ss << ' ' << Condition() << " (" << subQueries.at(QueryIndex()).GetSQL() << ')';
 	}
 	return ss.str();
 }
 
 std::string SubQueryFieldEntry::Dump(const std::vector<Query>& subQueries) const {
 	std::stringstream ss;
-	ss << FieldName() << ' ' << Condition() << " (" << subQueries.at(QueryIndex()).GetSQL() << ')';
+	if (subqueryType_ == SubQueryType::Left) {
+		ss << '(' << subQueries.at(QueryIndex()).GetSQL() << ") " << Condition() << ' ' << FieldName();
+	} else {
+		ss << FieldName() << ' ' << Condition() << " (" << subQueries.at(QueryIndex()).GetSQL() << ')';
+	}
 	return ss.str();
 }
 
 void SubQueryFieldEntry::verify() const {
-	checkSubqueryCondition(condition_);
+	rejectUnsupportedSubqueryCondition(condition_, SubqueryConditionKind::Field);
+	if (subqueryType_ == SubQueryType::Left && condition_ != CondAllSet) [[unlikely]] {
+		throwUnsupportedLeftSubqueryCondition(condition_, "field");
+	}
 	if (field_ == kLsnIndexName) [[unlikely]] {
 		throw Error{errQueryExec, "WAL conditions are not supported with subquery"};
 	}
@@ -1350,6 +1324,7 @@ void QueryEntries::dump(size_t level, const_iterator begin, const_iterator end, 
 			[&ser, subQueries](const SubQueryEntry& sqe) { ser << sqe.Dump(subQueries); },
 			[&ser, subQueries](const SubQueryFieldEntry& sqe) { ser << sqe.Dump(subQueries); },
 			[&ser, subQueries](const SubQueryFunctionEntry& sqe) { ser << sqe.Dump(subQueries); },
+			[&ser, subQueries](const SubQueryArithmeticEntry& sqe) { ser << sqe.Dump(subQueries); },
 			[&](const QueryEntriesBracket& b) {
 				ser << "(\n";
 				dump(level + 1, it.cbegin(), it.cend(), joinItemsProcessors, subQueries, ser);
@@ -1403,6 +1378,25 @@ void KnnQueryEntry::ToDsl(JsonBuilder& builder) const {
 
 	auto params = builder.Object("params"sv);
 	params_.ToDsl(params);
+}
+
+void UpdateEntry::parseExpression() {
+	using namespace std::string_view_literals;
+	std::string_view expression;
+	if (!values_.empty()) {
+		const Variant& value = values_.front();
+		if (!value.Type().Is<KeyValueType::String>()) [[unlikely]] {
+			throw Error(errParams, "Expression for field '{}' must be a string, but got '{}'", column_, value.Type().Name());
+		}
+		expression = static_cast<std::string_view>(value);
+	}
+	Tokenizer tokenizer{expression};
+	if (tokenizer.NextToken().Text() == "skip_embedding"sv && tokenizer.NextToken().Text() == "("sv &&
+		tokenizer.NextToken().Text() == ")"sv && tokenizer.NextToken().Type() == TokenEnd) {
+		skipEmbedding_ = true;
+		return;
+	}
+	expression_ = std::make_shared<const ExpressionAst>(ExpressionAst::Parse(expression, false));
 }
 
 }  // namespace reindexer

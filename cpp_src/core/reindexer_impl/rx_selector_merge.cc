@@ -1,7 +1,9 @@
 #include <algorithm>
 #include <memory>
 #include <optional>
+#include <tuple>
 #include "core/keyvalue/variant.h"
+#include "core/namespace/namespace_metadata_view.h"
 #include "core/nsselecter/joins/iterators.h"
 #include "core/nsselecter/joins/results.h"
 #include "core/sorting/sortexpression.h"
@@ -131,15 +133,14 @@ std::optional<double> RxSelector::sumMergedField(const ItemRefVector& items, std
 		Resolved& slot = resolved[item.Nsid()];
 		const NamespaceImpl& ns = *namespaces[item.Nsid()];
 		if (!ready[item.Nsid()]) {
-			int idx = IndexValueType::NotSet;
-			if (ns.tryGetIndexByNameOrJsonPath(field, idx)) {
-				const Index& index = *ns.indexes()[idx];
+			if (const auto idx = ns.tryGetIndexByNameOrJsonPath(field)) {
+				const Index& index = *ns.indexes()[*idx];
 				if (index.Opts().IsSparse()) {
 					assertrx_throw(index.Fields().getTagsPathsLength() == 1);
 					slot.byJson = true;
 					slot.path = index.Fields().getTagsPath(0);
 				} else {
-					slot.index = idx;
+					slot.index = *idx;
 				}
 			} else {
 				slot.byJson = true;
@@ -214,25 +215,51 @@ void RxSelector::adjustAggregationsAfterDedup(LocalQueryResults& result, std::sp
 	}
 }
 
-h_vector<VariantArray, 1> RxSelector::mergedFieldValues(const NamespaceImpl& ns, int index, std::string_view column,
-														const PayloadValue& pv) {
+struct [[nodiscard]] RxSelector::MergedFieldMetadata {
+	MergedFieldMetadata(const NamespaceMetadataView& metadata, int idx, std::string_view col)
+		: payloadType{metadata.GetPayloadType()}, tagsMatcher{metadata.GetTagsMatcher()}, index{idx}, column{col} {
+		if (index == IndexValueType::SetByJsonPath) {
+			return;
+		}
+		const auto indexMetadata = metadata.GetIndexMetadata(index);
+		fields = &indexMetadata.Fields();
+		keyType = indexMetadata.KeyType();
+		opts = &metadata.GetIndexCollateOpts(index);
+		isSparse = metadata.IsSparseIndex(index);
+		isComposite = index >= metadata.GetCompositeIndexesRange().begin;
+		if (isSparse) {
+			assertrx_throw(fields->getTagsPathsLength() > 0);
+		} else if (isComposite) {
+			assertrx_dbg(fields->getTagsPathsLength() == 0 || metadata.IsFulltextIndex(index));
+		}
+	}
+
+	const PayloadType& payloadType;
+	const TagsMatcher& tagsMatcher;
+	int index;
+	std::string_view column;
+	const FieldsSet* fields = nullptr;
+	const CollateOpts* opts = nullptr;
+	KeyValueType keyType = KeyValueType::Undefined{};
+	bool isSparse = false;
+	bool isComposite = false;
+};
+
+h_vector<VariantArray, 1> RxSelector::mergedFieldValues(const MergedFieldMetadata& metadata, const PayloadValue& pv) {
 	h_vector<VariantArray, 1> values;
-	ConstPayload cpl{ns.payloadType(), pv};
-	if (index == IndexValueType::SetByJsonPath) {
+	ConstPayload cpl{metadata.payloadType, pv};
+	if (metadata.index == IndexValueType::SetByJsonPath) {
 		values.emplace_back();
-		cpl.GetByJsonPath(column, ns.tagsMatcher(), values.back(), KeyValueType::Undefined{});
+		cpl.GetByJsonPath(metadata.column, metadata.tagsMatcher, values.back(), KeyValueType::Undefined{});
 		return values;
 	}
-	const auto& idx = *ns.indexes()[index];
-	if (idx.Opts().IsSparse()) {
-		const FieldsSet& fields = idx.Fields();
-		assertrx_throw(fields.getTagsPathsLength() > 0);
+	if (metadata.isSparse) {
 		values.emplace_back();
-		cpl.GetByJsonPath(fields.getTagsPath(0), values.back(), KeyValueType::Undefined{});
+		cpl.GetByJsonPath(metadata.fields->getTagsPath(0), values.back(), KeyValueType::Undefined{});
 		return values;
 	}
-	if (index >= ns.indexes().firstCompositePos()) {
-		const FieldsSet& fields = idx.Fields();
+	if (metadata.isComposite) {
+		const FieldsSet& fields = *metadata.fields;
 		unsigned jsonPathsIndex = 0;
 		values.reserve(fields.size());
 		for (size_t i = 0, size = fields.size(); i < size; ++i) {
@@ -241,29 +268,27 @@ h_vector<VariantArray, 1> RxSelector::mergedFieldValues(const NamespaceImpl& ns,
 			if (field != IndexValueType::SetByJsonPath) {
 				cpl.Get(field, values.back());
 			} else {
-				assertrx_dbg(IsFullText(idx.Type()));
 				cpl.GetByJsonPath(fields.getTagsPath(jsonPathsIndex++), values.back(), KeyValueType::Undefined{});
 			}
 		}
 		return values;
 	}
 	values.emplace_back();
-	cpl.Get(index, values.back());
+	cpl.Get(metadata.index, values.back());
 	return values;
 }
 
-void RxSelector::markMergedForced(MergedSortColumn& key, const NamespaceImpl& ns, int index, const PayloadValue& pv,
+void RxSelector::markMergedForced(MergedSortColumn& key, const MergedFieldMetadata& metadata, const PayloadValue& pv,
 								  const VariantArray& forcedSort) {
 	// Indexed values are converted to the index type, so the string "10" matches an integer 10.
 	// A composite key is converted with the index fields and compared as a whole.
-	if (index >= ns.indexes().firstCompositePos()) {
-		const Index& idx = *ns.indexes()[index];
-		const FieldsSet& fields = idx.Fields();
-		const PayloadType& payloadType{ns.payloadType()};
+	if (metadata.isComposite) {
+		const FieldsSet& fields = *metadata.fields;
+		const PayloadType& payloadType = metadata.payloadType;
 		ConstPayload item{payloadType, pv};
 		for (size_t pos = 0; pos < forcedSort.size(); ++pos) {
 			Variant value = forcedSort[pos];
-			std::ignore = value.convert(idx.KeyType(), &payloadType, &fields);
+			std::ignore = value.convert(metadata.keyType, &payloadType, &fields);
 			if (item.IsEQ(static_cast<const PayloadValue&>(value), fields)) {
 				key.inForced = true;
 				key.forcedPos = static_cast<ptrdiff_t>(pos);
@@ -275,12 +300,12 @@ void RxSelector::markMergedForced(MergedSortColumn& key, const NamespaceImpl& ns
 	if (key.values.size() != 1 || key.values[0].empty()) {
 		return;
 	}
-	if (index >= 0) {
-		const KeyValueType fieldType{ns.indexes()[index]->KeyType()};
+	if (metadata.index >= 0) {
+		const KeyValueType fieldType = metadata.keyType;
 		const Variant& storedValue = key.values[0][0];
 		Variant itemValue = storedValue;
 		// A sparse value is stored as JSON and is converted to the index type on read, same as the local forced sort.
-		if (index >= ns.indexes().firstSparsePos()) {
+		if (metadata.isSparse) {
 			std::optional<Variant> converted = storedValue.tryConvert(fieldType);
 			if (!converted) {
 				return;
@@ -365,9 +390,14 @@ bool RxSelector::mergedSortLess(std::span<const MergedSortColumn> lhs, std::span
 	return lhs[0].desc ? lhsNs > rhsNs : lhsNs < rhsNs;
 }
 
-void RxSelector::sortMergedItems(ItemRefVector& items, std::span<NamespaceImpl* const> namespaces,
+void RxSelector::sortMergedItems(ItemRefVector& items, std::span<NamespaceImpl* const> namespaces, std::span<const size_t> rowsPerNs,
 								 std::span<const SortExpressions> parsedSort, const SortingEntries& entries, const VariantArray& forcedSort,
 								 std::span<const joins::ItemsProcessors> joinProcs, const joins::Results& joined) {
+	struct [[nodiscard]] PreparedColumn {
+		std::optional<MergedFieldMetadata> field;
+		const joins::ItemsProcessor* joinProc = nullptr;
+		size_t joinIndex = 0;
+	};
 	const auto payloadOf = [](const NamespaceImpl& ns, const ItemRef& item) -> const PayloadValue& {
 		return item.ValueInitialized() ? item.Value() : ns.items_[item.Id()];
 	};
@@ -378,59 +408,76 @@ void RxSelector::sortMergedItems(ItemRefVector& items, std::span<NamespaceImpl* 
 	std::vector<MergedSortColumn> keys(count * columns);
 	const auto rowKeys = [&](size_t row) noexcept { return std::span<const MergedSortColumn>{keys.data() + row * columns, columns}; };
 	std::vector<uint16_t> nsids(count);
-	for (size_t row = 0; row < count; ++row) {
-		const ItemRef& item = items.GetItemRef(row);
-		const size_t nsIdx = item.Nsid();
-		nsids[row] = item.Nsid();
-		assertrx_throw(nsIdx < namespaces.size() && nsIdx < parsedSort.size());
+	assertrx_throw(rowsPerNs.size() == namespaces.size());
+	size_t row = 0;
+	// Select appends one contiguous block per namespace. Empty blocks may have no bound sort expressions.
+	for (size_t nsIdx = 0; nsIdx < namespaces.size(); ++nsIdx) {
+		if (rowsPerNs[nsIdx] == 0) {
+			continue;
+		}
+		assertrx_throw(nsIdx < parsedSort.size() && rowsPerNs[nsIdx] <= count - row);
+		const size_t end = row + rowsPerNs[nsIdx];
 		const NamespaceImpl& ns = *namespaces[nsIdx];
+		const auto metadata = ns.metadataView();
+		const PayloadType& payloadType = metadata.GetPayloadType();
+		const TagsMatcher& tagsMatcher = metadata.GetTagsMatcher();
+		const joins::NamespaceResults* jr = nsIdx < joined.size() ? &joined[nsIdx] : nullptr;
+		const auto procs =
+			nsIdx < joinProcs.size() ? std::span<const joins::ItemsProcessor>{joinProcs[nsIdx]} : std::span<const joins::ItemsProcessor>{};
 		const auto& exprs = parsedSort[nsIdx];
 		assertrx_throw(exprs.size() == entries.size());
-		const PayloadValue& pv = payloadOf(ns, item);
-		const RankT rank = items.IsRanked() ? items.GetItemRefRanked(row).Rank() : RankT{};
-		for (size_t col = 0; col < entries.size(); ++col) {
-			MergedSortColumn& key = keys[row * columns + col];
-			key.desc = *entries[col].desc;
-			const SortExpression& expr = exprs[col];
+		h_vector<PreparedColumn, 1> preparedColumns;
+		preparedColumns.reserve(columns);
+		for (const SortExpression& expr : exprs) {
+			auto& prepared = preparedColumns.emplace_back();
 			if (expr.ByField()) {
 				const auto& index = expr.Get<SortExprFuncs::Index>(0);
-				key.values = mergedFieldValues(ns, index.index, index.column, pv);
-				if (index.index != IndexValueType::SetByJsonPath) {
-					key.opts = &ns.indexes()[index.index]->Opts().collateOpts_;
-				}
-				if (col == 0 && useForced) {
-					markMergedForced(key, ns, index.index, pv, forcedSort);
-				}
+				prepared.field.emplace(metadata, index.index, index.column);
 			} else if (expr.ByJoinedField()) {
 				const auto& joinedIndex = expr.Get<SortExprFuncs::JoinedIndex>(0);
-				assertrx_throw(nsIdx < joinProcs.size() && nsIdx < joined.size());
-				const auto& proc = joinProcs[nsIdx][joinedIndex.nsIdx];
-				const NamespaceImpl& rightNs = *proc.RightNs();
-				const joins::ItemIterator jIt{&joined[nsIdx], item.Id()};
-				const auto jfIt = jIt.At(joinedIndex.nsIdx);
-				if (jfIt == jIt.End() || jfIt.ItemsCount() == 0) [[unlikely]] {
-					throw Error(errQueryExec, "Not found value joined from ns {}", proc.RightNsName());
+				assertrx_throw(jr && joinedIndex.nsIdx < procs.size());
+				prepared.joinProc = &procs[joinedIndex.nsIdx];
+				prepared.joinIndex = joinedIndex.nsIdx;
+				prepared.field.emplace(prepared.joinProc->RightNsMetadata(), joinedIndex.index, joinedIndex.column);
+			}
+		}
+		for (; row < end; ++row) {
+			const ItemRef& item = items.GetItemRef(row);
+			assertrx_dbg(item.Nsid() == nsIdx);
+			nsids[row] = item.Nsid();
+			const PayloadValue& pv = payloadOf(ns, item);
+			const RankT rank = items.IsRanked() ? items.GetItemRefRanked(row).Rank() : RankT{};
+			for (size_t col = 0; col < columns; ++col) {
+				MergedSortColumn& key = keys[row * columns + col];
+				key.desc = *entries[col].desc;
+				const PreparedColumn& prepared = preparedColumns[col];
+				if (prepared.field) {
+					const PayloadValue* fieldValue = &pv;
+					if (prepared.joinProc) {
+						const joins::ItemIterator jIt{jr, item.Id()};
+						const auto jfIt = jIt.At(prepared.joinIndex);
+						if (jfIt == jIt.End() || jfIt.ItemsCount() == 0) [[unlikely]] {
+							throw Error(errQueryExec, "Not found value joined from ns {}", prepared.joinProc->RightNsName());
+						}
+						if (jfIt.ItemsCount() > 1) [[unlikely]] {
+							throw Error(errQueryExec, "Found more than 1 value joined from ns {}", prepared.joinProc->RightNsName());
+						}
+						fieldValue = &jfIt[0].Value();
+					}
+					key.values = mergedFieldValues(*prepared.field, *fieldValue);
+					key.opts = prepared.field->opts;
+					if (col == 0 && useForced) {
+						markMergedForced(key, *prepared.field, *fieldValue, forcedSort);
+					}
+				} else {
+					key.isExpr = true;
+					ConstPayload cpl{payloadType, pv};
+					key.expr = exprs[col].Calculate(item.Id(), cpl, jr, procs, rank, tagsMatcher, 0);
 				}
-				if (jfIt.ItemsCount() > 1) [[unlikely]] {
-					throw Error(errQueryExec, "Found more than 1 value joined from ns {}", proc.RightNsName());
-				}
-				key.values = mergedFieldValues(rightNs, joinedIndex.index, joinedIndex.column, jfIt[0].Value());
-				if (joinedIndex.index != IndexValueType::SetByJsonPath) {
-					key.opts = &rightNs.indexes()[joinedIndex.index]->Opts().collateOpts_;
-				}
-				if (col == 0 && useForced) {
-					markMergedForced(key, rightNs, joinedIndex.index, jfIt[0].Value(), forcedSort);
-				}
-			} else {
-				key.isExpr = true;
-				ConstPayload cpl{ns.payloadType(), pv};
-				const joins::NamespaceResults* jr = nsIdx < joined.size() ? &joined[nsIdx] : nullptr;
-				const auto procs = nsIdx < joinProcs.size() ? std::span<const joins::ItemsProcessor>{joinProcs[nsIdx]}
-															: std::span<const joins::ItemsProcessor>{};
-				key.expr = expr.Calculate(item.Id(), cpl, jr, procs, rank, ns.tagsMatcher(), 0);
 			}
 		}
 	}
+	assertrx_throw(row == count);
 
 	std::vector<size_t> order(count);
 	for (size_t i = 0; i < count; ++i) {

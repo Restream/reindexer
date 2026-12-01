@@ -1,5 +1,6 @@
 #include "asyncstorage.h"
 #include "core/storage/storagefactory.h"
+#include "tools/catch_and_return.h"
 #include "tools/logger.h"
 
 namespace reindexer {
@@ -13,6 +14,14 @@ void AsyncStorage::Close() {
 	reset();
 }
 
+AsyncStorage::AsyncStorage(shared_ptr<datastorage::IDataStorage> storage) : storage_{std::move(storage)}, proxy_(*this) {
+	if (!storage_) {
+		throw Error(errParams, "Cannot adopt an empty storage");
+	}
+	curUpdatesChunck_ = createUpdatesCollection();
+	updateStatusCache();
+}
+
 AsyncStorage::AsyncStorage(const AsyncStorage& o, AsyncStorage::FullLock& storageLock) : isCopiedNsStorage_{true}, proxy_(*this) {
 	if (!storageLock.OwnsThis(o.flushMtx_)) {
 		throw Error(errLogic, "Storage must be locked during copying (flush mutex)");
@@ -20,6 +29,7 @@ AsyncStorage::AsyncStorage(const AsyncStorage& o, AsyncStorage::FullLock& storag
 	if (!storageLock.OwnsThis(o.storageMtx_)) {
 		throw Error(errLogic, "Storage must be locked during copying (updates mutex)");
 	}
+	pendingSysRecords_ = o.pendingSysRecords_;
 	storage_ = o.storage_;
 	path_ = o.path_;
 	withProxy_.store(o.withProxy_.load());
@@ -73,7 +83,8 @@ AsyncStorage::ConstCursor AsyncStorage::GetCursor(StorageOpts& opts) const {
 void AsyncStorage::Flush(const StorageFlushOpts& opts) {
 	// Flush must be performed in single thread
 	lock_guard flushLck(flushMtx_);
-	statusCache_.UpdatePart(bool(storage_.get()), path_);  // Actualize cache part. Just in case
+	// Ownership transfer (via InheritUpdatesFrom) can defer publishing the enabled flag until the next flush.
+	statusCache_.SetEnabled(bool(storage_.get()));
 	flush(opts);
 }
 
@@ -91,15 +102,10 @@ datastorage::StorageType AsyncStorage::GetType() const noexcept {
 }
 
 void AsyncStorage::InheritUpdatesFrom(AsyncStorage& src, AsyncStorage::FullLock& storageLock) {
-	if (!storageLock.OwnsThis(src.flushMtx_)) {
-		throw Error(errLogic, "Storage must be locked during updates inheritance (flush mutex)");
+	if (!storageLock.OwnsThis(src.flushMtx_) || !storageLock.OwnsThis(src.storageMtx_)) {
+		throw Error(errLogic, "Storage must be fully locked during updates inheritance");
 	}
-	if (!storageLock.OwnsThis(src.storageMtx_)) {
-		throw Error(errLogic, "Storage must be locked during updates inheritance (updates mutex)");
-	}
-
-	lock_guard lck(storageMtx_);
-
+	FullLock lck{flushMtx_, storageMtx_};
 	if (!isCopiedNsStorage_) {
 		throw Error(errLogic, "Updates inheritance is supposed to work with copied storages");
 	}
@@ -107,26 +113,127 @@ void AsyncStorage::InheritUpdatesFrom(AsyncStorage& src, AsyncStorage::FullLock&
 		if (src.storage_.get() != storage_.get()) {
 			throw Error(errLogic, "Unable to inherit storage updates from another underlying storage");
 		}
-		if (src.curUpdatesChunck_) {
-			totalUpdatesCount_.fetch_add(src.curUpdatesChunck_.updatesCount, std::memory_order_release);
-			src.totalUpdatesCount_.fetch_sub(src.curUpdatesChunck_.updatesCount, std::memory_order_release);
-			finishedUpdateChuncks_.push_front(std::move(src.curUpdatesChunck_));
+
+		// Allocate everything before the write or ownership transfer. A failure must leave src usable.
+		std::deque<UpdatesPtrT> inherited;
+		auto append = [&inherited](const UpdatesPtrT& updates) {
+			if (updates && updates.updatesCount) {
+				inherited.emplace_back(datastorage::UpdatesCollection::Ptr{updates}, updates.updatesCount);
+			}
+		};
+		for (const auto& updates : src.finishedUpdateChuncks_) {
+			append(updates);
 		}
-		while (src.finishedUpdateChuncks_.size()) {
-			auto& upd = src.finishedUpdateChuncks_.back();
-			totalUpdatesCount_.fetch_add(upd.updatesCount, std::memory_order_release);
-			src.totalUpdatesCount_.fetch_sub(upd.updatesCount, std::memory_order_release);
-			finishedUpdateChuncks_.push_front(std::move(upd));
-			src.finishedUpdateChuncks_.pop_back();
+		append(src.curUpdatesChunck_);
+		for (const auto& updates : finishedUpdateChuncks_) {
+			append(updates);
 		}
-		batchIdCounter_.store(src.batchIdCounter_, std::memory_order_release);
+		auto sysRecords = src.pendingSysRecords_;
+		for (const auto& [key, value] : pendingSysRecords_) {
+			sysRecords.insert_or_assign(key, value);
+		}
+		if (!sysRecords.empty()) {
+			src.writeSysRecords(sysRecords);
+		}
+
+		finishedUpdateChuncks_.swap(inherited);
+		totalUpdatesCount_.fetch_add(src.totalUpdatesCount_.load(std::memory_order_relaxed), std::memory_order_release);
+		batchIdCounter_.store(std::max(batchIdCounter_.load(), src.batchIdCounter_.load()), std::memory_order_release);
+		pendingSysRecords_.clear();
+		src.clearUpdates();
 		src.storage_.reset();
-		// Do not update lockfree status here to avoid status flickering on ns copying
+		// Do not update lockfree status here to avoid status flickering on ns copying.
 	}
 	isCopiedNsStorage_ = false;
 }
 
+void AsyncStorage::WriteSysRecords(std::span<const SysRecordUpdate> updates) {
+	lock_guard lck(storageMtx_);
+	stageSysRecords(updates);
+	if (!isCopiedNsStorage_) {
+		flushPendingSysRecords();
+	}
+}
+
+void AsyncStorage::WriteSysRecords(std::span<const SysRecordUpdate> updates, Error& deferredError) {
+	lock_guard lck(storageMtx_);
+	stageSysRecords(updates);
+	if (!isCopiedNsStorage_) {
+		try {
+			flushPendingSysRecords();
+		} catch (Error& err) {
+			if (deferredError.ok()) {
+				deferredError = std::move(err);
+			}
+		}
+	}
+}
+
+void AsyncStorage::stageSysRecords(std::span<const SysRecordUpdate> updates) {
+	if (!storage_) {
+		throw Error(errLogic, "Cannot write system records to a disabled storage");
+	}
+	// Updating a group must be exception-safe even if copying one of the keys/values fails.
+	auto pending = pendingSysRecords_;
+	for (const auto& update : updates) {
+		pending.insert_or_assign(std::string{update.key}, update.value ? std::optional<std::string>{*update.value} : std::nullopt);
+	}
+	pendingSysRecords_.swap(pending);
+}
+
+Error AsyncStorage::ReadSysRecord(std::string_view key, std::string& value) const noexcept {
+	try {
+		lock_guard lck(storageMtx_);
+		if (auto it = pendingSysRecords_.find(key); it != pendingSysRecords_.end()) {
+			if (!isCopiedNsStorage_) {
+				return lastFlushError_.ok() ? Error(errLogic, "System record is awaiting a durable write") : lastFlushError_;
+			}
+			if (!it->second) {
+				return Error(errNotFound, "System record was removed from async storage");
+			}
+			value = *it->second;
+			return Error();
+		}
+		if (!storage_) {
+			return Error(errLogic, "Cannot read system records from a disabled storage");
+		}
+		return storage_->Read(StorageOpts{}.FillCache(), key, value);
+	} CATCH_AND_RETURN
+}
+
+void AsyncStorage::writeSysRecords(const SysRecordUpdates& updates) {
+	if (updates.empty()) {
+		return;
+	}
+	if (!lastFlushError_.ok()) {
+		throw lastFlushError_;
+	}
+	std::unique_ptr<datastorage::UpdatesCollection> batch{storage_->GetUpdatesCollection()};
+	for (const auto& [key, value] : updates) {
+		if (value) {
+			batch->Put(key, *value);
+		} else {
+			batch->Remove(key);
+		}
+	}
+	try {
+		auto err = storage_->Write(StorageOpts{}.Sync(), *batch);
+		if (!err.ok()) {
+			throw err;
+		}
+	} catch (const Error& err) {
+		scheduleFilesReopen(Error{err});
+		throw;
+	}
+}
+
+void AsyncStorage::flushPendingSysRecords() {
+	writeSysRecords(pendingSysRecords_);
+	pendingSysRecords_.clear();
+}
+
 void AsyncStorage::clearUpdates() {
+	pendingSysRecords_.clear();
 	finishedUpdateChuncks_.clear();
 	curUpdatesChunck_.reset();
 	recycled_.clear();
@@ -143,16 +250,16 @@ void AsyncStorage::flush(const StorageFlushOpts& opts) {
 	}
 	UpdatesPtrT uptr;
 	try {
-		if (totalUpdatesCount_.load(std::memory_order_acquire)) {
-			unique_lock lck(storageMtx_, std::defer_lock);
-			if (!lastFlushError_.ok()) {
-				if (reopenTs_ > ClockT::now_coarse() && !opts.IsWithImmediateReopen()) {
-					throw lastFlushError_;
-				} else {
-					tryReopenStorage();
-				}
+		unique_lock lck(storageMtx_);
+		if (!lastFlushError_.ok()) {
+			if (reopenTs_ > ClockT::now_coarse() && !opts.IsWithImmediateReopen()) {
+				throw lastFlushError_;
 			}
-
+			tryReopenStorage();
+		}
+		// Persist pending system metadata before any item batch that may depend on it.
+		flushPendingSysRecords();
+		if (totalUpdatesCount_.load(std::memory_order_acquire)) {
 			auto flushChunk = [this, &lck](UpdatesPtrT&& uptr) RX_REQUIRES(storageMtx_) RX_NO_THREAD_SAFETY_ANALYSIS {
 				assertrx(lck.owns_lock());
 				lck.unlock();
@@ -180,10 +287,11 @@ void AsyncStorage::flush(const StorageFlushOpts& opts) {
 				lck.lock();
 				proxy_.Erase(uptr->Id());
 				recycleUpdatesCollection(std::move(uptr));
+				// System metadata may have failed while this batch was in flight. Stop before any further item batch.
+				flushPendingSysRecords();
 			};
 
 			// Flush finished chunks
-			lck.lock();
 			while (finishedUpdateChuncks_.size()) {
 				uptr = std::move(finishedUpdateChuncks_.front());
 				finishedUpdateChuncks_.pop_front();

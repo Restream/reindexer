@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 #include "core/cjson/sparse_index_data.h"
+#include "core/enums.h"
 #include "core/payload/fieldsset.h"
 #include "registry.h"
 
@@ -51,7 +52,12 @@ public:
 	const Index& At(int pos) const& noexcept;
 	const FieldsSet& FieldsAt(int pos) const& noexcept;
 	/** @brief The target position of a non-composite index with the given name. */
-	bool TryGetNonCompositeIndexPos(std::string_view name, int& pos) const noexcept;
+	std::optional<int> TryGetNonCompositeIndexPos(std::string_view name) const noexcept;
+	std::optional<int> TryGetIndexByName(std::string_view name) const noexcept;
+	std::optional<int> TryGetIndexByJsonPath(std::string_view jsonPath,
+											 EnableMultiJsonPath multi = EnableMultiJsonPath_False) const noexcept;
+	std::optional<int> TryGetIndexByNameOrJsonPath(std::string_view name,
+												   EnableMultiJsonPath multi = EnableMultiJsonPath_False) const noexcept;
 
 	auto GetPayloadType() const&& = delete;
 	auto GetTagsMatcher() const&& = delete;
@@ -101,6 +107,7 @@ private:
 	std::vector<Slot> slots_;
 	Registry::NamesMap names_;
 	std::vector<size_t> floatVectorsPositions_;
+	std::vector<int> conditionalIndexes_;
 	int sparseIndexesCount_{0};
 };
 

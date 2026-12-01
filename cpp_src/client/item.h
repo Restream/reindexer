@@ -45,7 +45,8 @@ public:
 	/// If Item is in *Unsafe Mode*, then Item will not store slice, but just keep pointer to data in slice,
 	/// application *MUST* hold slice until end of life of Item
 	/// @param slice - data slice with Json.
-	/// @param endp - pounter to end of parsed part of slice
+	/// @param endp - pointer to end of parsed part of slice; if non-null, trailing data is allowed.
+	/// If 'endp' is null, only whitespace and NUL bytes may follow the JSON object.
 	Error FromJSON(std::string_view slice, char** endp = nullptr, bool = false);
 	/// Build item from JSON<br>
 	/// If Item is in *Unsafe Mode*, then Item will not store slice, but just keep pointer to data in slice,

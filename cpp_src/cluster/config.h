@@ -1,7 +1,7 @@
 #pragma once
 
+#include <algorithm>
 #include <chrono>
-#include <optional>
 #include <span>
 #include "core/keyvalue/variant.h"
 #include "core/namespace/namespacenamesets.h"
@@ -24,6 +24,7 @@ class WrSerializer;
 constexpr char kAsyncReplicationCfgName[] = "async_replication";
 constexpr char kAsyncReplicationNodesCfgName[] = "nodes";
 constexpr char kAsyncReplicationDSNCfgName[] = "dsn";
+constexpr char kAsyncReplicationDSNsCfgName[] = "dsns";
 constexpr char kShardingCfgName[] = "sharding";
 constexpr char kShardingShardsCfgName[] = "shards";
 constexpr char kShardingDSNsCfgName[] = "dsns";
@@ -86,7 +87,6 @@ struct [[nodiscard]] ClusterNodeConfig {
 };
 
 struct AsyncReplConfigData;
-enum class [[nodiscard]] AsyncReplicationMode { Default, FromClusterLeader };
 enum class [[nodiscard]] MaskingDSN : bool { Disabled = false, Enabled = true };
 
 class [[nodiscard]] AsyncReplNodeConfig {
@@ -105,12 +105,11 @@ public:
 	using NamespaceList = intrusive_atomic_rc_wrapper<NamespaceListImpl>;
 
 	AsyncReplNodeConfig() = default;
-	AsyncReplNodeConfig(DSN dsn) : dsn_(std::move(dsn)) {}
+	AsyncReplNodeConfig(DSN dsn) : dsns_{std::move(dsn)} {}
 
-	int GetServerID() const noexcept { return -1; }
-	const DSN& GetRPCDsn() const& { return dsn_; }
-	auto GetRPCDsn() const&& = delete;
-	void SetRPCDsn(const DSN& dsn) { dsn_ = dsn; }
+	const std::vector<DSN>& GetDSNs() const& noexcept { return dsns_; }
+	auto GetDSNs() const&& = delete;
+	bool IsClusterTarget() const noexcept { return dsns_.size() > 1; }
 	void FromYAML(const YAML::Node& yaml);
 	void FromJSON(const gason::JsonNode& root);
 	void GetJSON(JsonBuilder& jb, MaskingDSN) const;
@@ -136,11 +135,13 @@ public:
 		}
 		return nss;
 	}
-	void SetReplicationMode(AsyncReplicationMode mode) noexcept { replicationMode_ = mode; }
-	const std::optional<AsyncReplicationMode>& GetReplicationMode() const noexcept { return replicationMode_; }
-
-	bool operator==(const AsyncReplNodeConfig& rdata) const noexcept(noexcept(dsn_ == rdata.dsn_)) {
-		return (dsn_ == rdata.dsn_) && nsListsAreEqual(rdata) && replicationModesAreEqual(rdata);
+	bool operator==(const AsyncReplNodeConfig& rdata) const noexcept(noexcept(dsns_ == rdata.dsns_)) {
+		return (dsns_ == rdata.dsns_) && nsListsAreEqual(rdata);
+	}
+	// The node without its own namespaces list replicates the config's one
+	bool HasSameReplication(const AsyncReplNodeConfig& rdata) const noexcept(noexcept(dsns_ == rdata.dsns_)) {
+		return (dsns_ == rdata.dsns_) &&
+			   (namespaces_ == rdata.namespaces_ || (namespaces_ && rdata.namespaces_ && *namespaces_ == *rdata.namespaces_));
 	}
 
 private:
@@ -148,14 +149,11 @@ private:
 		return (!hasOwnNsList_ && !rdata.hasOwnNsList_) || (!rdata.namespaces_ && !namespaces_) ||
 			   (hasOwnNsList_ && rdata.hasOwnNsList_ && rdata.namespaces_ && namespaces_ && *rdata.namespaces_ == *namespaces_);
 	}
-	bool replicationModesAreEqual(const AsyncReplNodeConfig& rdata) const noexcept {
-		return (!replicationMode_.has_value() && !rdata.replicationMode_.has_value()) || replicationMode_ == rdata.replicationMode_;
-	}
 
-	DSN dsn_;
+	// DSN of the target node or DSNs of all the nodes of the target RAFT cluster (at least kMinClusterSize)
+	std::vector<DSN> dsns_;
 	intrusive_ptr<NamespaceList> namespaces_;
 	bool hasOwnNsList_ = false;
-	std::optional<AsyncReplicationMode> replicationMode_;
 };
 
 constexpr size_t kDefaultClusterProxyConnCount = 8;
@@ -263,6 +261,17 @@ inline bool operator!=(const ShardingConfig& l, const ShardingConfig& r) { retur
 bool operator==(const ShardingConfig::Key&, const ShardingConfig::Key&);
 bool operator==(const ShardingConfig::Namespace&, const ShardingConfig::Namespace&);
 
+// Source ID of the distributed configs (sharding, async replication): timestamp (microseconds) with the generating node's server ID in
+// the high bits
+class [[nodiscard]] ConfigSourceId {
+public:
+	static int64_t Generate(int serverId, int64_t lastId);
+	static bool IsNewer(int64_t id, int64_t than) noexcept { return timestamp(id) > timestamp(than); }
+
+private:
+	static int64_t timestamp(int64_t id) noexcept { return id & ~ShardingConfig::serverIdMask; }
+};
+
 struct [[nodiscard]] AsyncReplConfigData {
 	using NamespaceList = AsyncReplNodeConfig::NamespaceList;
 	enum class [[nodiscard]] Role { None, Leader, Follower };
@@ -272,15 +281,14 @@ struct [[nodiscard]] AsyncReplConfigData {
 	Error FromJSON(std::string_view json);
 	Error FromJSON(const gason::JsonNode& v);
 	void GetJSON(JsonBuilder& jb, MaskingDSN) const;
+	// The config without the node's own role
+	std::string GetClusterPartJSON() const;
 	void GetYAML(WrSerializer& ser) const;
 	static Role Str2role(std::string_view role) noexcept;
 	static std::string Role2str(Role) noexcept;
-	static AsyncReplicationMode Str2mode(std::string_view mode);
-	static std::string Mode2str(AsyncReplicationMode) noexcept;
 
 	std::string appName = "rx_repl_leader";
 	Role role = Role::None;
-	AsyncReplicationMode mode = AsyncReplicationMode::Default;
 	int replThreadsCount = 4;
 	int parallelSyncsPerThreadCount = 2;
 	int onlineUpdatesTimeoutSec = 20;
@@ -298,17 +306,25 @@ struct [[nodiscard]] AsyncReplConfigData {
 	std::string selfReplToken;
 
 	bool operator==(const AsyncReplConfigData& rdata) const noexcept(noexcept(nodes == rdata.nodes)) {
-		return (role == rdata.role) && (mode == rdata.mode) && (replThreadsCount == rdata.replThreadsCount) &&
-			   (parallelSyncsPerThreadCount == rdata.parallelSyncsPerThreadCount) &&
+		return (role == rdata.role) && commonParamsAreEqual(rdata) && (nodes == rdata.nodes);
+	}
+	bool operator!=(const AsyncReplConfigData& rdata) const noexcept(noexcept(*this == rdata)) { return !operator==(rdata); }
+	bool HasSameClusterPart(const AsyncReplConfigData& rdata) const { return commonParamsAreEqual(rdata) && HasSameClusterNodes(rdata); }
+	bool HasSameClusterNodes(const AsyncReplConfigData& rdata) const {
+		return std::ranges::equal(nodes, rdata.nodes, [](const auto& l, const auto& r) { return l.HasSameReplication(r); });
+	}
+
+private:
+	bool commonParamsAreEqual(const AsyncReplConfigData& rdata) const {
+		return (replThreadsCount == rdata.replThreadsCount) && (parallelSyncsPerThreadCount == rdata.parallelSyncsPerThreadCount) &&
 			   (forceSyncOnLogicError == rdata.forceSyncOnLogicError) && (forceSyncOnWrongDataHash == rdata.forceSyncOnWrongDataHash) &&
 			   (retrySyncIntervalMSec == rdata.retrySyncIntervalMSec) && (onlineUpdatesTimeoutSec == rdata.onlineUpdatesTimeoutSec) &&
 			   (namespaces == rdata.namespaces || (namespaces && rdata.namespaces && *namespaces == *rdata.namespaces)) &&
 			   (enableCompression == rdata.enableCompression) && (appName == rdata.appName) &&
 			   (batchingRoutinesCount == rdata.batchingRoutinesCount) && (maxWALDepthOnForceSync == rdata.maxWALDepthOnForceSync) &&
 			   (syncTimeoutSec == rdata.syncTimeoutSec) && (onlineUpdatesDelayMSec == rdata.onlineUpdatesDelayMSec) &&
-			   (logLevel == rdata.logLevel) && (nodes == rdata.nodes) && (selfReplToken == rdata.selfReplToken);
+			   (logLevel == rdata.logLevel) && (selfReplToken == rdata.selfReplToken);
 	}
-	bool operator!=(const AsyncReplConfigData& rdata) const noexcept(noexcept(*this == rdata)) { return !operator==(rdata); }
 };
 
 }  // namespace cluster

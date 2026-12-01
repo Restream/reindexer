@@ -1,5 +1,7 @@
 #pragma once
 
+#include <optional>
+#include "core/index/indexing_condition.h"
 #include "core/itemimpl.h"
 #include "estl/condition_variable.h"
 #include "estl/mutex.h"
@@ -89,6 +91,7 @@ private:
 
 		ItemImpl impl;
 		PayloadValue preallocPl;  // Payload, which will be emplaced into namespace
+		std::optional<IndexingVerdicts> verdicts;
 	};
 	struct [[nodiscard]] ANNIndexInfo {
 		size_t field;
@@ -103,8 +106,9 @@ private:
 	void loadCachedANNIndexesFallback(const std::vector<unsigned>& indexes);
 	void clearIndexCache();
 	template <typename MutexT>
-	static void doInsertField(const NamespaceImpl::IndexesStorage& indexes, unsigned field, IdType id, Payload& pl, Payload& plNew,
-							  VariantArray& krefs, VariantArray& skrefs, MutexT& mtx, const ann_storage_cache::Reader* annCache);
+	static void doInsertField(const NamespaceImpl::IndexesStorage& indexes, unsigned field, IdType id, MatchesCondition matches,
+							  Payload& pl, Payload& plNew, VariantArray& krefs, VariantArray& skrefs, MutexT& mtx,
+							  const ann_storage_cache::Reader* annCache);
 
 	friend class IndexInserters;
 

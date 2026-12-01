@@ -46,6 +46,16 @@ protected:
 		return rt.reindexer->Select(q, qr);
 	}
 
+	template <typename Build>
+	static Error BuildError(Build&& build) {
+		try {
+			std::ignore = build();
+		} catch (const Error& err) {
+			return err;
+		}
+		return Error{};
+	}
+
 	const char* kFieldNameId = "id";
 	const char* kFieldNameAge = "age";
 	const char* kFieldNameYear = "year";

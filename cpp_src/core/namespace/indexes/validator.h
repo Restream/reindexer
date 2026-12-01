@@ -19,6 +19,7 @@ struct NamespaceCacheConfigData;
 namespace reindexer::ns_indexes {
 
 class Registry;
+class TargetState;
 
 /**
  * @brief Short-lived validator using the registry's public metadata and index access.
@@ -28,6 +29,11 @@ class Registry;
  */
 class [[nodiscard]] Validator {
 public:
+	enum class [[nodiscard]] Compatibility {
+		Strict,	 // Basic compatibility, including equality of indexing conditions.
+		ClientAdd
+	};
+
 	/**
 	 * @brief Borrowed settings and current item count for probing index construction and field conversion.
 	 *
@@ -49,10 +55,12 @@ public:
 	 * @param indexDef - requested index definition.
 	 * @param requireTtlUpdate - set to RequireTtlUpdate_True if both indexes are TTL indexes with different
 	 * expiration values; otherwise left unchanged. Expiration differences are ignored when checking compatibility.
+	 * @param compatibility - ClientAdd preserves an existing condition if the request omits it; replay uses Strict.
 	 * @return true if a compatible index exists, false if the index name is not found.
 	 * @throws Error if the existing definition cannot be retrieved or its settings are incompatible.
 	 */
-	bool CheckIfSameIndexExists(const IndexDef& indexDef, RequireTtlUpdate& requireTtlUpdate) const;
+	bool CheckIfSameIndexExists(const IndexDef& indexDef, RequireTtlUpdate& requireTtlUpdate,
+								Compatibility compatibility = Compatibility::Strict) const;
 	/**
 	 * @brief Checks whether an index change affects the primary key.
 	 * @param indexDef - requested index definition.
@@ -62,7 +70,9 @@ public:
 
 	/** @brief Verifies that the index can be dropped and returns its position in the registry. */
 	int VerifyDropIndex(const IndexDef& indexDef, size_t itemsCount) const;
+	void VerifyIndexingConditionIndexRemoval(const IndexDef& indexDef) const;
 	void VerifyCompositeIndex(const IndexDef& indexDef) const;
+	void VerifyCompositeIndexConditions(const TargetState& st) const;
 	void VerifyUpsertIndex(std::string_view action, const IndexDef& indexDef, size_t itemsCount) const;
 	void VerifyEmbeddingFields(const h_vector<std::string, 1>& fields, std::string_view fieldName, std::string_view action) const;
 	void VerifyUpsertEmbedder(std::string_view action, const IndexDef& indexDef) const;
@@ -82,6 +92,7 @@ public:
 	void VerifyUpdateIndex(const IndexDef& indexDef, TagsMatcher& tm, const UpdateContext& ctx) const;
 
 private:
+	void validateIndexingConditionForIndexDef(std::string_view action, const IndexDef& indexDef) const;
 	std::string_view nsName() const noexcept;
 
 	const Registry& registry_;

@@ -486,7 +486,7 @@ uint16_t simd_partition_fuzzy_with_bounds(
     // number of equal values to keep
     int64_t n_eq_1 = q - n_lt;
 
-    IFV printf("shrink: thresh=%d q=%ld n_eq_1=%ld\n", thresh, q, n_eq_1);
+    IFV printf("shrink: thresh=%d q=%ld n_eq_1=%lld\n", thresh, q, n_eq_1);
     if (n_eq_1 < 0) { // happens when > q elements are at lower bound
         assert(s0 + 1 == s1);
         q = q_min;
@@ -496,7 +496,7 @@ uint16_t simd_partition_fuzzy_with_bounds(
             thresh++;
         }
         n_eq_1 = q;
-        IFV printf("  override: thresh=%d n_eq_1=%ld\n", thresh, n_eq_1);
+        IFV printf("  override: thresh=%d n_eq_1=%lld\n", thresh, n_eq_1);
     } else {
         assert(n_eq_1 <= n_eq);
     }
@@ -667,7 +667,7 @@ uint16_t simd_partition_fuzzy_with_bounds_histogram(
         }
     }
 
-    IFV printf("end bissection: thresh=%d q=%ld n_eq=%ld\n", thresh, q, n_eq);
+    IFV printf("end bissection: thresh=%d q=%ld n_eq=%lld\n", thresh, q, n_eq);
 
     if (!C::is_max) {
         if (n_eq == 0) {
@@ -677,7 +677,7 @@ uint16_t simd_partition_fuzzy_with_bounds_histogram(
             n_eq = tot_eq - n_eq;
         }
         q = n - q;
-        IFV printf("revert due to CMin, q->%ld n_eq->%ld\n", q, n_eq);
+        IFV printf("revert due to CMin, q->%ld n_eq->%lld\n", q, n_eq);
     }
 
     size_t wp = simd_compress_array<C>(vals, ids, n, thresh, n_eq);

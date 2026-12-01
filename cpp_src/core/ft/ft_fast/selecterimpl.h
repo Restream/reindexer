@@ -136,6 +136,7 @@ void Selector<IdCont>::tryToCorrectKbLayout(TermVariants& termVariants, bool ena
 		if (!correctedPattern.empty() && correctedPattern != v.pattern) {
 			float kblayoutProc = v.proc * rankingCfg.KbLayoutCoeff();
 			newVariants.emplace_back(std::move(correctedPattern), kblayoutProc, v);
+			newVariants.back().canTransliterate = false;
 		}
 
 		v.RemovePossibleExtraTermSymbol(splitOptions_);
@@ -164,6 +165,7 @@ void Selector<IdCont>::addCorrectedWrongKbLayoutVariant(const FtDslTerm& term, T
 	correctedOpts.termLenBoost = term.WrongKbLayoutTermLenBoost();
 	newVariants.resize(0);
 	newVariants.emplace_back(std::move(correctedPattern), proc, correctedOpts);
+	newVariants.back().canTransliterate = false;
 	filterStopWordsAndAdd(termVariants, newVariants);
 }
 
@@ -255,10 +257,10 @@ void Selector<IdCont>::tryToCorrectTypos(TermVariants& termVariants) {
 		typosHandler.Process(v.pattern, v.proc, fixedVariants, holder_);
 
 		for (auto& [wId, proc] : fixedVariants) {
-			if (auto wfIt = wordsFound.find(wId); wfIt != wordsFound.end()) {
-				newVariants[wfIt->second].Unite(v, proc, stripWildcards);
+			const auto [it, inserted] = wordsFound.try_emplace(wId, newVariants.size());
+			if (!inserted) {
+				newVariants[it->second].Unite(v, proc, stripWildcards);
 			} else {
-				wordsFound[wId] = newVariants.size();
 				newVariants.emplace_back(std::u16string(holder_.GetWord(wId)), proc, v);
 				if (stripWildcards) {
 					newVariants.back().pref = false;
@@ -288,6 +290,9 @@ void Selector<IdCont>::transliterate(TermVariants& termVariants) {
 	__RX_VAR_FROM_POOL__(TranslitVariantsType, translitVariants)
 
 	for (const TermVariant& v : termVariants) {
+		if (!v.canTransliterate) {
+			continue;
+		}
 		translitVariants.resize(0);
 		holder_.translit_->Transliterate(v.pattern, translitVariants);
 		float translitProc = v.proc * rankingCfg.TranslitCoeff();
@@ -610,6 +615,7 @@ h_vector<size_t, 4> Selector<IdCont>::addSynonymsBySplittingTermVariants(TermVar
 
 		TermVariants firstPartVariants(opts);
 		firstPartVariants.emplace_back(std::u16string(firstSplitPart), (tv.proc / 2.0) * rankingCfg.SplitCoeff());
+		firstPartVariants.back().canTransliterate = tv.canTransliterate;
 		firstPartVariants.back().suff = false;
 		if (firstSplitPart.size() < kMinSplitVariantStemLen) {
 			firstPartVariants.back().stem = false;
@@ -628,6 +634,7 @@ h_vector<size_t, 4> Selector<IdCont>::addSynonymsBySplittingTermVariants(TermVar
 
 		TermVariants secondPartVariants(opts);
 		secondPartVariants.emplace_back(std::u16string(secondSplitPart), (tv.proc / 2.0) * rankingCfg.SplitCoeff());
+		secondPartVariants.back().canTransliterate = tv.canTransliterate;
 		secondPartVariants.back().pref = false;
 		if (secondSplitPart.size() < kMinSplitVariantStemLen) {
 			secondPartVariants.back().stem = false;
@@ -690,6 +697,7 @@ h_vector<size_t, 4> Selector<IdCont>::addSynonymsBySplittingTermVariants(TermVar
 }
 
 // FT variant pipeline per query term: kblayout → typos → split → translit → stem → synonyms.
+// Translit skips variants derived from layout correction.
 // Sets initial proc (FullMatch / ConcatProc) and builds TermResults for merger.
 // See fulltext_ranking.md#how-term-variants-are-scored
 template <typename IdCont>

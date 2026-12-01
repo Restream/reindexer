@@ -57,7 +57,7 @@ std::string JoinItems::randomString(const std::string& prefix) {
 		result += prefix + "_";
 	}
 	result += adjectives_.at(random<size_t>(0, adjectives_.size() - 1));
-	result += "_";
+	result += '_';
 	result += names_.at(random<size_t>(0, names_.size() - 1));
 	return result;
 }

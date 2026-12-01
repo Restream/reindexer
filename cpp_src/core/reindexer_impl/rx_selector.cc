@@ -1,4 +1,5 @@
 #include "rx_selector.h"
+#include "core/nsselecter/comparator/arithmetic_comparator.h"
 #include "core/nsselecter/joins/iterators.h"
 #include "core/nsselecter/joins/results.h"
 #include "core/nsselecter/nsselecter.h"
@@ -336,8 +337,8 @@ void RxSelector::DoSelect(ConstQueryImpl q, std::optional<Query>& queryCopy, Loc
 				for (auto& procs : mergeJoinItemsProcessors) {
 					joinProcs.emplace_back(std::move(procs));
 				}
-				sortMergedItems(itemRefVec, mergeNs, mergeParsedSort, query.GetSortingEntries(), query.ForcedSortOrder(), joinProcs,
-								result.Joined());
+				sortMergedItems(itemRefVec, mergeNs, mergeNsRows, mergeParsedSort, query.GetSortingEntries(), query.ForcedSortOrder(),
+								joinProcs, result.Joined());
 			} else {
 				switch (commonRankOrdering) {
 					case RankOrdering::Off:
@@ -462,9 +463,9 @@ bool RxSelector::selectSubQuery(ConstQueryImpl subQuery, ConstQueryImpl mainQuer
 	return sctx.matchedAtLeastOnce;
 }
 
-template <typename LockerT>
+template <typename LockerT, std::invocable<> MakeExplainFieldOrKeys>
 VariantArray RxSelector::selectSubQuery(ConstQueryImpl subQuery, ConstQueryImpl mainQuery, LockerT& locks, LocalQueryResults& qr,
-										FtFunctionsHolder& func, std::variant<std::string, size_t> fieldOrKeys,
+										FtFunctionsHolder& func, MakeExplainFieldOrKeys&& explainFieldOrKeys,
 										std::vector<SubQueryExplain>& explainsOut, const RdxContext& rdxCtx) {
 	NamespaceImpl::Ptr ns = locks.Get(subQuery.NsName());
 	assertrx_throw(ns);
@@ -483,24 +484,25 @@ VariantArray RxSelector::selectSubQuery(ConstQueryImpl subQuery, ConstQueryImpl 
 		assertrx_throw(!subQuery.SelectFilters().Fields().empty());
 		const std::string_view field = subQuery.SelectFilters().Fields()[0];
 		result.reserve(qr.Count());
-		if (int idxNo = -1; ns->tryGetIndexByNameOrJsonPath(field, idxNo) && !ns->indexes()[idxNo]->Opts().IsSparse()) {
-			if (idxNo < ns->indexes().firstCompositePos()) {
+		if (const auto idxNo = ns->tryGetIndexByNameOrJsonPath(field); idxNo && !ns->indexes()[*idxNo]->Opts().IsSparse()) {
+			if (*idxNo < ns->indexes().firstCompositePos()) {
 				for (const auto& it : qr) {
 					if (!it.Status().ok()) {
 						throw it.Status();
 					}
-					ConstPayload{ns->payloadType(), ns->items_[it.GetItemRef().Id()]}.Get(idxNo, buf);
+					ConstPayload{ns->payloadType(), ns->items_[it.GetItemRef().Id()]}.Get(*idxNo, buf);
 					for (Variant& v : buf) {
 						result.emplace_back(std::move(v));
 					}
 				}
 			} else {
-				const auto fields = ns->indexes()[idxNo]->Fields();
+				const auto& index = *ns->indexes()[*idxNo];
+				const auto& fields = index.Fields();
 				QueryField::CompositeTypesVecT fieldsTypes;
 #ifndef NDEBUG
-				const bool ftIdx = IsFullText(ns->indexes()[idxNo]->Type());
+				const bool ftIdx = IsFullText(index.Type());
 #endif
-				for (const auto f : ns->indexes()[idxNo]->Fields()) {
+				for (const auto f : fields) {
 					if (f == IndexValueType::SetByJsonPath) {
 						// not indexed fields allowed only in ft composite indexes
 						assertrx_throw(ftIdx);
@@ -519,7 +521,7 @@ VariantArray RxSelector::selectSubQuery(ConstQueryImpl subQuery, ConstQueryImpl 
 				}
 			}
 		} else {
-			if (idxNo < 0) {
+			if (!idxNo) {
 				switch (mainQuery.GetStrictMode()) {
 					case StrictModeIndexes:
 						throw Error(errStrictMode,
@@ -559,7 +561,7 @@ VariantArray RxSelector::selectSubQuery(ConstQueryImpl subQuery, ConstQueryImpl 
 	locks.Delete(ns);
 	if (subQuery.NeedExplain()) {
 		explainsOut.emplace_back(subQuery.NsName(), explain.GetJSON());
-		explainsOut.back().SetFieldOrKeys(std::move(fieldOrKeys));
+		explainsOut.back().SetFieldOrKeys(explainFieldOrKeys());
 	}
 	return result;
 }
@@ -570,6 +572,19 @@ void RxSelector::preselectSubQueries(QueryImpl mainQuery, std::vector<LocalQuery
 	if (mainQuery.NeedExplain() || mainQuery.DebugLevel() >= LogInfo) {
 		explains.reserve(explains.size() + mainQuery.SubQueries().size());
 	}
+	const auto preprocess = [&](size_t queryIndex, const auto& replaceEntry) {
+		try {
+			replaceEntry(Impl(mainQuery.SubQueries()[queryIndex]));
+		} catch (const std::exception& e) {
+			const Error err{e};
+			throw Error(err.code(), "Error during preprocessing of subquery '{}': {}", mainQuery.SubQueries()[queryIndex].GetSQL(),
+						err.what());
+		}
+	};
+	const auto selectValues = [&](ConstQueryImpl subQuery, const auto& explainFieldOrKeys) {
+		queryResultsHolder.resize(queryResultsHolder.size() + 1);
+		return selectSubQuery(subQuery, mainQuery, locks, queryResultsHolder.back(), func, explainFieldOrKeys, explains, ctx);
+	};
 	for (size_t i = 0; i < mainQuery.Entries().Size();) {
 		[[maybe_unused]] const size_t cur = i;
 		mainQuery.Entries().Visit(
@@ -577,53 +592,54 @@ void RxSelector::preselectSubQueries(QueryImpl mainQuery, std::vector<LocalQuery
 													 AlwaysFalse, KnnQueryEntry, MultiDistinctQueryEntry, QueryFunctionEntry,
 													 QueryArithmeticEntry> auto&) noexcept { ++i; },
 						  [&](const SubQueryEntry& sqe) {
-							  try {
+							  preprocess(sqe.QueryIndex(), [&](ConstQueryImpl subQuery) {
 								  const CondType cond = sqe.Condition();
+								  bool satisfied = false;
 								  if (cond == CondAny || cond == CondEmpty) {
-									  if (selectSubQuery(Impl(mainQuery.SubQueries()[sqe.QueryIndex()]), mainQuery, locks, func, explains,
-														 ctx) == (cond == CondAny)) {
-										  i += mainQuery.ReplaceQueryEntry<AlwaysTrue>(i);
-										  return;
-									  }
-									  i += mainQuery.ReplaceQueryEntry<AlwaysFalse>(i);
-									  return;
+									  satisfied = selectSubQuery(subQuery, mainQuery, locks, func, explains, ctx) == (cond == CondAny);
+								  } else {
+									  LocalQueryResults qr;
+									  const auto values = selectSubQuery(
+										  subQuery, mainQuery, locks, qr, func, [&] { return sqe.Values().size(); }, explains, ctx);
+									  satisfied = sqe.ApplySubqueryValues(values);
 								  }
-								  LocalQueryResults qr;
-								  const auto values = selectSubQuery(Impl(mainQuery.SubQueries()[sqe.QueryIndex()]), mainQuery, locks, qr,
-																	 func, sqe.Values().size(), explains, ctx);
-								  if (QueryEntries::CheckIfSatisfyCondition(values, sqe.Condition(), sqe.Values())) {
-									  i += mainQuery.ReplaceQueryEntry<AlwaysTrue>(i);
-									  return;
-								  }
-								  i += mainQuery.ReplaceQueryEntry<AlwaysFalse>(i);
-							  } catch (const Error& err) {
-								  throw Error(err.code(), "Error during preprocessing of subquery '" +
-															  mainQuery.SubQueries()[sqe.QueryIndex()].GetSQL() + "': " + err.what());
-							  }
+								  i += satisfied ? mainQuery.ReplaceQueryEntry<AlwaysTrue>(i) : mainQuery.ReplaceQueryEntry<AlwaysFalse>(i);
+							  });
 						  },
 						  [&](const SubQueryFieldEntry& sqe) {
-							  try {
-								  queryResultsHolder.resize(queryResultsHolder.size() + 1);
-								  i += mainQuery.ReplaceQueryEntry<QueryEntry>(
-									  i, sqe.FieldName(), sqe.Condition(),
-									  selectSubQuery(Impl(mainQuery.SubQueries()[sqe.QueryIndex()]), mainQuery, locks,
-													 queryResultsHolder.back(), func, sqe.FieldName(), explains, ctx));
-							  } catch (const Error& err) {
-								  throw Error(err.code(), "Error during preprocessing of subquery '" +
-															  mainQuery.SubQueries()[sqe.QueryIndex()].GetSQL() + "': " + err.what());
-							  }
+							  preprocess(sqe.QueryIndex(), [&](ConstQueryImpl subQuery) {
+								  auto values = selectValues(subQuery, [&] { return sqe.FieldName(); });
+								  if (sqe.GetSubqueryType() == SubQueryFieldEntry::SubQueryType::Left) {
+									  VerifyQueryEntryValues(sqe.Condition(), values);
+									  i += mainQuery.ReplaceQueryEntry<QueryArithmeticEntry>(i, std::move(values), sqe.Condition(),
+																							 std::string{sqe.FieldName()});
+								  } else {
+									  i += mainQuery.ReplaceQueryEntry<QueryEntry>(i, sqe.FieldName(), sqe.Condition(), std::move(values));
+								  }
+							  });
 						  },
 						  [&](const SubQueryFunctionEntry& sqe) {
-							  try {
-								  queryResultsHolder.resize(queryResultsHolder.size() + 1);
-								  i += mainQuery.ReplaceQueryEntry<QueryFunctionEntry>(
-									  i, sqe.FunctionVariant(), sqe.Condition(),
-									  selectSubQuery(Impl(mainQuery.SubQueries()[sqe.QueryIndex()]), mainQuery, locks,
-													 queryResultsHolder.back(), func, sqe.Function().ToString(), explains, ctx));
-							  } catch (const Error& err) {
-								  throw Error(err.code(), "Error during preprocessing of subquery '" +
-															  mainQuery.SubQueries()[sqe.QueryIndex()].GetSQL() + "': " + err.what());
-							  }
+							  preprocess(sqe.QueryIndex(), [&](ConstQueryImpl subQuery) {
+								  assertrx_throw(sqe.GetSubqueryType() == SubQueryFunctionEntry::SubQueryType::Right);
+								  auto values = selectValues(subQuery, [&] { return sqe.Function().ToString(); });
+								  sqe.ValidateSubqueryValues(values);
+								  i += mainQuery.ReplaceQueryEntry<QueryFunctionEntry>(i, sqe.FunctionVariant(), sqe.Condition(),
+																					   std::move(values));
+							  });
+						  },
+						  [&](const SubQueryArithmeticEntry& sqe) {
+							  preprocess(sqe.QueryIndex(), [&](ConstQueryImpl subQuery) {
+								  auto entry = sqe.ApplySubqueryValues(selectValues(subQuery, [&] { return sqe.Expression().Dump(); }));
+								  if (ArithmeticComparator::IsRowIndependent(entry)) {
+									  const auto ns = locks.Get(mainQuery.NsName());
+									  i += ArithmeticComparator::EvaluateRowIndependent(std::move(entry), *ns, ns->metadataView(),
+																						ns->tagsMatcher(), mainQuery.ExecutionNowNsec())
+											   ? mainQuery.ReplaceQueryEntry<AlwaysTrue>(i)
+											   : mainQuery.ReplaceQueryEntry<AlwaysFalse>(i);
+									  return;
+								  }
+								  i += mainQuery.ReplaceQueryEntry<QueryArithmeticEntry>(i, std::move(entry));
+							  });
 						  }});
 		assertrx_dbg(i > cur);
 	}

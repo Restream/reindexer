@@ -395,7 +395,7 @@ Error DBManager::createDefaultUsersYAML() noexcept {
 			"  # 2) data_write - user can write data to database\n"
 			"  # 3) db_admin - user can manage database: kRoleDataWrite + create & delete namespaces, modify indexes\n"
 			"  # 4) replication - same as db_admin but with restrictions on use in various protocols and "
-			"additional context checks for replication. This role should be used for the asynchronous and synchronous (RAFT-cluster) "
+			"additional context checks for replication. This role should be used for the asynchronous and synchronous (RAFT cluster) "
 			"replication instead of db_admin/owner\n"
 			"  # 5) sharding - same as db_admin but with restrictions on use in various protocols and additional "
 			"context checks for sharding. This role should be used for the sharding interconnections instead of db_admin/owner\n"

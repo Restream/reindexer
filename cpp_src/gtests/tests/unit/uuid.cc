@@ -157,7 +157,7 @@ static void fillItemThroughJson(reindexer::Item& item, int id, Values<T1, T2>& v
 		reindexer::JsonBuilder builder{ser};
 		builder.Put("id", id);
 		if (value.scalar) {
-			builder.Put("uuid", std::string{*value.scalar});
+			builder.Put("uuid", *value.scalar);
 		}
 		if (value.array) {
 			auto arr = builder.Array("uuid_a");

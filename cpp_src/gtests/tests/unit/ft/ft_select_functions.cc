@@ -112,11 +112,44 @@ TEST_P(FTSelectFunctionsApi, SnippetN) {
 	}
 
 	{
-		auto q = reindexer::Query("nm1").Where("ft1", CondEq, "three").AddFunction("ft1=snippet_n('<b>''n','</b>',5,5,pre_delim='{')");
+		auto q = reindexer::Query("nm1").Where("ft1", CondEq, "three").AddFunction("ft1=snippet_n('<b>' 'n','</b>',5,5,pre_delim='{')");
 		reindexer::QueryResults res;
 		reindexer::Error err = rt.reindexer->Select(q, res);
 		EXPECT_FALSE(err.ok());
 		EXPECT_STREQ(err.what(), "snippet_n: Unexpected token 'n'.");
+	}
+	{
+		auto q = reindexer::Query("nm1")
+					 .Select("ft1")
+					 .Where("ft1", CondEq, "three")
+					 .AddFunction("ft1=snippet_n('<b>''n','</b>',5,5,pre_delim='{')");
+		auto res = rt.Select(q);
+		ASSERT_EQ(res.Count(), 1);
+		reindexer::WrSerializer wrSer;
+		auto err = res.begin().GetJSON(wrSer, false);
+		EXPECT_TRUE(err.ok()) << err.what();
+		EXPECT_EQ(wrSer.Slice(), R"S({"ft1":"{ two <b>'nthree</b> gg <b>'nthree</b> empt {mpty <b>'nthree</b> "})S");
+	}
+	{
+		auto q = reindexer::Query("nm1")
+					 .Select("ft1")
+					 .Where("ft1", CondEq, "three")
+					 .AddFunction(R"S(ft1=snippet_n('(',')',5,5,pre_delim=',',post_delim='='))S");
+		auto res = rt.Select(q);
+		ASSERT_EQ(res.Count(), 1);
+		reindexer::WrSerializer wrSer;
+		auto err = res.begin().GetJSON(wrSer, false);
+		EXPECT_TRUE(err.ok()) << err.what();
+		EXPECT_EQ(wrSer.Slice(), R"S({"ft1":", two (three) gg (three) empt=,mpty (three)="})S");
+	}
+	{
+		auto q = reindexer::Query("nm1").Select("ft1").Where("ft1", CondEq, "three").AddFunction("ft1=highlight('(',')')");
+		auto res = rt.Select(q);
+		ASSERT_EQ(res.Count(), 1);
+		reindexer::WrSerializer wrSer;
+		auto err = res.begin().GetJSON(wrSer, false);
+		EXPECT_TRUE(err.ok()) << err.what();
+		EXPECT_EQ(wrSer.Slice(), R"S({"ft1":"one two (three) gg (three) empty empty empty empty (three)"})S");
 	}
 	{
 		auto q = reindexer::Query("nm1").Where("ft1", CondEq, "three").AddFunction("ft1=snippet_n('<b>'n,'</b>',5,5,pre_delim='{')");

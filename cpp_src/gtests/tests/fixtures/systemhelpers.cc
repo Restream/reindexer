@@ -75,6 +75,22 @@ Error EndProcess(pid_t PID) {
 	return errOK;
 }
 
+Error KillProcess(pid_t PID) noexcept {
+#ifdef __linux__
+	if (kill(PID, SIGKILL) != 0) {
+		return Error(errLogic, "kill({}) failed: errno={} ({})", PID, errno, strerror(errno));
+	}
+	int status = 0;
+	if (waitpid(PID, &status, 0) != PID) {
+		return Error(errLogic, "waitpid({}) failed: errno={} ({})", PID, errno, strerror(errno));
+	}
+#else
+	(void)PID;
+	assertrx(false);
+#endif
+	return errOK;
+}
+
 Error WaitEndProcess(pid_t PID) {
 #ifdef __linux__
 	int status = 0;

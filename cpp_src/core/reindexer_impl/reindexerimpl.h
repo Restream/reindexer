@@ -6,6 +6,7 @@
 #include <string>
 #include <thread>
 
+#include "asyncreplconfigmanager.h"
 #include "cluster/config.h"
 #include "core/dbconfig.h"
 #include "core/namespace/bgnamespacedeleter.h"
@@ -32,6 +33,7 @@ namespace reindexer {
 class ConstQueryImpl;
 
 struct ClusterControlRequestData;
+struct ClusterControlResponseData;
 class EmbeddersCache;
 struct SQLSuggestions;
 
@@ -92,7 +94,7 @@ public:
 	Error OpenNamespace(std::string_view nsName, const StorageOpts& opts = StorageOpts().Enabled().CreateIfMissing(),
 						const NsReplicationOpts& replOpts = NsReplicationOpts(), const RdxContext& ctx = RdxContext());
 	Error AddNamespace(const NamespaceDef& nsDef, std::optional<NsReplicationOpts> replOpts = NsReplicationOpts{},
-					   const RdxContext& ctx = RdxContext());
+					   const RdxContext& ctx = RdxContext()) noexcept;
 	Error CloseNamespace(std::string_view nsName, const RdxContext& ctx);
 	Error DropNamespace(std::string_view nsName, const RdxContext& ctx);
 	Error CreateTemporaryNamespace(std::string_view baseName, std::string& resultName, const StorageOpts& opts, lsn_t nsVersion,
@@ -141,7 +143,7 @@ public:
 	Error SuggestLeader(const cluster::NodeData& suggestion, cluster::NodeData& response) noexcept;
 	Error LeadersPing(const cluster::NodeData&) noexcept;
 	Error GetRaftInfo(bool allowTransitState, cluster::RaftInfo&, const RdxContext& ctx) noexcept;
-	Error ClusterControlRequest(const ClusterControlRequestData& request) noexcept;
+	Error ClusterControlRequest(const ClusterControlRequestData& request, ClusterControlResponseData& response) noexcept;
 	Error SetTagsMatcher(std::string_view nsName, TagsMatcher&& tm, const RdxContext& ctx);
 	void ShutdownCluster();
 
@@ -273,7 +275,7 @@ private:
 				return;
 			}
 
-			if (auto err = owner_.configProvider_.CheckAsyncReplicationToken(nsName, ctx.LeaderReplicationToken()); !err.ok()) {
+			if (auto err = owner_.checkReplicationToken(nsName, ctx); !err.ok()) {
 				throw Error(err.code(), "Modification operation cannot be performed for namespace '{}': {}", nsName, err.what());
 			}
 		}
@@ -284,6 +286,8 @@ private:
 		ReindexerImpl& owner_;
 	};
 
+	bool storageDirExists(std::string_view nsName) const;
+	void removeCreatedStorage(std::string_view nsName) noexcept;
 	Error addNamespace(const NamespaceDef& nsDef, std::optional<NsReplicationOpts> replOpts, bool* wasCreatedOut,
 					   const RdxContext& ctx) noexcept;
 	void getLeaderDsn(DSN& dsn, unsigned short serverId, const cluster::RaftInfo& info);
@@ -295,9 +299,16 @@ private:
 	void handleRebuildIVFIndexAction(const gason::JsonNode& action, const RdxContext& ctx);
 	void handleCreateEmbeddingsAction(const gason::JsonNode& action, const RdxContext& ctx);
 	void handleClearEmbeddersCacheAction(const gason::JsonNode& action);
+	// Async config items must be applied by AsyncReplConfigManager under its write lock
 	void updateToSystemNamespace(std::string_view nsName, Item&, const RdxContext& ctx);
+	// Notifies the namespaces and starts the configured replication. Is called under the async config write lock too, so it must not
+	// execute the actions: they may wait for the initial sync, which needs this lock
+	void completeConfigUpdate(const RdxContext& ctx);
 	void handleConfigAction(const gason::JsonNode& action, const std::vector<std::pair<std::string, Namespace::Ptr>>& namespaces,
 							const RdxContext& ctx);
+	void resetReplicationRole(std::string_view nsName, Namespace& ns, const RdxContext& ctx);
+	void setNsIsPrimary(std::string_view nsName, Namespace& ns, IsPrimary isPrimary, const RdxContext& ctx);
+	void setIsPrimaryFromClusterTargetReplication(std::string_view nsName, IsPrimary isPrimary, const RdxContext& ctx);
 	void updateConfigProvider(const gason::JsonNode& config, bool autoCorrect = false);
 	template <typename ConfigT>
 	void updateConfFile(const ConfigT& newConf, std::string_view filename);
@@ -329,12 +340,18 @@ private:
 	std::vector<std::string> getNamespacesNames(const RdxContext& ctx);
 	Error renameNamespace(std::string_view srcNsName, const std::string& dstNsName, bool fromReplication = false, bool skipResync = false,
 						  const RdxContext& ctx = RdxContext());
+	Error handleLeadershipLossOnRename(std::string_view srcNsName, const std::string& dstNsName, const Namespace::Ptr& srcNs,
+									   const Namespace::Ptr& dstNs, const RdxContext& ctx) noexcept;
 	bool isSystemNamespaceNameStrict(std::string_view name) noexcept;
 	Error readClusterConfigFile();
 	Error readShardingConfigFile();
 	void saveNewShardingConfigFile(const cluster::ShardingConfig& config) const;
-	void checkDBClusterRole(std::string_view nsName, lsn_t originLsn) const;
-	void setClusterOperationStatus(ClusterOperationStatus&& status, const RdxContext& ctx);
+	void checkDBClusterRole(std::string_view nsName, const RdxContext& ctx) const;
+	Error checkReplicationToken(std::string_view nsName, const RdxContext& ctx) const noexcept;
+	void setReplicatedNsClusterStatus(Namespace& ns, const RdxContext& ctx);
+	void setClusterOperationStatus(ClusterRoleStatus&& status, const RdxContext& ctx);
+	Error setClusterOperationStatus(std::string_view nsName, const ClusterOperationStatus& status, const RdxContext& ctx);
+	Error resetClusterOperationStatus(std::string_view nsName, int expectedLeaderId, const RdxContext& ctx);
 	std::string generateTemporaryNamespaceName(std::string_view baseName);
 	Error enableStorage(const std::string& storagePath);
 
@@ -368,6 +385,7 @@ private:
 	fast_hash_map<std::string, Namespace::Ptr, nocase_hash_str, nocase_equal_str, nocase_less_str> namespaces_;
 
 	StatsLocker statsLocker_;
+	AsyncReplConfigManager asyncReplConfig_;
 	std::string storagePath_;
 
 	BackgroundThread backgroundThread_;
@@ -378,7 +396,7 @@ private:
 
 	QueriesStatTracer queriesStatTracker_;
 	std::unique_ptr<cluster::ClusterManager> clusterManager_;
-	ClusterOperationStatus clusterStatus_;
+	ClusterRoleStatus clusterStatus_;
 	DBConfigProvider configProvider_;
 	atomic_unique_ptr<cluster::ClusterConfigData> clusterConfig_;
 	struct {
@@ -440,6 +458,7 @@ private:
 	friend class sharding::LocatorServiceAdapter;
 	friend class cluster::LeaderSyncThread;
 	friend class cluster::RoleSwitcher;
+	friend class AsyncReplConfigManager;
 };
 
 }  // namespace reindexer

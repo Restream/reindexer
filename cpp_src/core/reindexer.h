@@ -19,6 +19,7 @@ class SnapshotChunk;
 class Snapshot;
 struct SnapshotOpts;
 struct ClusterControlRequestData;
+struct ClusterControlResponseData;
 class IEventsObserver;		  // TODO: Make this class accessible to the external user #1714
 class EventSubscriberConfig;  // TODO: Make this class accessible to the external user #1714
 struct SQLSuggestions;
@@ -80,7 +81,8 @@ public:
 	/// @param replOpts - Namespace replication options (for replication purposes, should not be user elsewhere)
 	Error OpenNamespace(std::string_view nsName, const StorageOpts& opts = StorageOpts().Enabled().CreateIfMissing(),
 						const NsReplicationOpts& replOpts = NsReplicationOpts()) noexcept;
-	/// Create new namespace. Will fail, if namespace already exists
+	/// Create a new namespace. Fails if the namespace is already open or its storage already exists on disk.
+	/// Use OpenNamespace to open an existing namespace.
 	/// @param nsDef - NamespaceDef with namespace initial parameters
 	/// @param replOpts - Namespace replication options (for replication purposes, should not be user elsewhere)
 	Error AddNamespace(const NamespaceDef& nsDef, const NsReplicationOpts& replOpts = NsReplicationOpts()) noexcept;
@@ -229,7 +231,7 @@ public:
 	Error GetMeta(std::string_view nsName, const std::string& key, std::vector<ShardedMeta>& data) noexcept;
 	/// Put metadata to storage by key
 	/// @param nsName - Name of namespace
-	/// @param key - string with meta key
+	/// @param key - string with meta key. Keys of the system namespaces with prefix '_CONFIG_SOURCE_' are reserved
 	/// @param data - string with metadata
 	Error PutMeta(std::string_view nsName, const std::string& key, std::string_view data) noexcept;
 	/// Get list of all metadata keys
@@ -286,7 +288,8 @@ public:
 	Error GetRaftInfo(cluster::RaftInfo& info) noexcept;
 	/// Execute cluster control request
 	/// @param request - control params
-	Error ClusterControlRequest(const ClusterControlRequestData& request) noexcept;
+	/// @param response - control response
+	Error ClusterControlRequest(const ClusterControlRequestData& request, ClusterControlResponseData& response) noexcept;
 	/// Set tags matcher for replica namespace. Current tagsmatcher and new tagsmatcher have to have the same state tokens.
 	/// This request is for replicator only.
 	/// @param nsName - Name of namespace
@@ -337,9 +340,11 @@ public:
 	/// @param distributed - 'true' means, that we are executing distributed sharding query part
 	/// @param replToken - replication token of current node
 	/// @param needMaskingDSN - flag for masking user credentials in DSNs when requesting config data
+	/// @param replicationSender - sender of the replicated request (set for the client's connection)
 	Reindexer WithContextParams(milliseconds timeout, lsn_t lsn, int emitterServerId, int shardId, bool distributed, key_string replToken,
-								NeedMaskingDSN needMaskingDSN) const {
-		return {impl_, ctx_.WithContextParams(timeout, lsn, emitterServerId, shardId, distributed, std::move(replToken), needMaskingDSN)};
+								NeedMaskingDSN needMaskingDSN, ReplicationSender replicationSender = {}) const {
+		return {impl_, ctx_.WithContextParams(timeout, lsn, emitterServerId, shardId, distributed, std::move(replToken), needMaskingDSN,
+											  replicationSender)};
 	}
 	/// Allows to set multiple context params at once
 	/// @param timeout - Execution timeout
@@ -352,10 +357,12 @@ public:
 	/// @param activityTracer - name of activity tracer
 	/// @param user - user identifying information
 	/// @param connectionId - unique identifier for the connection
+	/// @param replicationSender - sender of the replicated request (set for the client's connection)
 	Reindexer WithContextParams(milliseconds timeout, lsn_t lsn, int emitterServerId, int shardId, bool distributed, key_string replToken,
-								NeedMaskingDSN needMaskingDSN, std::string_view activityTracer, std::string user, int connectionId) const {
+								NeedMaskingDSN needMaskingDSN, std::string_view activityTracer, std::string user, int connectionId,
+								ReplicationSender replicationSender = {}) const {
 		return {impl_, ctx_.WithContextParams(timeout, lsn, emitterServerId, shardId, distributed, std::move(replToken), needMaskingDSN,
-											  activityTracer, std::move(user), connectionId)};
+											  activityTracer, std::move(user), connectionId, replicationSender)};
 	}
 	/// Allows to set multiple context params at once
 	/// @param timeout - Execution timeout

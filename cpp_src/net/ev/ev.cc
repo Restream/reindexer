@@ -1,6 +1,7 @@
 #include "ev.h"
 #include <stdio.h>
 #include <string.h>
+#include <algorithm>
 #include <sstream>
 #include "coroutine/coroutine.h"
 #include "debug/backtrace.h"
@@ -472,10 +473,10 @@ int loop_wsa_backend::capacity() { return WSA_MAXIMUM_WAIT_EVENTS - 2; }
 
 #endif
 
-static std::atomic<int> signalsMask;
+static std::atomic<unsigned> signalsMask;
 
 static void net_ev_sighandler(int signum) {
-	signalsMask |= (1 << signum);
+	signalsMask |= (1u << signum);
 #ifdef _WIN32
 	SetEvent(gSigEvent);
 #endif
@@ -561,15 +562,20 @@ void dynamic_loop::run() {
 		if (tv != 0 && coroutine::has_deferred_resumes()) {
 			tv = 0;
 		}
+		// On POSIX the signal handler only sets a bit: a signal caught outside of runonce() (e.g. before the loop has started)
+		// does not interrupt the wait. Do not block while one is pending, otherwise it waits for the next I/O event or timer.
+		if (tv != 0 && !sigs_.empty() && signalsMask.load(std::memory_order_relaxed)) {
+			tv = 0;
+		}
 		int ret = backend_.runonce(tv);
 
 		if (sigs_.size()) {
-			int pendingSignalsMask = signalsMask.exchange(0);
+			unsigned pendingSignalsMask = signalsMask.exchange(0);
 			if (pendingSignalsMask) {
 				for (auto sig : sigs_) {
-					if ((1 << (sig->signum_)) & pendingSignalsMask) {
+					if ((1u << (sig->signum_)) & pendingSignalsMask) {
 						sig->callback();
-						pendingSignalsMask &= ~(1 << (sig->signum_));
+						pendingSignalsMask &= ~(1u << (sig->signum_));
 					}
 				}
 			}

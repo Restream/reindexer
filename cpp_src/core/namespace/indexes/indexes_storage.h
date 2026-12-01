@@ -41,12 +41,15 @@ public:
 		return sparseIndexesCount_ ? std::span(&(*this)[firstSparsePos()], sparseIndexesCount_) : std::span<std::unique_ptr<Index>>{};
 	}
 
+	std::span<const int> ConditionalIndexes() const noexcept { return conditionalIndexes_; }
+
 private:
 	friend class Registry;
 	friend class TransactionDDL;
 
 	const Metadata& md_;
 	int sparseIndexesCount_{0};
+	std::vector<int> conditionalIndexes_;
 };
 
 }  // namespace reindexer::ns_indexes

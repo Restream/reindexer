@@ -536,7 +536,7 @@ private:
 			rebalanceAddNewPartImpl(partIdx);
 			return true;
 		} else if (removesCounter_ > kNumRemovesToJoinMinParts && parts_[partIdx]->size() < kMinPartSize && partsUsed_ > 1) [[unlikely]] {
-			rebalanceJoinPartsImpl(partIdx);
+			return rebalanceJoinPartsImpl(partIdx);
 		}
 		return false;
 	}
@@ -546,7 +546,7 @@ private:
 		rebalanceParts(partIdx, partsUsed_ - 1);
 	}
 
-	RX_NO_INLINE void rebalanceJoinPartsImpl(size_t partIdx) {
+	RX_NO_INLINE bool rebalanceJoinPartsImpl(size_t partIdx) {
 		removesCounter_ = 0;
 		size_t smallest = partIdx != 0 ? 0 : 1;
 		for (size_t i = 0; i < partsUsed_; ++i) {
@@ -557,7 +557,9 @@ private:
 
 		if (parts_[partIdx]->size() + parts_[smallest]->size() <= kCriticalPartSize / 2) {
 			joinParts(partIdx, smallest);
+			return true;
 		}
+		return false;
 	}
 
 	Hash h_;

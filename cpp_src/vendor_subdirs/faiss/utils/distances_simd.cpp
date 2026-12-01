@@ -254,8 +254,7 @@ static NormL2SqrPtrT initNormL2SqrSIMD() {
 }
 
 NormL2SqrPtrT fvec_norm_L2sqr_ptr = initNormL2SqrSIMD();
-}
-
+} // namespace distance_impl
 
 /// Special version of inner product that computes 4 distances
 /// between x and yi
@@ -1104,7 +1103,7 @@ void fvec_L2sqr_ny_transposed(
 #ifdef __AVX2__
 
 size_t fvec_L2sqr_ny_nearest_D2(
-        float* distances_tmp_buffer,
+        float* /*distances_tmp_buffer*/,
         const float* x,
         const float* y,
         size_t ny) {
@@ -1214,7 +1213,7 @@ size_t fvec_L2sqr_ny_nearest_D2(
 }
 
 size_t fvec_L2sqr_ny_nearest_D4(
-        float* distances_tmp_buffer,
+        float* /*distances_tmp_buffer*/,
         const float* x,
         const float* y,
         size_t ny) {
@@ -1328,7 +1327,7 @@ size_t fvec_L2sqr_ny_nearest_D4(
 }
 
 size_t fvec_L2sqr_ny_nearest_D8(
-        float* distances_tmp_buffer,
+        float* /*distances_tmp_buffer*/,
         const float* x,
         const float* y,
         size_t ny) {
@@ -1515,7 +1514,7 @@ size_t fvec_L2sqr_ny_nearest(
 #ifdef __AVX2__
 template <size_t DIM>
 size_t fvec_L2sqr_ny_nearest_y_transposed_D(
-        float* distances_tmp_buffer,
+        float* /*distances_tmp_buffer*/,
         const float* x,
         const float* y,
         const float* y_sqlen,
@@ -1975,7 +1974,8 @@ void fvec_madd(size_t n, const float* a, float bf, const float* b, float* c) {
 #ifdef __AVX2__
     fvec_madd_avx2(n, a, bf, b, c);
 #else
-    if ((n & 3) == 0 && ((((uintptr_t)a) | ((uintptr_t)b) | ((uintptr_t)c)) & 15) == 0)
+    if ((n & 3) == 0 &&
+        ((((uintptr_t)a) | ((uintptr_t)b) | ((uintptr_t)c)) & 15) == 0)
         fvec_madd_sse(n, a, bf, b, c);
     else
         fvec_madd_ref(n, a, bf, b, c);
@@ -2086,7 +2086,8 @@ int fvec_madd_and_argmin(
         float bf,
         const float* b,
         float* c) {
-    if ((n & 3) == 0 && ((((uintptr_t)a) | ((uintptr_t)b) | ((uintptr_t)c)) & 15) == 0)
+    if ((n & 3) == 0 &&
+        ((((uintptr_t)a) | ((uintptr_t)b) | ((uintptr_t)c)) & 15) == 0)
         return fvec_madd_and_argmin_sse(n, a, bf, b, c);
     else
         return fvec_madd_and_argmin_ref(n, a, bf, b, c);

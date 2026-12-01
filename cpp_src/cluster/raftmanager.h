@@ -1,5 +1,7 @@
 #pragma once
 
+#include <optional>
+#include <variant>
 #include <vector>
 #include "client/raftclient.h"
 #include "cluster/config.h"
@@ -7,6 +9,7 @@
 #include "cluster/stats/relicationstatscollector.h"
 #include "estl/mutex.h"
 #include "estl/thread_annotation_attributes.h"
+
 namespace reindexer {
 
 struct ReplicationConfigData;
@@ -35,7 +38,7 @@ public:
 	}
 	void LeadersPing(const cluster::NodeData& leader) { voting_.LeadersPing(leader, serverId_); }
 	Error SendDesiredLeaderId(int nextLeaderId) noexcept;
-	// true = demoted Leader→Candidate; caller publishes Candidate, then AwaitPingRoutines.
+	// Returns true on demotion. The caller must publish Candidate before AwaitPingRoutines().
 	bool SetDesiredLeaderId(int desiredLeaderId);
 	void AwaitPingRoutines() { pingWg_.wait(); }
 	void ClearDesiredLeaderId() noexcept { voting_.ClearDesiredLeaderId(); }
@@ -85,11 +88,25 @@ private:
 
 	class [[nodiscard]] VotingManager {
 	public:
+		struct [[nodiscard]] Started {
+			int32_t term;
+			RaftInfo::Role oldRole;
+			bool isDesiredLeader;
+		};
+		struct [[nodiscard]] WaitElectionLease {
+			int candidateId;
+			ClockT::time_point expiry;
+		};
+		struct [[nodiscard]] WaitDesiredLeader {
+			int leaderId;
+		};
+		using ElectionStart = std::variant<Started, WaitElectionLease, WaitDesiredLeader>;
+
 		VotingManager(const Logger& log) noexcept : log_{log} {}
 
 		bool TryToSetLeaderRoleInTerm(int32_t term, int thisServerId) noexcept RX_REQUIRES(!mtx_);
 		void SetFollowerRole() noexcept RX_REQUIRES(!mtx_);
-		std::pair<int32_t, RaftInfo::Role> StartNewTerm(int presetLeaderId) noexcept RX_REQUIRES(!mtx_);
+		ElectionStart TryStartElection(int thisServerId) noexcept RX_REQUIRES(!mtx_);
 		void LeadersPing(const cluster::NodeData&, int thisServerId) RX_REQUIRES(!mtx_);
 		void SuggestLeader(int thisServerId, const cluster::NodeData& suggestion, cluster::NodeData& response) RX_REQUIRES(!mtx_);
 		bool SetDesiredLeaderId(int thisServerId, int desiredLeaderId) RX_REQUIRES(!mtx_);
@@ -141,7 +158,7 @@ private:
 		bool leaderIsCommittedAvailable(ClockT::time_point now) const noexcept RX_REQUIRES(mtx_);
 		bool followerReady(ClockT::time_point now, bool requireForeignLeader, int thisServerId) noexcept RX_REQUIRES(mtx_);
 		void bindLeaderSuggestion(int adoptedId, int32_t suggestionTerm) noexcept RX_REQUIRES(mtx_);
-		// Keep strong same-id lease when incoming is weak (no Committed→Election demote).
+		// An Election ping from the same leader must not downgrade its committed state.
 		static LeaderCommitState commitStateAfterAccept(int prevId, LeaderCommitState prevState, int newId,
 														LeaderCommitState incoming) noexcept;
 
@@ -153,8 +170,9 @@ private:
 
 	constexpr static std::string_view logModuleName() noexcept { return std::string_view("raftmanager"); }
 	void startPingRoutines();
-	int32_t beginElectionsTerm(int presetLeader);
 	bool endElections(int32_t term, ClockT::time_point roundBeg, RaftInfo::Role result);
+	bool awaitFollowerPublish(ClockT::time_point deadline);
+	void stopClients();
 	bool isConsensus(size_t num) const noexcept;
 	client::ConnectOpts createConnectionOpts() const noexcept { return client::ConnectOpts().WithExpectedClusterID(clusterID_); }
 

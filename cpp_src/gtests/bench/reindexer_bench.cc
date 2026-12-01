@@ -10,6 +10,7 @@
 #include "equalpositions.h"
 #include "geometry.h"
 #include "join_items.h"
+#include "update_expressions.h"
 #include "update_items.h"
 
 namespace reindexer_benchmarks {
@@ -45,6 +46,7 @@ int BenchMain(int argc, char** argv) {
 	ApiEncDec decoding(DB.get(), "EncDec");
 	EqualPositions equalPosition(DB.get(), "EqualPositions", kItemsInBenchDataset);
 	UpdateItems updateItems(DB.get(), "UpdateItems", 2000);
+	UpdateExpressions updateExpressions(DB.get(), "UpdateExpressions", 2000);
 
 	auto err = apiTvSimple.Initialize();
 	if (!err.ok()) {
@@ -101,6 +103,11 @@ int BenchMain(int argc, char** argv) {
 		return err.code();
 	}
 
+	err = updateExpressions.Initialize();
+	if (!err.ok()) {
+		return err.code();
+	}
+
 	::benchmark::Initialize(&argc, argv);
 	if (::benchmark::ReportUnrecognizedArguments(argc, argv)) {
 		return 1;
@@ -117,6 +124,7 @@ int BenchMain(int argc, char** argv) {
 	decoding.RegisterAllCases();
 	equalPosition.RegisterAllCases();
 	updateItems.RegisterAllCases();
+	updateExpressions.RegisterAllCases();
 
 	::benchmark::RunSpecifiedBenchmarks();
 	::benchmark::Shutdown();

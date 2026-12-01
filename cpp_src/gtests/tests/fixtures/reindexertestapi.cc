@@ -378,7 +378,7 @@ void ReindexerTestApi<DB>::PrintQueryResults(const std::string& ns, const QueryR
 			ItemType rdummy(reindexer->WithTimeout(kBasicTimeout).NewItem(ns));
 			std::string outBuf;
 			for (auto idx = 1; idx < rdummy.NumFields(); idx++) {
-				outBuf += "\t";
+				outBuf += '\t';
 				auto sv = rdummy[idx].Name();
 				outBuf.append(sv.begin(), sv.end());
 			}
@@ -389,7 +389,7 @@ void ReindexerTestApi<DB>::PrintQueryResults(const std::string& ns, const QueryR
 			ItemType ritem(it.GetItem(false));
 			std::string outBuf = "";
 			for (auto idx = 1; idx < ritem.NumFields(); idx++) {
-				outBuf += "\t";
+				outBuf += '\t';
 				outBuf += ritem[idx].template As<std::string>();
 			}
 			TestCout() << outBuf << std::endl;
@@ -442,7 +442,7 @@ template <typename DB>
 std::string ReindexerTestApi<DB>::RuRandString() {
 	std::string res;
 	uint8_t len = rand() % 20 + 4;
-	res.resize(len * 3);
+	res.resize(size_t(len) * 3);
 	auto it = res.begin();
 	for (int i = 0; i < len; ++i) {
 		int f = rand() % kRuLetters.size();

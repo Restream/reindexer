@@ -9,6 +9,7 @@
 #include "core/keyvalue/geometry.h"
 #include "core/keyvalue/variant.h"
 #include "core/namespace/system_index_names.h"
+#include "core/query/comparison.h"
 #include "core/query/fields_names_filter.h"
 #include "core/type_consts.h"
 #include "estl/concepts.h"
@@ -387,7 +388,8 @@ public:
 	/// @return Query object ready to be executed.
 	template <concepts::ConvertibleToString Str>
 	Query& Where(Str&& field, CondType cond, ValuesWrapper values) & {
-		addCondition<QueryEntry>(nextOp_, std::forward<Str>(field), cond, std::move(values).Extract());
+		addComparison(nextOp_, comparison::Field{std::string(std::forward<Str>(field))}, cond,
+					  comparison::Values{std::move(values).Extract()});
 		nextOp_ = OpAnd;
 		return *this;
 	}
@@ -414,7 +416,7 @@ public:
 		for (auto it = v.begin(); it != v.end(); it++) {
 			values.emplace_back(*it);
 		}
-		addCondition<QueryEntry>(nextOp_, std::forward<Str>(idx), cond, std::move(values));
+		addComparison(nextOp_, comparison::Field{std::string(std::forward<Str>(idx))}, cond, comparison::Values{std::move(values)});
 		nextOp_ = OpAnd;
 		return *this;
 	}
@@ -438,7 +440,8 @@ public:
 	/// @return Query object ready to be executed.
 	template <concepts::ConvertibleToString Str1, concepts::ConvertibleToString Str2>
 	Query& WhereBetweenFields(Str1&& firstIdx, CondType cond, Str2&& secondIdx) & {
-		addCondition<BetweenFieldsQueryEntry>(nextOp_, std::forward<Str1>(firstIdx), cond, std::forward<Str2>(secondIdx));
+		addComparison(nextOp_, comparison::Field{std::string(std::forward<Str1>(firstIdx))}, cond,
+					  comparison::Field{std::string(std::forward<Str2>(secondIdx))});
 		nextOp_ = OpAnd;
 		return *this;
 	}
@@ -501,7 +504,7 @@ public:
 
 	/// Adds a WHERE condition with an arithmetic expression on the left and literal values on the right.
 	Query& Where(expressions::ArithmeticExpression&& expr, CondType cond, ValuesWrapper values) & {
-		addCondition<QueryArithmeticEntry>(nextOp_, std::move(expr), cond, std::move(values).Extract());
+		addComparison(nextOp_, comparison::Expression{std::move(expr)}, cond, comparison::Values{std::move(values).Extract()});
 		nextOp_ = OpAnd;
 		return *this;
 	}
@@ -512,7 +515,7 @@ public:
 	/// Adds a WHERE condition comparing a field to an arithmetic expression.
 	template <concepts::ConvertibleToString Str>
 	Query& Where(Str&& field, CondType cond, expressions::ArithmeticExpression&& expr) & {
-		addCondition<QueryArithmeticEntry>(nextOp_, std::forward<Str>(field), cond, std::move(expr));
+		addComparison(nextOp_, comparison::Field{std::string(std::forward<Str>(field))}, cond, comparison::Expression{std::move(expr)});
 		nextOp_ = OpAnd;
 		return *this;
 	}
@@ -523,7 +526,7 @@ public:
 
 	/// Adds a WHERE condition comparing two arithmetic expressions.
 	Query& Where(expressions::ArithmeticExpression&& left, CondType cond, expressions::ArithmeticExpression&& right) & {
-		addCondition<QueryArithmeticEntry>(nextOp_, std::move(left), cond, std::move(right));
+		addComparison(nextOp_, comparison::Expression{std::move(left)}, cond, comparison::Expression{std::move(right)});
 		nextOp_ = OpAnd;
 		return *this;
 	}
@@ -534,13 +537,60 @@ public:
 	/// Adds a WHERE condition comparing an arithmetic expression to a field.
 	template <concepts::ConvertibleToString Str>
 	Query& Where(expressions::ArithmeticExpression&& expr, CondType cond, Str&& field) & {
-		addCondition<QueryArithmeticEntry>(nextOp_, std::move(expr), cond, std::forward<Str>(field));
+		addComparison(nextOp_, comparison::Expression{std::move(expr)}, cond, comparison::Field{std::string(std::forward<Str>(field))});
 		nextOp_ = OpAnd;
 		return *this;
 	}
 	template <concepts::ConvertibleToString Str>
 	[[nodiscard]] Query&& Where(expressions::ArithmeticExpression&& expr, CondType cond, Str&& field) && {
 		return std::move(Where(std::move(expr), cond, std::forward<Str>(field)));
+	}
+
+	Query& Where(VariantArray values, CondType cond, expressions::ArithmeticExpression&& expr) & {
+		addComparison(nextOp_, comparison::Values{std::move(values)}, cond, comparison::Expression{std::move(expr)});
+		nextOp_ = OpAnd;
+		return *this;
+	}
+	[[nodiscard]] Query&& Where(VariantArray values, CondType cond, expressions::ArithmeticExpression&& expr) && {
+		return std::move(Where(std::move(values), cond, std::move(expr)));
+	}
+
+	template <concepts::ConvertibleToString Str>
+	Query& Where(VariantArray values, CondType cond, Str&& field) & {
+		addComparison(nextOp_, comparison::Values{std::move(values)}, cond, comparison::Field{std::string(std::forward<Str>(field))});
+		nextOp_ = OpAnd;
+		return *this;
+	}
+	template <concepts::ConvertibleToString Str>
+	[[nodiscard]] Query&& Where(VariantArray values, CondType cond, Str&& field) && {
+		return std::move(Where(std::move(values), cond, std::forward<Str>(field)));
+	}
+
+	Query& Where(VariantArray values, CondType cond, Query&& q) & {
+		addComparison(nextOp_, comparison::Values{std::move(values)}, cond, comparison::SubQuery{&q});
+		nextOp_ = OpAnd;
+		return *this;
+	}
+	[[nodiscard]] Query&& Where(VariantArray values, CondType cond, Query&& q) && {
+		return std::move(Where(std::move(values), cond, std::move(q)));
+	}
+
+	Query& Where(expressions::ArithmeticExpression&& expr, CondType cond, Query&& q) & {
+		addComparison(nextOp_, comparison::Expression{std::move(expr)}, cond, comparison::SubQuery{&q});
+		nextOp_ = OpAnd;
+		return *this;
+	}
+	[[nodiscard]] Query&& Where(expressions::ArithmeticExpression&& expr, CondType cond, Query&& q) && {
+		return std::move(Where(std::move(expr), cond, std::move(q)));
+	}
+
+	Query& Where(Query&& q, CondType cond, expressions::ArithmeticExpression&& expr) & {
+		addComparison(nextOp_, comparison::SubQuery{&q}, cond, comparison::Expression{std::move(expr)});
+		nextOp_ = OpAnd;
+		return *this;
+	}
+	[[nodiscard]] Query&& Where(Query&& q, CondType cond, expressions::ArithmeticExpression&& expr) && {
+		return std::move(Where(std::move(q), cond, std::move(expr)));
 	}
 
 	/// Vectors search with autoembedding. Adds KNN-condition to get K nearest neighbors of the 'data'.
@@ -566,7 +616,7 @@ public:
 	/// @param values - sequence of values, that will be compared with nested query results.
 	/// @return Query object ready to be executed.
 	Query& Where(Query&& q, CondType cond, ValuesWrapper values) & {
-		addConditionSubQuery(nextOp_, std::move(q), cond, std::move(values).Extract());
+		addComparison(nextOp_, comparison::SubQuery{&q}, cond, comparison::Values{std::move(values).Extract()});
 		nextOp_ = OpAnd;
 		return *this;
 	}
@@ -581,7 +631,7 @@ public:
 	/// @return Query object ready to be executed.
 	template <concepts::ConvertibleToString Str>
 	Query& Where(Str&& field, CondType cond, Query&& q) & {
-		addConditionSubQuery(nextOp_, std::forward<Str>(field), cond, std::move(q));
+		addComparison(nextOp_, comparison::Field{std::string(std::forward<Str>(field))}, cond, comparison::SubQuery{&q});
 		nextOp_ = OpAnd;
 		return *this;
 	}
@@ -597,7 +647,8 @@ public:
 	/// @return Query object ready to be executed.
 	template <concepts::Function Function>
 	Query& Where(Function&& function, CondType cond, ValuesWrapper values) & {
-		addConditionFunction(nextOp_, std::forward<Function>(function), cond, std::move(values).Extract());
+		addComparison(nextOp_, comparison::Function{functions::FunctionVariant{std::forward<Function>(function)}}, cond,
+					  comparison::Values{std::move(values).Extract()});
 		nextOp_ = OpAnd;
 		return *this;
 	}
@@ -613,7 +664,8 @@ public:
 	/// @return Query object ready to be executed.
 	template <concepts::ConvertibleToString Str, concepts::Function Function>
 	Query& Where(Str&& field, CondType cond, Function&& function) & {
-		addConditionFunction(nextOp_, std::forward<Str>(field), cond, std::forward<Function>(function));
+		addComparison(nextOp_, comparison::Field{std::string(std::forward<Str>(field))}, cond,
+					  comparison::Function{functions::FunctionVariant{std::forward<Function>(function)}});
 		nextOp_ = OpAnd;
 		return *this;
 	}
@@ -629,7 +681,7 @@ public:
 	/// @return Query object ready to be executed.
 	template <concepts::ConvertibleToString Str>
 	Query& Where(Str&& field, CondType cond, functions::FunctionVariant&& function) & {
-		std::visit([&](auto& fn) { addConditionFunction(nextOp_, std::forward<Str>(field), cond, std::move(fn)); }, function);
+		addComparison(nextOp_, comparison::Field{std::string(std::forward<Str>(field))}, cond, comparison::Function{std::move(function)});
 		nextOp_ = OpAnd;
 		return *this;
 	}
@@ -644,7 +696,7 @@ public:
 	/// @param values - sequence of index values to be compared with.
 	/// @return Query object ready to be executed.
 	Query& Where(functions::FunctionVariant&& function, CondType cond, ValuesWrapper values) & {
-		std::visit([&](auto& fn) { addConditionFunction(nextOp_, std::move(fn), cond, std::move(values).Extract()); }, function);
+		addComparison(nextOp_, comparison::Function{std::move(function)}, cond, comparison::Values{std::move(values).Extract()});
 		nextOp_ = OpAnd;
 		return *this;
 	}
@@ -658,7 +710,7 @@ public:
 	/// @param q - nested query, that has to return some sequence of values (selection or aggregation result).
 	/// @return Query object ready to be executed.
 	Query& Where(functions::FunctionVariant&& function, CondType cond, Query&& q) & {
-		addConditionFunctionSubQuery(nextOp_, std::move(function), cond, std::move(q));
+		addComparison(nextOp_, comparison::Function{std::move(function)}, cond, comparison::SubQuery{&q});
 		nextOp_ = OpAnd;
 		return *this;
 	}
@@ -672,7 +724,7 @@ public:
 	/// @param function - function object used in condition clause.
 	/// @return Query object ready to be executed.
 	Query& Where(Query&& q, CondType cond, functions::FunctionVariant&& function) & {
-		addConditionSubQueryFunction(nextOp_, std::move(q), cond, std::move(function));
+		addComparison(nextOp_, comparison::SubQuery{&q}, cond, comparison::Function{std::move(function)});
 		nextOp_ = OpAnd;
 		return *this;
 	}
@@ -874,6 +926,11 @@ private:
 	}
 	void addConditionFunctionSubQuery(OpType, functions::FunctionVariant&&, CondType, Query&&);
 	void addConditionSubQueryFunction(OpType, Query&&, CondType, functions::FunctionVariant&&);
+	void addConditionArithmeticSubQuery(OpType, expressions::ArithmeticExpression&&, CondType, Query&&);
+	void addConditionSubQueryArithmetic(OpType, Query&&, CondType, expressions::ArithmeticExpression&&);
+	void addComparison(OpType, comparison::Operand&& left, CondType, comparison::Operand&& right);
+	void addConditionSubQueryField(OpType, Query&&, CondType, std::string&&);
+	void addConditionValuesSubQuery(OpType, VariantArray&&, CondType, Query&&);
 
 	void join(OpType, JoinedQuery&&);
 
@@ -898,9 +955,9 @@ private:
 	template <JoinConditionInsertionDirection insertionDirection>
 	[[nodiscard]] size_t insertConditionsFromOnConditions(size_t position, const h_vector<QueryJoinEntry, 1>& joinEntries,
 														  const QueryEntries& joinedQueryEntries, size_t joinedQueryNo,
-														  const std::vector<std::unique_ptr<Index>>* indexesFrom) {
+														  const NamespaceMetadataView* metadataFrom) {
 		return entries_.InsertConditionsFromOnConditions<insertionDirection>(position, joinEntries, joinedQueryEntries, joinedQueryNo,
-																			 indexesFrom);
+																			 metadataFrom);
 	}
 
 	void verifyForUpdate() const;
@@ -942,6 +999,7 @@ private:
 	template <typename Q>
 	void addConditionSubQuery(OpType, Q&& subQuery, CondType, VariantArray&&);
 	void addConditionSubQueryImpl(OpType, Query& subQuery, CondType, VariantArray&&);
+	[[nodiscard]] static SubQueryEntry makeSubQueryEntry(Query& subQuery, size_t queryIndex, CondType, VariantArray&&);
 	void checkSetObjectValue(const Variant& value) const;
 	void walkNested(bool withSelf, bool withMerged, bool withSubQueries,
 					const std::function<void(Query& q)>& visitor) noexcept(noexcept(visitor(std::declval<Query&>())));

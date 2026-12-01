@@ -15,7 +15,7 @@ std::vector<std::string> parseCSVRow(std::string_view row) {
 			case CSVState::UnquotedField:
 				switch (c) {
 					case ',':
-						fields.push_back("");
+						fields.emplace_back();
 						i++;
 						break;
 					case '"':
@@ -39,7 +39,7 @@ std::vector<std::string> parseCSVRow(std::string_view row) {
 			case CSVState::QuotedQuote:
 				switch (c) {
 					case ',':
-						fields.push_back("");
+						fields.emplace_back();
 						i++;
 						state = CSVState::UnquotedField;
 						break;

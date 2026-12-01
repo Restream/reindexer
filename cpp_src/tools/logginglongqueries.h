@@ -28,6 +28,7 @@ enum class [[nodiscard]] DurationStorageIdx : unsigned {
 	AsyncStorage,
 	DataFlush,
 	StorageDirOps,
+	AsyncReplConfig,
 
 	StorageSize	 // This must be the last element
 };
@@ -50,6 +51,8 @@ consteval DurationStorageIdx DurationStorageIdxCast(MutexMark mark) noexcept {
 			return DurationStorageIdx::AsyncStorage;
 		case MutexMark::StorageDirOps:
 			return DurationStorageIdx::StorageDirOps;
+		case MutexMark::AsyncReplConfig:
+			return DurationStorageIdx::AsyncReplConfig;
 	}
 }
 

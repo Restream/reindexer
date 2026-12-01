@@ -101,7 +101,7 @@ static inline Variant convertNullToIndexField(KeyValueType fieldType, std::strin
 	} else {
 		return fieldType.EvaluateOneOf(
 			[](concepts::OneOf<KeyValueType::Double, KeyValueType::Float, KeyValueType::Bool, KeyValueType::Int, KeyValueType::Int64,
-							   KeyValueType::String, KeyValueType::Uuid> auto) noexcept { return Variant{}; },
+							   KeyValueType::String, KeyValueType::Uuid> auto) noexcept -> Variant { return Variant{}; },
 			[](KeyValueType::FloatVector) noexcept { return Variant{ConstFloatVectorView{}}; },
 			[&](concepts::OneOf<KeyValueType::Undefined, KeyValueType::Tuple, KeyValueType::Composite, KeyValueType::Null> auto)
 				-> Variant { throwUnexpected(fieldName, fieldType, "null"sv, parserName); });

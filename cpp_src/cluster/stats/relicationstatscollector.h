@@ -105,6 +105,11 @@ public:
 			counter_->OnServerIdChanged(nodeId, serverId);
 		}
 	}
+	void OnActiveDsnChanged(size_t nodeId, std::optional<size_t> dsnIdx) noexcept {
+		if (counter_) {
+			counter_->OnActiveDsnChanged(nodeId, dsnIdx);
+		}
+	}
 	void OnNamespaceSynchronized(size_t nodeId) noexcept {
 		if (counter_) {
 			counter_->OnNamespaceSynchronized(nodeId);
@@ -120,14 +125,19 @@ public:
 			counter_->SaveNodeError(nodeId, err);
 		}
 	}
+	void SaveNodeAsyncReplConfig(size_t nodeId, const AsyncReplConfigStats& stats) noexcept {
+		if (counter_) {
+			counter_->SaveNodeAsyncReplConfig(nodeId, stats);
+		}
+	}
 	void Clear() {
 		if (counter_) {
 			counter_->Clear();
 		}
 	}
-	ReplicationStats Get() const {
+	ReplicationStats Get(const ReplicationStatCounter::ThisNodeOverrides& thisNodeOverrides = {}) const {
 		if (counter_) {
-			return counter_->Get();
+			return counter_->Get(thisNodeOverrides);
 		} else {
 			return ReplicationStats();
 		}

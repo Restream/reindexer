@@ -11,7 +11,7 @@ using namespace reindexer;
 
 void ShardingApi::Init(InitShardingConfig c) {
 	std::vector<InitShardingConfig::Namespace> namespaces = std::move(c.additionalNss);
-	namespaces.emplace_back(InitShardingConfig::Namespace{default_namespace, c.needFillDefaultNs});
+	namespaces.emplace_back(default_namespace, c.needFillDefaultNs);
 	kShards = c.shards;
 	kNodesInCluster = c.nodesInCluster;
 	svc_.resize(kShards);

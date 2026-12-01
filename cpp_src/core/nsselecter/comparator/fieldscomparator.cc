@@ -1,11 +1,13 @@
 #include "fieldscomparator.h"
 
 #include <sstream>
+#include "core/keyvalue/condition_comparison.h"
 #include "core/keyvalue/p_string.h"
 #include "core/payload/payload_access.h"
 #include "core/payload/payloadfieldvalue.h"
 #include "core/payload/payloadiface.h"
 #include "core/type_consts_helpers.h"
+#include "helpers.h"
 #include "tools/string_regexp_functions.h"
 #include "tools/unaligned.h"
 
@@ -163,24 +165,35 @@ bool FieldsComparator::compare(const LArr& lhs, const RArr& rhs) const {
 			}
 			for (const Variant& v : lhs) {
 				if constexpr (needCompareTypes) {
-					if (!compareTypes(v.Type(), rhs[0].Type()) || !compareTypes(v.Type(), rhs[1].Type())) {
+					if (!comparators::CompareFieldTypes(v.Type(), rhs[0].Type()) ||
+						!comparators::CompareFieldTypes(v.Type(), rhs[1].Type())) {
 						continue;
 					}
 				}
-				if ((v.RelaxCompare<WithString::Yes, NotComparable::Throw, kWhereCompareNullHandling>(rhs[0], collateOpts) &
+				if ((CompareForCondition<WithString::Yes, NotComparable::Throw, kWhereCompareNullHandling>(v, rhs[0], collateOpts) &
 					 ComparationResult::Ge) &&
-					(v.RelaxCompare<WithString::Yes, NotComparable::Throw, kWhereCompareNullHandling>(rhs[1], collateOpts) &
+					(CompareForCondition<WithString::Yes, NotComparable::Throw, kWhereCompareNullHandling>(v, rhs[1], collateOpts) &
 					 ComparationResult::Le)) {
 					return true;
 				}
 			}
 			return false;
 		case CondLike:
+			if (lhs.size() == 0 || rhs.size() == 0) {
+				return false;
+			}
+			for (const Variant& value : lhs) {
+				if (!value.Type().Is<KeyValueType::String>()) {
+					throw Error{errQueryExec, "For condition LIKE fields should be of string type"};
+				}
+			}
+			for (const Variant& value : rhs) {
+				if (!value.Type().Is<KeyValueType::String>()) {
+					throw Error{errQueryExec, "For condition LIKE fields should be of string type"};
+				}
+			}
 			for (const Variant& lv : lhs) {
 				for (const Variant& rv : rhs) {
-					if (!lv.Type().Is<KeyValueType::String>() || !rv.Type().Is<KeyValueType::String>()) {
-						throw Error{errQueryExec, "For condition LIKE fields should be of string type"};
-					}
 					if (matchLikePattern(std::string_view(lv), std::string_view(rv))) {
 						return true;
 					}
@@ -188,6 +201,9 @@ bool FieldsComparator::compare(const LArr& lhs, const RArr& rhs) const {
 			}
 			return false;
 		case CondAllSet:
+			if (rhs.size() == 0) {
+				return false;
+			}
 			for (const Variant& rv : rhs) {
 				if (rv.Type().Is<KeyValueType::Null>()) {
 					continue;
@@ -198,11 +214,11 @@ bool FieldsComparator::compare(const LArr& lhs, const RArr& rhs) const {
 						continue;
 					}
 					if constexpr (needCompareTypes) {
-						if (!compareTypes(lv.Type(), rv.Type())) {
+						if (!comparators::CompareFieldTypes(lv.Type(), rv.Type())) {
 							continue;
 						}
 					}
-					if (lv.RelaxCompare<WithString::Yes, NotComparable::Throw, kWhereCompareNullHandling>(rv, collateOpts) ==
+					if (CompareForCondition<WithString::Yes, NotComparable::Throw, kWhereCompareNullHandling>(lv, rv, collateOpts) ==
 						ComparationResult::Eq) {
 						found = true;
 						break;
@@ -231,11 +247,12 @@ bool FieldsComparator::compare(const LArr& lhs, const RArr& rhs) const {
 						continue;
 					}
 					if constexpr (needCompareTypes) {
-						if (!compareTypes(lv.Type(), rv.Type())) {
+						if (!comparators::CompareFieldTypes(lv.Type(), rv.Type())) {
 							continue;
 						}
 					}
-					const auto compRes = lv.RelaxCompare<WithString::Yes, NotComparable::Throw, kWhereCompareNullHandling>(rv, collateOpts);
+					const auto compRes =
+						CompareForCondition<WithString::Yes, NotComparable::Throw, kWhereCompareNullHandling>(lv, rv, collateOpts);
 					switch (condition_) {
 						case CondEq:
 						case CondSet:

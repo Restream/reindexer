@@ -14,7 +14,8 @@ enum class [[nodiscard]] MutexMark : unsigned {
 	ReindexerStats,
 	CloneNs,
 	AsyncStorage,
-	StorageDirOps
+	StorageDirOps,
+	AsyncReplConfig
 };
 inline std::string_view DescribeMutexMark(MutexMark mark) {
 	using namespace std::string_view_literals;
@@ -35,6 +36,8 @@ inline std::string_view DescribeMutexMark(MutexMark mark) {
 			return "Async storage copy"sv;
 		case MutexMark::StorageDirOps:
 			return "Storage directories modification"sv;
+		case MutexMark::AsyncReplConfig:
+			return "Async replication config"sv;
 	}
 	throw Error(errLogic, "Unknown mutex type");
 }

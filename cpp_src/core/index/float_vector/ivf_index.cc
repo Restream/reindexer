@@ -18,6 +18,8 @@
 #include "tools/logger.h"
 #include "tools/normalize.h"
 
+#include <cstddef>
+#include <limits>
 #include <numeric>
 
 #ifdef RX_WITH_OPENMP
@@ -646,17 +648,29 @@ void IvfIndex::RebuildCentroids(float dataPart) {
 														 metric_ == VectorMetric::Cosine);
 
 		assertrx_dbg(map_->direct_map.type == faiss::DirectMap::Type::Hashtable);
-		auto vecsCount = std::max(uint32_t(map_->unique_ids_count() * dataPart), uint32_t(ivfTrainingSize(nCentroids_)));
-		vecsCount = vecsCount > map_->unique_ids_count() ? map_->unique_ids_count() : vecsCount;
+		const auto totalCount = map_->unique_ids_count();
+		const auto sampledCount = dataPart < 1.0f ? size_t(float(totalCount) * dataPart) : totalCount;
+		const auto vecsCount = std::min(totalCount, std::max(sampledCount, ivfTrainingSize(nCentroids_)));
 
-		const uint32_t dims = Dimension().Value();
-		std::unique_ptr<float[]> data = std::make_unique<float[]>(dims * vecsCount);
+		const size_t dims = Dimension().Value();
+		if (dims == 0) [[unlikely]] {
+			throw Error(errParams, "IVF index '{}' has zero vector dimension", Name());
+		}
+		const auto vecBytes = dims * sizeof(float);
+		// Faiss uses int indices when subsampling training vectors.
+		const auto maxVecCount =
+			std::min(size_t(std::numeric_limits<int>::max()), size_t(std::numeric_limits<ptrdiff_t>::max()) / vecBytes);
+		if (vecsCount > maxVecCount) [[unlikely]] {
+			throw Error(errParams, "IVF index '{}' can train on at most {} vectors, got {}", Name(), maxVecCount, vecsCount);
+		}
+		const auto floatCount = dims * vecsCount;
+		std::unique_ptr<float[]> data = std::make_unique<float[]>(floatCount);
 		std::vector<float> norms;
 		if (metric_ == VectorMetric::Cosine) {
 			norms.reserve(vecsCount);
 		}
 		auto outPtr = data.get();
-		const auto endPtr = outPtr + vecsCount * dims;
+		const auto endPtr = outPtr + floatCount;
 		for (auto& idsPair : map_->direct_map.hashtable) {
 			if (outPtr == endPtr) {
 				break;
@@ -664,7 +678,7 @@ void IvfIndex::RebuildCentroids(float dataPart) {
 			const auto listNo = faiss::lo_listno(idsPair.second);
 			const auto offset = faiss::lo_offset(idsPair.second);
 			auto vecPtr = reinterpret_cast<const float*>(map_->invlists->get_single_code(listNo, offset));
-			std::memcpy(outPtr, vecPtr, dims * sizeof(float));
+			std::memcpy(outPtr, vecPtr, vecBytes);
 			if (metric_ == VectorMetric::Cosine) {
 				norms.emplace_back(*map_->invlists->get_single_norm(listNo, offset));
 			}

@@ -73,6 +73,7 @@ Error RepairTool::repairNamespace(IDataStorage* storage, const std::string& stor
 			void AwaitInitialSync(const reindexer::RdxContext&) const override {}
 			bool IsInitialSyncDone(const reindexer::NamespaceName&) const override { return true; }
 			bool IsInitialSyncDone() const override { return true; }
+			bool IsClusterNamespace(std::string_view) const override { return false; }
 		};
 		DummyClusterManager dummyClusterManager;
 

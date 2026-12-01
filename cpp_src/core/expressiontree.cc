@@ -1,4 +1,5 @@
 #include "expressiontree.h"
+#include "core/namespace/namespaceimpl.h"
 #include "core/nsselecter/querypreprocessor.h"
 #include "core/sorting/sortexpression.h"
 
@@ -73,7 +74,7 @@ public:
 	explicit Merger(QueryPreprocessor& qPreproc) noexcept : qPreproc_{qPreproc} {}
 	QueryPreprocessor& MergingTree() noexcept { return qPreproc_; }
 
-	using InvalidEntries = TypesPack<SubQueryEntry, SubQueryFieldEntry, SubQueryFunctionEntry>;
+	using InvalidEntries = TypesPack<SubQueryEntry, SubQueryFieldEntry, SubQueryFunctionEntry, SubQueryArithmeticEntry>;
 	using SkippingEntries = TypesPack<JoinQueryEntry, BetweenFieldsQueryEntry, AlwaysFalse, AlwaysTrue, KnnQueryEntry,
 									  MultiDistinctQueryEntry, QueryFunctionEntry, QueryArithmeticEntry>;
 	using MergingEntry = QueryEntry;

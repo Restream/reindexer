@@ -128,7 +128,8 @@ void ValidateExpressions(ExpressionType leftExpression, ExpressionType rightExpr
 			break;
 		}
 		case ExpressionTypeSubQuery: {
-			static constexpr std::array kFull{ExpressionTypeExpression, ExpressionTypeValues};
+			static constexpr std::array kFull{ExpressionTypeExpression, ExpressionTypeValues, ExpressionTypeArithmetic,
+											  ExpressionTypeField};
 			if (!full) {
 				break;
 			}
@@ -136,14 +137,17 @@ void ValidateExpressions(ExpressionType leftExpression, ExpressionType rightExpr
 			break;
 		}
 		case ExpressionTypeArithmetic: {
-			static constexpr std::array kFull{ExpressionTypeValues, ExpressionTypeField, ExpressionTypeArithmetic};
-			if (!full) {
-				break;
-			}
-			allowed = kFull;
+			static constexpr std::array kNoSub{ExpressionTypeValues, ExpressionTypeField, ExpressionTypeArithmetic};
+			static constexpr std::array kFull{ExpressionTypeValues, ExpressionTypeField, ExpressionTypeArithmetic, ExpressionTypeSubQuery};
+			allowed = full ? std::span<const ExpressionType>{kFull} : std::span<const ExpressionType>{kNoSub};
 			break;
 		}
-		case ExpressionTypeValues:
+		case ExpressionTypeValues: {
+			static constexpr std::array kNoSub{ExpressionTypeField, ExpressionTypeValues, ExpressionTypeExpression};
+			static constexpr std::array kFull{ExpressionTypeField, ExpressionTypeValues, ExpressionTypeArithmetic, ExpressionTypeSubQuery};
+			allowed = full ? std::span<const ExpressionType>{kFull} : std::span<const ExpressionType>{kNoSub};
+			break;
+		}
 		default:
 			break;
 	}
@@ -152,7 +156,7 @@ void ValidateExpressions(ExpressionType leftExpression, ExpressionType rightExpr
 		std::string result;
 		for (const ExpressionType type : types) {
 			if (!result.empty()) {
-				result += "\\";
+				result += '\\';
 			}
 			result += ExpressionTypeToString(type);
 		}
@@ -161,8 +165,8 @@ void ValidateExpressions(ExpressionType leftExpression, ExpressionType rightExpr
 
 	if (allowed.empty()) {
 		// Arithmetic is spelled "expression" and is not a separate left-side option in the error text.
-		static constexpr std::array kFullLeft{ExpressionTypeField, ExpressionTypeExpression, ExpressionTypeSubQuery};
-		static constexpr std::array kNoSubLeft{ExpressionTypeField, ExpressionTypeExpression};
+		static constexpr std::array kFullLeft{ExpressionTypeField, ExpressionTypeExpression, ExpressionTypeSubQuery, ExpressionTypeValues};
+		static constexpr std::array kNoSubLeft{ExpressionTypeField, ExpressionTypeExpression, ExpressionTypeValues};
 		throw Error(errLogic, "Unsupported type of left expression '{}': {} is expected", ExpressionTypeToString(leftExpression),
 					typesToString(full ? std::span<const ExpressionType>{kFullLeft} : std::span<const ExpressionType>{kNoSubLeft}));
 	}

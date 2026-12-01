@@ -199,6 +199,8 @@ static std::string_view EventTypeToStr(updates::URType t) {
 			return "RollbackCandidateConfig"sv;
 		case updates::URType::DeleteMeta:
 			return "DeleteMeta"sv;
+		case updates::URType::ApplyAsyncReplicationConfig:
+			return "ApplyAsyncReplicationConfig"sv;
 		default:
 			throw Error(errParams, "Unknown event type: '{}'", int(t));
 	}

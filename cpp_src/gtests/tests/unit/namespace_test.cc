@@ -489,7 +489,7 @@ TEST_F(NsApi, UpdateIndexCaseInsensitiveLookup) try {
 		} else {
 			FAIL() << "Index '" << updated.Name() << "' is missing";
 		}
-		for (const auto* name : {"Id", "ID", "id"}) {
+		for (std::string_view name : {"Id", "ID", "id"}) {
 			SCOPED_TRACE(name);
 			EXPECT_EQ(rt.Select(Query(default_namespace).Where(name, CondEq, value)).Count(), 1);
 			EXPECT_EQ(rt.Update(Query(default_namespace).Where(name, CondEq, value).Set(name, value + 1)), 1);
@@ -3267,6 +3267,58 @@ TEST_F(NsApi, FloatVectorDropRollsBackOnDuplicatePk) {
 	ASSERT_EQ(std::string{res.begin().GetItem().GetJSON()}, R"({"id":1,"meta":{"vec":[1.0,2.0,3.0,4.0]}})");
 }
 
+TEST_F(NsApi, MultipleCompositeRollbackAfterDuplicatePk) {
+	for (const auto indexType : {"hash", "tree"}) {
+		for (const bool useTreeUpdate : {false, true}) {
+			SCOPED_TRACE(fmt::format("type={}, tree update={}", indexType, useTreeUpdate));
+			const auto ns = fmt::format("composite_rollback_{}_{}", indexType, useTreeUpdate);
+			rt.OpenNamespace(ns);
+			rt.AddIndex(ns, {"a", "hash", "int", IndexOpts()});
+			rt.AddIndex(ns, {"b", "hash", "int", IndexOpts()});
+			rt.AddIndex(ns, {"title", "hash", "string", IndexOpts().SetCollateMode(CollateUTF8)});
+			rt.AddIndex(ns, {"before_pk", {"a", "title"}, indexType, "composite", IndexOpts()});
+			rt.AddIndex(ns, {"pk", {"a", "b"}, indexType, "composite", IndexOpts().PK()});
+			rt.AddIndex(ns, {"after_pk", {"a", "b", "title"}, indexType, "composite", IndexOpts()});
+			rt.AddIndex(ns, {"unaffected", {"b", "title"}, indexType, "composite", IndexOpts()});
+			rt.UpsertJSON(ns, R"({"a":1,"b":10,"title":"first","note":"old"})");
+			rt.UpsertJSON(ns, R"({"a":2,"b":10,"title":"second","note":"old"})");
+
+			Query query = Query(ns).Where("a", CondEq, 1).Set("a", 2);
+			if (useTreeUpdate) {
+				query.Set("note", "new");
+			}
+			QueryResults qr;
+			const auto err = rt.UpdateErr(query, qr);
+			ASSERT_EQ(err.code(), errLogic) << err.what();
+			ASSERT_THAT(err.what(), ::testing::HasSubstr("Duplicate Primary Key"));
+
+			const auto checkRow = [&](int a, const char* title) {
+				const auto pkResult = rt.Select(Query(ns).WhereComposite("pk", CondEq, {VariantArray{Variant{a}, Variant{10}}}));
+				ASSERT_EQ(pkResult.Count(), 1);
+				auto item = pkResult.begin().GetItem(false);
+				EXPECT_EQ(item["a"].As<int>(), a);
+				EXPECT_EQ(item["title"].As<std::string>(), title);
+				EXPECT_EQ(item["note"].As<std::string>(), "old");
+				EXPECT_EQ(rt.Select(Query(ns).WhereComposite("before_pk", CondEq, {VariantArray{Variant{a}, Variant{title}}})).Count(), 1);
+				EXPECT_EQ(rt.Select(Query(ns).WhereComposite("after_pk", CondEq, {VariantArray{Variant{a}, Variant{10}, Variant{title}}}))
+							  .Count(),
+						  1);
+				EXPECT_EQ(rt.Select(Query(ns).WhereComposite("unaffected", CondEq, {VariantArray{Variant{10}, Variant{title}}})).Count(),
+						  1);
+			};
+			checkRow(1, "first");
+			checkRow(2, "second");
+			EXPECT_EQ(rt.Select(Query(ns).WhereComposite("before_pk", CondEq, {VariantArray{Variant{2}, Variant{"first"}}})).Count(), 0);
+			EXPECT_EQ(
+				rt.Select(Query(ns).WhereComposite("after_pk", CondEq, {VariantArray{Variant{2}, Variant{10}, Variant{"first"}}})).Count(),
+				0);
+			EXPECT_EQ(rt.Update(Query(ns).Where("a", CondEq, 1).Set("a", 3)), 1);
+			checkRow(3, "first");
+			checkRow(2, "second");
+		}
+	}
+}
+
 TEST_F(NsApi, TestUpdateEmptyIndexedField) {
 	DefineDefaultNamespace();
 	AddUnindexedData();
@@ -3647,21 +3699,28 @@ TEST_F(NsApi, TestUpdateIntegerOverflow) {
 	}
 }
 
+static reindexer::Error queryBuildError(const auto& build) {
+	try {
+		std::ignore = build();
+	} catch (const reindexer::Error& err) {
+		return err;
+	}
+	return {};
+}
+
 TEST_F(NsApi, TestUpdateExpressionSyntaxErrors) {
 	DefineDefaultNamespace();
 	FillDefaultNamespace();
 
+	const auto buildError = [&](std::string_view expression) {
+		return queryBuildError([&] {
+			return Query{default_namespace}.Where(idIdxName, CondEq, 0).Set(intField, Variant{std::string{expression}}, HasExpression_True);
+		});
+	};
+
 	for (const std::string_view expression : {"1)", "1 unexpected", "(1+2", "unknown_func()", "[foo]"}) {
-		ASSERT_EQ(rt.ExecSQL("UPDATE test_namespace SET int_field = 42 WHERE id = 0;").Count(), 1);
-
-		QueryResults qr;
-		auto err = rt.reindexer->Update(
-			Query{default_namespace}.Where(idIdxName, CondEq, 0).Set(intField, Variant{std::string{expression}}, HasExpression_True), qr);
+		const auto err = buildError(expression);
 		ASSERT_EQ(err.code(), errParams) << expression << ": " << err.what();
-
-		auto selected = rt.Select(Query{default_namespace}.Where(idIdxName, CondEq, 0));
-		auto item = selected.begin().GetItem(false);
-		ASSERT_EQ(item[intField].As<int>(), 42) << expression;
 	}
 
 	for (const auto& [expression, message] : std::initializer_list<std::pair<std::string_view, std::string_view>>{
@@ -3670,13 +3729,141 @@ TEST_F(NsApi, TestUpdateExpressionSyntaxErrors) {
 			 {"indexed_array_field ||| []", "Unexpected token in expression: '|'"},
 			 {"indexed_array_field || || []", "Unexpected token in expression: '||'"},
 			 {"serialfail()", "Function 'serialfail' is not supported"},
-			 {"(indexed_array_field || [1]) * 2", "Unable to mix arrays concatenation and arithmetic operations. Got token: '*'"},
 		 }) {
-		QueryResults qr;
-		auto err = rt.reindexer->Update(
-			Query{default_namespace}.Where(idIdxName, CondEq, 0).Set(intField, Variant{std::string{expression}}, HasExpression_True), qr);
+		const auto err = buildError(expression);
 		ASSERT_EQ(err.code(), errParams) << expression << ": " << err.what();
 		EXPECT_THAT(err.what(), ::testing::HasSubstr(message)) << expression;
+	}
+
+	ASSERT_EQ(rt.ExecSQL("UPDATE test_namespace SET int_field = 42 WHERE id = 0;").Count(), 1);
+	QueryResults qr;
+	const auto err = rt.reindexer->Update(
+		Query{default_namespace}.Where(idIdxName, CondEq, 0).Set(intField, Variant{"(indexed_array_field || [1]) * 2"}, HasExpression_True),
+		qr);
+	ASSERT_EQ(err.code(), errParams) << err.what();
+	EXPECT_THAT(err.what(), ::testing::HasSubstr("Unable to mix arrays concatenation and arithmetic operations. Got token: '*'"));
+	auto selected = rt.Select(Query{default_namespace}.Where(idIdxName, CondEq, 0));
+	ASSERT_EQ(selected.begin().GetItem(false)[intField].As<int>(), 42);
+}
+
+TEST_F(NsApi, UpdateExpressionErrorsDoNotDependOnMatches) {
+	DefineDefaultNamespace();
+	FillDefaultNamespace();
+
+	for (const auto& [expressionText, messageText] : std::initializer_list<std::pair<std::string_view, std::string_view>>{
+			 {"1 +* 2", "Unexpected token in expression: '*'"},
+			 {"nosuchfunc(1)", "Function 'nosuchfunc' is not supported"},
+			 {"skip_embedding() + 1", "Function 'skip_embedding' is not supported"},
+		 }) {
+		const std::string expression{expressionText};
+		const std::string_view message{messageText};
+		const auto checkError = [&](const reindexer::Error& err, std::string_view source) {
+			EXPECT_EQ(err.code(), errParams) << source << ", " << expression << ": " << err.what();
+			EXPECT_THAT(err.what(), ::testing::HasSubstr(message)) << source << ", " << expression;
+		};
+
+		checkError(queryBuildError([&] {
+					   return Query{default_namespace}.Where(idIdxName, CondEq, -1).Set(intField, Variant{expression}, HasExpression_True);
+				   }),
+				   "builder");
+
+		const auto sql = fmt::format("UPDATE {} SET {} = {} WHERE {} = -1", default_namespace, intField, expression, idIdxName);
+		checkError(queryBuildError([&] { return Query::FromSQL(sql); }), "sql");
+		QueryResults qr;
+		checkError(rt.reindexer->ExecSQL(sql, qr), "ExecSQL");
+
+		const auto dsl = fmt::format(R"({{"namespace":"{}","type":"update","filters":[{{"op":"and","field":"{}","cond":"eq","value":-1}}],)"
+									 R"("update_fields":[{{"name":"{}","type":"expression","values":["{}"]}}]}})",
+									 default_namespace, idIdxName, intField, expression);
+		checkError(queryBuildError([&] { return Query::FromJSON(dsl); }), "dsl");
+
+		std::string placeholder(expression.size(), ' ');
+		placeholder.front() = '1';
+		reindexer::WrSerializer wser;
+		Query{default_namespace}
+			.Where(idIdxName, CondEq, -1)
+			.Set(intField, Variant{placeholder}, HasExpression_True)
+			.Serialize(wser, QueryFormatV2);
+		std::string serialized{wser.Slice()};
+		const auto pos = serialized.find(placeholder);
+		ASSERT_NE(pos, std::string::npos);
+		serialized.replace(pos, placeholder.size(), expression);
+		checkError(queryBuildError([&] {
+					   reindexer::Serializer ser{serialized};
+					   return Query::Deserialize(ser, QueryFormatV2);
+				   }),
+				   "deserialize");
+	}
+
+	QueryResults qr;
+	const auto err = rt.reindexer->Update(
+		Query{default_namespace}.Where(idIdxName, CondEq, -1).Set(intField, Variant{"skip_embedding()"}, HasExpression_True), qr);
+	EXPECT_EQ(err.code(), errParams) << err.what();
+	EXPECT_THAT(err.what(), ::testing::HasSubstr("Function 'skip_embedding' is not supported"));
+}
+
+// Tags, added by the rejected update, would never be replicated: the next update of the same field does not change tagsmatcher's version
+TEST_F(NsApi, RejectedUpdateExpressionDoesNotChangeTagsMatcher) {
+	constexpr std::string_view kNewField = "brand_new";
+	DefineDefaultNamespace();
+	rt.AddIndex(default_namespace, reindexer::IndexDef{"comp_idx", {idIdxName, intField}, "hash", "composite", IndexOpts()});
+	FillDefaultNamespace();
+
+	const auto getTmVersion = [this] { return rt.Select(Query{default_namespace}.Limit(1)).GetTagsMatcher(0).version(); };
+	const auto tmVersion = getTmVersion();
+
+	for (const auto& [expression, message] : std::initializer_list<std::pair<std::string_view, std::string_view>>{
+			 {"skip_embedding()", "Function 'skip_embedding' is not supported"},
+			 {"comp_idx", "Composite indexes are not supported in UPDATE expressions: comp_idx"},
+			 {"comp_idx + 1", "Composite indexes are not supported in UPDATE expressions: comp_idx"},
+		 }) {
+		for (const std::string_view field : {"brand_new", "brand_new[0]", "brand_new.nested[*].field"}) {
+			for (const int id : {-1, 1}) {
+				const Query queries[]{
+					Query{default_namespace}.Where(idIdxName, CondEq, id).Set(field, Variant{std::string{expression}}, HasExpression_True),
+					// Valid new field precedes the invalid one
+					Query{default_namespace}
+						.Where(idIdxName, CondEq, id)
+						.Set("another_new", 1)
+						.Set(field, Variant{std::string{expression}}, HasExpression_True),
+				};
+				for (const auto& query : queries) {
+					QueryResults qr;
+					const auto err = rt.reindexer->Update(query, qr);
+					EXPECT_EQ(err.code(), errParams) << query.GetSQL() << ": " << err.what();
+					EXPECT_THAT(err.what(), ::testing::HasSubstr(message)) << query.GetSQL();
+					EXPECT_EQ(getTmVersion(), tmVersion) << query.GetSQL();
+				}
+			}
+		}
+	}
+
+	const auto qr = rt.UpdateQR(Query{default_namespace}.Where(idIdxName, CondEq, 1).Set(kNewField, 1));
+	ASSERT_EQ(qr.Count(), 1);
+	EXPECT_EQ(qr.begin().GetItem(false)[kNewField].As<int>(), 1);
+	EXPECT_EQ(getTmVersion(), tmVersion + 1);
+}
+
+TEST_F(NsApi, UpdateExpressionNowIsSameForAllItems) {
+	DefineDefaultNamespace();
+	FillDefaultNamespace();
+
+	QueryResults qr;
+	const auto err = rt.reindexer->Update(Query{default_namespace}
+											  .Set("extra", Variant{"now(nsec)"}, HasExpression_True)
+											  .Set("nested.timeField", Variant{"now(usec)"}, HasExpression_True),
+										  qr);
+	ASSERT_TRUE(err.ok()) << err.what();
+	ASSERT_GT(qr.Count(), 1);
+	std::optional<int64_t> nowNsec;
+	for (auto& it : qr) {
+		Item item{it.GetItem(false)};
+		const auto nsec = item["extra"].As<int64_t>();
+		if (!nowNsec) {
+			nowNsec = nsec;
+		}
+		ASSERT_EQ(nsec, *nowNsec);
+		ASSERT_EQ(item["nested.timeField"].As<int64_t>(), nsec / 1000);
 	}
 }
 
@@ -3714,9 +3901,8 @@ TEST_F(NsApi, TestUpdateExpressionFunctions) {
 	EXPECT_GE(nowDelta, 0);
 	EXPECT_LE(nowDelta, 1);
 
-	QueryResults errors;
-	const auto err = rt.reindexer->Update(
-		Query{default_namespace}.Where(idIdxName, CondEq, 0).Set(intField, Variant{"serial(unused)"}, HasExpression_True), errors);
+	const auto err = queryBuildError(
+		[&] { return Query{default_namespace}.Where(idIdxName, CondEq, 0).Set(intField, Variant{"serial(unused)"}, HasExpression_True); });
 	EXPECT_EQ(err.code(), errParams) << err.what();
 	EXPECT_THAT(err.what(), ::testing::HasSubstr("'serial' expects 0 arguments"));
 }
@@ -3954,7 +4140,7 @@ TEST_F(NsApi, TestModifyQueriesSqlEncoder) {
 
 	constexpr std::string_view sqlSpeccharsUpdate = R"(UPDATE ns SET f1 = 'HELLO\n\r\b\f', f2 = '\t', f3 = '\"')";
 	Query q7 = Query::FromSQL(sqlSpeccharsUpdate);
-	EXPECT_EQ(q7.GetSQL(), sqlSpeccharsUpdate);
+	EXPECT_EQ(q7.GetSQL(), R"(UPDATE ns SET f1 = 'HELLO\n\r\b\f', f2 = '\t', f3 = '"')");
 	checkQueryDsl(q7);
 
 	{
@@ -4194,7 +4380,7 @@ TEST_F(NsApi, TwistNullUpdate) {
 	DefineNamespaceDataset(default_namespace, {IndexDeclaration{idIdxName, "hash", "int", IndexOpts().PK(), 0},
 											   IndexDeclaration{"array_idx", "hash", "int", IndexOpts().Array().Sparse(true), 0}});
 
-	rt.UpsertJSON(default_namespace, R"json({"id": 3, "array_idx": [1,1]}})json");
+	rt.UpsertJSON(default_namespace, R"json({"id": 3, "array_idx": [1,1]})json");
 
 	const Query query = Query::FromSQL("UPDATE test_namespace SET array_idx = [null, null, null] WHERE id=3");
 	rt.Update(query);
@@ -4415,9 +4601,9 @@ TEST_F(NsApi, SparseComparatorConversion) {
 							IndexDeclaration{"sparse_field", "hash", "string", IndexOpts().Sparse().SetCollateMode(CollateNumeric), 0}});
 
 	rt.UpsertJSON(default_namespace, R"j({"id":0, "sparse_field":"100"})j");
-	rt.UpsertJSON(default_namespace, R"j({"id":1, "sparse_field":99}")j");
+	rt.UpsertJSON(default_namespace, R"j({"id":1, "sparse_field":99})j");
 	rt.UpsertJSON(default_namespace, R"j({"id":2, "sparse_field":null})j");
-	rt.UpsertJSON(default_namespace, R"j({"id":3}")j");
+	rt.UpsertJSON(default_namespace, R"j({"id":3})j");
 	rt.UpsertJSON(default_namespace, R"j({"id":4, "sparse_field":"50"})j");
 
 	auto qr = rt.Select(reindexer::Query(default_namespace).Where("sparse_field", CondLt, "100").Sort("id", SortOrder::Asc));
@@ -4441,8 +4627,8 @@ TEST_F(NsApi, ArrayDistinct) {
 	// clang-format off
 	const std::vector<std::string_view> docs = {
 		R"j({"id":0, "idx":[0, 10]})j",
-		R"j({"id":1, "idx":[10, 0]}")j",
-		R"j({"id":2, "idx":[1, 11]}")j",
+		R"j({"id":1, "idx":[10, 0]})j",
+		R"j({"id":2, "idx":[1, 11]})j",
 		R"j({"id":3, "idx":[0,10]})j",
 		R"j({"id":4, "idx":[0]})j",
 		R"j({"id":5, "idx":[]})j",

@@ -1,8 +1,10 @@
 #include <exception>
 #include "asyncreplthread.h"
+#include "cluster/clustercontrolrequest.h"
 #include "cluster/consts.h"
 #include "cluster/sharding/shardingcontrolrequest.h"
 #include "clusterreplthread.h"
+#include "clustertargetvalidator.h"
 #include "core/namespace/snapshot/snapshot.h"
 #include "core/reindexer_impl/reindexerimpl.h"
 #include "estl/algorithm.h"
@@ -36,6 +38,7 @@ using updates::NodeNetworkCheckRecord;
 using updates::SaveNewShardingCfgRecord;
 using updates::ApplyNewShardingCfgRecord;
 using updates::ResetShardingCfgRecord;
+using updates::AsyncReplicationCfgRecord;
 
 static bool isNsLifecycleRecord(updates::URType type) noexcept {
 	return type == updates::URType::AddNamespace || type == updates::URType::DropNamespace || type == updates::URType::CloseNamespace;
@@ -97,15 +100,19 @@ void NamespaceData::UpdateLsnOnRecord(const updates::UpdateRecord& rec) {
 }
 
 void Node::Reconnect(net::ev::dynamic_loop& loop, const ReplThreadConfig& config) {
+	Disconnect();
+	const auto opts =
+		client::ConnectOpts().CreateDBIfMissing().WithExpectedClusterID(config.ClusterID).WithReplicationSender(replicationSender);
+	// Error will be checked during the further requests
+	std::ignore = client.Connect(dsn, loop, opts);
+}
+
+void Node::Disconnect() noexcept {
 	if (connObserverId.has_value()) {
-		auto err = client.RemoveConnectionStateObserver(*connObserverId);
-		(void)err;	// ignored
+		std::ignore = client.RemoveConnectionStateObserver(*connObserverId);
 		connObserverId.reset();
 	}
 	client.Stop();
-	const auto opts = client::ConnectOpts().CreateDBIfMissing().WithExpectedClusterID(config.ClusterID);
-	auto err = client.Connect(dsn, loop, opts);
-	(void)err;	// ignored; Error will be checked during the further requests
 }
 }  // namespace repl_thread_impl
 
@@ -209,9 +216,21 @@ void ReplThread<BehaviourParamT>::Run(ReplThreadConfig config, const std::vector
 		rpcCfg.NetTimeout = std::chrono::seconds(config_.UpdatesTimeoutSec);
 		rpcCfg.EnableCompression = config_.EnableCompression;
 		rpcCfg.ReplToken = config_.LeaderReplToken;
-		for (const auto& nodeP : nodesList) {
-			nodes.emplace_back(nodeP.second.GetServerID(), nodeP.first, rpcCfg);
-			nodes.back().dsn = nodeP.second.GetRPCDsn();
+		for (const auto& [uid, nodeCfg] : nodesList) {
+			if constexpr (isClusterReplThread()) {
+				auto& node = nodes.emplace_back(nodeCfg.GetServerID(), uid, rpcCfg);
+				node.dsn = nodeCfg.GetRPCDsn();
+				node.replicationSender.clusterLeaderId = serverId_;
+			} else {
+				// Async targets have no server ID
+				auto& node = nodes.emplace_back(-1, uid, rpcCfg);
+				if (nodeCfg.IsClusterTarget()) {
+					node.replicationSender.clusterTarget = true;
+					node.clusterDsns = nodeCfg.GetDSNs();
+				} else {
+					node.dsn = nodeCfg.GetDSNs().front();
+				}
+			}
 		}
 
 		bhvParam_.AwaitReplPermission();
@@ -277,17 +296,7 @@ template <typename BehaviourParamT>
 void ReplThread<BehaviourParamT>::DisconnectNodes() {
 	coroutine::wait_group swg;
 	for (auto& node : nodes) {
-		loop.spawn(
-			swg,
-			[&node]() noexcept {
-				if (node.connObserverId.has_value()) {
-					auto err = node.client.RemoveConnectionStateObserver(*node.connObserverId);
-					(void)err;	// ignore
-					node.connObserverId.reset();
-				}
-				node.client.Stop();
-			},
-			k16kCoroStack);
+		loop.spawn(swg, [&node]() noexcept { node.Disconnect(); }, k16kCoroStack);
 	}
 	swg.wait();
 }
@@ -311,96 +320,219 @@ template <>
 void ReplThread<ClusterThreadParam>::updateNodeStatus(size_t, NodeStats::Status) {}
 
 template <typename BehaviourParamT>
+Error ReplThread<BehaviourParamT>::connectToClusterTargetLeader(Node& node) noexcept {
+	try {
+		const auto& dsns = node.clusterDsns;
+		const auto leaderIdx = ValidateClusterTarget(loop, config_, dsns);
+		if (!leaderIdx) {
+			return leaderIdx.error();
+		}
+		node.dsn = dsns[*leaderIdx];
+		node.Reconnect(loop, config_);
+		// Validator's sessions are closed already, so the replicating session is checked too
+		if (auto err = CheckClusterTargetCompatibility(node.client, node.dsn); !err.ok()) {
+			return err;
+		}
+		node.isLeaderValidated = true;
+		statsCollector_.OnActiveDsnChanged(node.uid, *leaderIdx);
+		logInfo("{}:{} Replicating to the secondary cluster's leader '{}'", serverId_, node.uid, node.dsn);
+	} CATCH_AND_RETURN
+	return Error();
+}
+
+template <typename BehaviourParamT>
+bool ReplThread<BehaviourParamT>::isClusterTargetLeader(Node& node) noexcept {
+	RaftInfo info;
+	const auto err = node.client.WithTimeout(kStatusCmdTimeout).GetRaftInfo(info);
+	if (err.ok() && info.role == RaftInfo::Role::Leader) {
+		return true;
+	}
+	logInfo("{}:{} '{}' is not the secondary cluster's leader anymore ({})", serverId_, node.uid, node.dsn,
+			err.ok() ? RaftInfo::RoleToStr(info.role) : std::string_view(err.whatStr()));
+	return false;
+}
+
+template <typename BehaviourParamT>
+void ReplThread<BehaviourParamT>::invalidateClusterTargetLeader(Node& node) noexcept {
+	if (std::exchange(node.isLeaderValidated, false)) {
+		statsCollector_.OnActiveDsnChanged(node.uid, std::nullopt);
+	}
+}
+
+template <>
+bool ReplThread<AsyncThreadParam>::isReplPermissionChanged(const Node& node) const noexcept {
+	return bhvParam_.GetReplPermission().epoch != node.replPermissionEpoch;
+}
+template <>
+bool ReplThread<ClusterThreadParam>::isReplPermissionChanged(const Node&) const noexcept {
+	return false;
+}
+
+// The suspended node does not keep the queued updates: they are covered by the full sync on the resume
+template <>
+void ReplThread<AsyncThreadParam>::discardSuspendedUpdates(Node& node) {
+	// The round ends with the empty read only, which subscribes the thread to the new updates
+	while (!terminate_) {
+		auto updatePtr = updates_->Read(node.nextUpdateId, std::this_thread::get_id());
+		if (!updatePtr) {
+			break;
+		}
+		if (updatePtr->IsUpdatesDropBlock) {
+			node.nextUpdateId = updatePtr->ID() + 1;
+			continue;
+		}
+		node.nextUpdateId = std::max(updatePtr->ID(), node.nextUpdateId);
+		// Invalidated block is read again as the updates drop block
+		for (uint16_t offset = node.nextUpdateId - updatePtr->ID(); offset < updatePtr->Count() && !updatePtr->IsInvalidated(); ++offset) {
+			++node.nextUpdateId;
+			const auto& nsName = updatePtr->GetUpdate(offset).Data().NsName();
+			if (!nsName.empty() && bhvParam_.IsNamespaceInConfig(node.uid, nsName)) {
+				// Reconciliation on the resume drops the namespace on the target, if it is absent here
+				std::ignore = node.NsData(nsName);
+			}
+			// Async updates have no results to await, but their erasure requires the emitter's flag
+			constexpr bool kIsEmitter = true;
+			std::ignore = updatePtr->OnUpdateHandled(node.uid, consensusCnt_, requiredReplicas_, offset, kIsEmitter, Error());
+		}
+	}
+}
+
+// Async replication of the node, which is not allowed to replicate (e.g. is not the RAFT leader), is suspended without the connection,
+// until the permission is given. Returns true, if the replication has been suspended
+template <>
+bool ReplThread<AsyncThreadParam>::suspendWhileForbidden(Node& node) {
+	auto permission = bhvParam_.GetReplPermission();
+	node.SetReplPermissionEpoch(permission.epoch);
+	if (permission.error.ok()) {
+		return false;
+	}
+	logInfo("{}:{} Replication is suspended: {}", serverId_, node.uid, permission.error.whatStr());
+	invalidateClusterTargetLeader(node);
+	node.Disconnect();
+	updateNodeStatus(node.uid, NodeStats::Status::None);
+	statsCollector_.OnSyncStateChanged(node.uid, NodeStats::SyncState::Suspended);
+	statsCollector_.SaveNodeError(node.uid, Error());
+	while (!terminate_) {
+		discardSuspendedUpdates(node);
+		permission = bhvParam_.GetReplPermission();
+		if (permission.error.ok()) {
+			node.SetReplPermissionEpoch(permission.epoch);
+			logInfo("{}:{} Replication is resumed", serverId_, node.uid);
+			break;
+		}
+		if (!node.updateNotifier->pop().second) {
+			break;
+		}
+	}
+	return true;
+}
+
+template <>
+bool ReplThread<AsyncThreadParam>::awaitReplPermission(Node& node) {
+	const bool wasSuspended = suspendWhileForbidden(node);
+	statsCollector_.OnSyncStateChanged(node.uid, NodeStats::SyncState::AwaitingResync);
+	return wasSuspended;
+}
+template <>
+bool ReplThread<ClusterThreadParam>::awaitReplPermission(Node& node) {
+	statsCollector_.OnSyncStateChanged(node.uid, NodeStats::SyncState::AwaitingResync);
+	// Is unknown until the push. Is reset before awaiting the leadership, so the previous term's values are not shown
+	statsCollector_.SaveNodeAsyncReplConfig(node.uid, AsyncReplConfigStats());
+	bhvParam_.AwaitReplPermission();
+	return false;
+}
+
+template <typename BehaviourParamT>
 void ReplThread<BehaviourParamT>::nodeReplicationRoutine(Node& node) {
 	Error err;
 	bool expectingReconnect = true;
 	while (!terminate_) {
-		statsCollector_.OnSyncStateChanged(node.uid, NodeStats::SyncState::AwaitingResync);
-		bhvParam_.AwaitReplPermission();
+		const bool wasSuspended = awaitReplPermission(node);
 		if (terminate_) {
 			break;
 		}
-		if (expectingReconnect && (!err.ok() || !node.client.WithTimeout(kStatusCmdTimeout).Status(true).ok())) {
+		if (wasSuspended) {
+			logInfo("{}:{} Reconnecting... Reason: Replication is resumed", serverId_, node.uid);
+			node.Reconnect(loop, config_);
+		} else if (expectingReconnect && (!err.ok() || !node.client.WithTimeout(kStatusCmdTimeout).Status(true).ok())) {
 			logInfo("{}:{} Reconnecting... Reason: {}", serverId_, node.uid, err.ok() ? "Not connected yet" : ("Error: " + err.whatStr()));
 			node.Reconnect(loop, config_);
 		}
-		LogLevel logLevel = LogTrace;
-		err = checkIfReplicationAllowed(node, logLevel);
-		statsCollector_.SaveNodeError(node.uid, err);  // Reset last node error after checking node replication allowance
+		err = prepareReplicationTarget(node);
+		statsCollector_.SaveNodeError(node.uid, err);  // Resets the last error, if the target is fine
+		expectingReconnect = err.ok();
 		if (err.ok()) {
-			expectingReconnect = true;
-			if (!node.connObserverId.has_value()) {
-				// NOLINTNEXTLINE(bugprone-exception-escape) TODO: Currently there are no good ways to recover, crash is intended
-				auto connObserverId = node.client.AddConnectionStateObserver([this, &node](const Error& err) noexcept {
-					if (!err.ok() && updates_ && !terminate_) {
-						logInfo("{}:{} Connection error: {}", serverId_, node.uid, err.whatStr());
-						UpdatesContainer recs;
-						recs.emplace_back(updates::URType::NodeNetworkCheck, node.uid, false);
-						node.requireResync = true;
-						std::pair<Error, bool> res = updates_->template PushAsync<true>(std::move(recs));
-						if (!res.first.ok()) {
-							logWarn("Error while Pushing updates queue: {}", res.first.what());
-						}
-					}
-				});
-				if (connObserverId.has_value()) {
-					node.connObserverId = connObserverId.value();
-				} else {
-					err = connObserverId.error();
-				}
-			}
-
-			const auto nsList = generateSyncNssList(node);
-			if (nsList) {
-				statsCollector_.OnEnqueueNamespacesSync(node.uid, nsList->size());
-			}
-			if (err.ok() && nsList) {
-				err = nodeReplicationImpl(node, *nsList);
-			} else if (err.ok()) {
-				err = nsList.error();
-			}
+			err = nodeReplicationImpl(node);
 			statsCollector_.SaveNodeError(node.uid, err);
 		} else {
-			expectingReconnect = false;
-			log_.Log(logLevel, [&] { rtfmt("{}:{} Replication is not allowed: {}", serverId_, node.uid, err.whatStr()); });
+			logError("{}:{} Replication is not allowed: {}", serverId_, node.uid, err.whatStr());
 		}
-		// Wait before next sync retry
-		constexpr auto kGranularSleepInterval = std::chrono::milliseconds(150);
-		auto awaitTime = isTxCopyError(err) ? kAwaitNsCopyInterval : std::chrono::milliseconds(config_.RetrySyncIntervalMSec);
-		if (!terminate_) {
-			if (err.ok()) {
-				logTrace("{}:{} Doing resync...", serverId_, node.uid);
-				continue;
-			}
-			bhvParam_.OnNodeBecameUnsynchonized(node.uid);
-			updateNodeStatus(node.uid, NodeStats::Status::Offline);
-			statsCollector_.OnSyncStateChanged(node.uid, NodeStats::SyncState::AwaitingResync);
+		// Errors after the change of the permission are not the target's ones: the replication is suspended or resynced at once
+		if (terminate_ || isReplPermissionChanged(node)) {
+			continue;
 		}
-		while (!terminate_ && awaitTime.count() > 0) {
-			const auto diff = std::min(awaitTime, kGranularSleepInterval);
-			awaitTime -= diff;
-			loop.sleep(diff);
-
-			if (isTimeoutError(err)) {
-				break;
-			}
-			if (isNetworkError(err) || isLeaderChangedError(err)) {
-				const bool retrySync = handleUpdatesWithError(node, err);
-				if (retrySync) {
-					break;
-				}
-			}
+		if (err.ok()) {
+			logTrace("{}:{} Doing resync...", serverId_, node.uid);
+			continue;
 		}
+		if (node.isLeaderValidated && !isClusterTargetLeader(node)) {
+			invalidateClusterTargetLeader(node);
+		}
+		bhvParam_.OnNodeBecameUnsynchonized(node.uid);
+		updateNodeStatus(node.uid, NodeStats::Status::Offline);
+		statsCollector_.OnSyncStateChanged(node.uid, NodeStats::SyncState::AwaitingResync);
+		awaitSyncRetry(node, err);
 	}
 	if (terminate_) {
 		logTrace("{}:{} Node replication routine was terminated", serverId_, node.uid);
 	}
-	if (node.connObserverId.has_value()) {
-		auto err = node.client.RemoveConnectionStateObserver(*node.connObserverId);
-		(void)err;	// ignore; Error does not matter here
-		node.connObserverId.reset();
+	node.Disconnect();
+}
+
+template <typename BehaviourParamT>
+void ReplThread<BehaviourParamT>::awaitSyncRetry(Node& node, const Error& err) {
+	constexpr auto kGranularSleepInterval = std::chrono::milliseconds(150);
+	auto awaitTime = isTxCopyError(err) ? kAwaitNsCopyInterval : std::chrono::milliseconds(config_.RetrySyncIntervalMSec);
+	while (!terminate_ && awaitTime.count() > 0) {
+		const auto diff = std::min(awaitTime, kGranularSleepInterval);
+		awaitTime -= diff;
+		loop.sleep(diff);
+		if (isTimeoutError(err) || isReplPermissionChanged(node)) {
+			return;
+		}
+		if ((isNodeUnavailableError(err) || isLeaderChangedError(err)) && handleUpdatesWithError(node, err)) {
+			return;
+		}
 	}
-	node.client.Stop();
+}
+
+template <typename BehaviourParamT>
+Error ReplThread<BehaviourParamT>::addConnectionObserver(Node& node) noexcept {
+	try {
+		if (node.connObserverId.has_value()) {
+			return Error();
+		}
+		// NOLINTNEXTLINE(bugprone-exception-escape) TODO: Currently there are no good ways to recover, crash is intended
+		auto connObserverId = node.client.AddConnectionStateObserver([this, &node](const Error& err) noexcept {
+			if (!err.ok() && updates_ && !terminate_) {
+				logInfo("{}:{} Connection error: {}", serverId_, node.uid, err.whatStr());
+				// The client reconnects transparently, while the leader may be restarted with the incompatible version
+				invalidateClusterTargetLeader(node);
+				UpdatesContainer recs;
+				recs.emplace_back(updates::URType::NodeNetworkCheck, node.uid, false);
+				node.requireResync = true;
+				std::pair<Error, bool> res = updates_->template PushAsync<true>(std::move(recs));
+				if (!res.first.ok()) {
+					logWarn("Error while Pushing updates queue: {}", res.first.what());
+				}
+			}
+		});
+		if (!connObserverId.has_value()) {
+			return connObserverId.error();
+		}
+		node.connObserverId = connObserverId.value();
+		return Error();
+	} CATCH_AND_RETURN
 }
 
 template <>
@@ -415,6 +547,9 @@ Error ReplThread<ClusterThreadParam>::syncShardingConfig(Node& node) noexcept {
 	//////////////////////////////////////////////////////////////////////////////
 	try {
 		for (size_t i = 0; i < kMaxRetriesOnRoleSwitchAwait; ++i) {
+			if (terminate_) [[unlikely]] {
+				return Error(errCanceled, "{}:{} Terminated", serverId_, node.uid);
+			}
 			ReplicationStateV2 replState;
 			auto err = node.client.GetReplState(std::string_view(), replState);
 
@@ -454,6 +589,86 @@ Error ReplThread<ClusterThreadParam>::syncShardingConfig(Node& node) noexcept {
 	} CATCH_AND_RETURN
 }
 
+template <>
+Error ReplThread<ClusterThreadParam>::sendAsyncReplicationConfig(Node& node, const AsyncReplConfigSource& source,
+																 std::optional<int64_t>& appliedSourceId) noexcept {
+	try {
+		BindingCapabilities caps;
+		if (auto err = node.client.GetServerCapabilities(caps); !err.ok()) {
+			return err;
+		}
+		if (!caps.HasAsyncClusterReplication()) {
+			logWarn("{}:{} Follower does not support leader's async replication config", serverId_, node.uid);
+			// Older nodes do not keep the source and vote without it on the elections
+			appliedSourceId = ShardingSourceId::NotSet;
+			return Error();
+		}
+		ClusterControlResponseData response;
+		auto err = node.client.WithLSN(lsn_t(0, serverId_))
+					   .ClusterControlRequest(ClusterControlRequestData{ApplyLeaderAsyncReplConfigCommand{source}}, response);
+		if (err.ok() && response.type == ClusterControlRequestData::Type::ApplyLeaderAsyncReplConfig) {
+			appliedSourceId = std::get<ApplyLeaderAsyncReplConfigCommand>(response.data).sourceId;
+		}
+		return err;
+	} CATCH_AND_RETURN
+}
+
+template <>
+Error ReplThread<ClusterThreadParam>::applyAsyncReplicationConfig(Node& node, const AsyncReplConfigSource& source) noexcept {
+	AsyncReplConfigStats stats;
+	stats.applyError = sendAsyncReplicationConfig(node, source, stats.sourceId);
+	statsCollector_.SaveNodeAsyncReplConfig(node.uid, stats);
+	return stats.applyError;
+}
+
+template <>
+Error ReplThread<ClusterThreadParam>::syncAsyncReplicationConfig(Node& node) noexcept {
+	try {
+		node.asyncConfigPushedAtQueueId = 0;
+		if (auto rejection = bhvParam_.CheckAsyncReplConfigAccepted(); !rejection.ok()) {
+			logWarn("{}:{} Async replication config is not sent: {}", serverId_, node.uid, rejection.whatStr());
+			return Error();
+		}
+		// Is read before the config: the action publishes its config before queueing it
+		const uint64_t queueId = updates_->GetNextUpdateID();
+		auto err = applyAsyncReplicationConfig(node, *thisNode.asyncReplConfig_.GetSource());
+		if (err.ok()) {
+			node.asyncConfigPushedAtQueueId = queueId;
+		}
+		return err;
+	} CATCH_AND_RETURN
+}
+
+template <>
+Error ReplThread<ClusterThreadParam>::setNamespaceOwnership(Node& node, std::string_view nsName, IsPrimary isPrimary) noexcept {
+	try {
+		BindingCapabilities caps;
+		if (auto err = node.client.GetServerCapabilities(caps); !err.ok()) {
+			return err;
+		}
+		// Older followers would apply the whole cluster operation status
+		if (!caps.HasAsyncClusterReplication()) {
+			return Error(errVersion, "Follower does not support the namespaces, replicated from the primary cluster");
+		}
+		logTrace("{}:{}:{} Setting namespace ownership on follower: is_primary={}", serverId_, node.uid, nsName, *isPrimary);
+		return node.client.WithLSN(lsn_t(0, serverId_)).SetClusterOperationStatus(nsName, ClusterOperationStatus{{}, *isPrimary});
+	} CATCH_AND_RETURN
+}
+
+template <>
+Error ReplThread<ClusterThreadParam>::syncNamespaceOwnership(Node& node, std::string_view nsName, IsPrimary isPrimaryOnFollower) noexcept {
+	try {
+		ReplicationStateV2 localState;
+		const RdxDeadlineContext deadlineCtx(kLocalCallsTimeout, &terminateCtx_);
+		auto err = thisNode.GetReplState(nsName, localState, RdxContext().WithCancelCtx(deadlineCtx));
+		if (!err.ok()) {
+			return err.code() == errNotFound ? Error() : err;
+		}
+		const IsPrimary isPrimary{localState.clusterStatus.isPrimary};
+		return isPrimary == isPrimaryOnFollower ? Error() : setNamespaceOwnership(node, nsName, isPrimary);
+	} CATCH_AND_RETURN
+}
+
 template <typename BehaviourParamT>
 bool ReplThread<BehaviourParamT>::needForceSyncOnLogicError(const Error& err) const noexcept {
 	return config_.ForceSyncOnLogicError && !isNetworkError(err) && !isTimeoutError(err);
@@ -463,7 +678,7 @@ template <typename BehaviourParamT>
 Expected<std::vector<NamespaceDef>> ReplThread<BehaviourParamT>::generateSyncNssList(const Node& node) const noexcept {
 	std::vector<NamespaceDef> nsList;
 	logTrace("{}:{} Trying to collect local namespaces...", serverId_, node.uid);
-	const RdxDeadlineContext deadlineCtx(kLocalCallsTimeout);
+	const RdxDeadlineContext deadlineCtx(kLocalCallsTimeout, &terminateCtx_);
 	auto err = thisNode.EnumNamespaces(nsList, EnumNamespacesOpts().OnlyNames().HideSystem().HideTemporary(),
 									   RdxContext().WithCancelCtx(deadlineCtx));
 	if (!err.ok()) {
@@ -518,87 +733,12 @@ Error ReplThread<BehaviourParamT>::namespacesSyncImpl(Node& node, std::span<cons
 		// NOLINTNEXTLINE(rx-perf-lambda-to-std-function-allocation)
 		loop.spawn(localWg, [this, &integralError, &node, syncMode, routineCtx = std::move(routineCtx)]() mutable noexcept {
 			// 3.1) Perform wal-sync/force-sync for specified namespace in separated routine
-			try {
-				auto logGrd = MakeScopeGuard(
-					[&] { logInfo("{}:{} Sync routine for '{}' was completed", serverId_, node.uid, routineCtx->ns.Name()); });
-				auto& ns = routineCtx->ns;
-				ReplicationStateV2 replState;
-				for (size_t i = 0; i < kMaxRetriesOnRoleSwitchAwait && integralError.ok(); ++i) {
-					auto err = node.client.GetReplState(ns.Name(), replState);
-					bool nsExists = true;
-					if (err.code() == errNotFound) {
-						nsExists = false;
-						logInfo("{}:{} Namespace does not exist on remote node. Trying to get repl state for whole DB", serverId_,
-								node.uid);
-						err = node.client.GetReplState(std::string_view(), replState);
-					}
-					if (!bhvParam_.IsLeader() && integralError.ok()) {
-						integralError = Error(errParams, "Leader was switched");
-						return;
-					} else if (!integralError.ok()) {
-						return;
-					}
-					if (err.ok()) {
-						statsCollector_.OnSyncStateChanged(node.uid, NodeStats::SyncState::Syncing);
-						updateNodeStatus(node.uid, NodeStats::Status::Online);
-						if constexpr (isClusterReplThread()) {
-							if (replState.clusterStatus.role != ClusterOperationStatus::Role::ClusterReplica ||
-								replState.clusterStatus.leaderId != serverId_) {
-								// Await transition
-								logTrace("{}:{} Awaiting NS role switch on remote node", serverId_, node.uid);
-								loop.sleep(kRoleSwitchStepTime);
-								// TODO: Check if cluster is configured on remote node
-								continue;
-							}
-						} else {
-							if (nsExists && (replState.clusterStatus.role != ClusterOperationStatus::Role::SimpleReplica ||
-											 replState.clusterStatus.leaderId != serverId_)) {
-								logTrace("{}:{} Switching role for '{}' on remote node", serverId_, node.uid, ns.Name());
-								err = node.client.WithEmitterServerId(serverId_).SetClusterOperationStatus(
-									ns.Name(), ClusterOperationStatus{serverId_, ClusterOperationStatus::Role::SimpleReplica});
-								if (err.ok()) {
-									// Renew remote replState after role switch to avoid races between remote's users and replication
-									err = node.client.GetReplState(ns.Name(), replState);
-								}
-							}
-						}
-					} else {
-						logWarn("{}:{} Unable to get repl state: {}", serverId_, node.uid, err.whatStr());
-					}
-
-					if (err.ok()) {
-						if (!nsExists) {
-							replState = ReplicationStateV2();
-						}
-						err = syncNamespace(node, ns.Name(), replState, syncMode);
-						if (!err.ok()) {
-							logWarn("{}:{}:{} Namespace sync error: {}", serverId_, node.uid, ns.Name(), err.whatStr());
-							if (err.code() == errChecksumMismatch || needForceSyncOnLogicError(err)) {
-								replState = ReplicationStateV2();
-								err = syncNamespace(node, ns.Name(), replState, syncMode);
-								if (!err.ok()) {
-									logWarn("{}:{}:{} Namespace sync error (resync due to {}): {}", serverId_, node.uid, ns.Name(),
-											err.code() == errChecksumMismatch ? "checksum mismatch" : "logic error", err.whatStr());
-								}
-							}
-						}
-					}
-					if (!err.ok() && integralError.ok()) {
-						integralError = std::move(err);
-					}
-					if (integralError.ok()) {
-						statsCollector_.OnNamespaceSynchronized(node.uid);
-					}
-					return;
-				}
-
-				if (integralError.ok()) {
-					integralError = Error(errTimeout, "{}:{}:{} Unable to sync namespace", serverId_, node.uid, ns.Name());
-				}
-			} catch (std::exception& e) {
-				if (integralError.ok()) {
-					integralError = e;
-				}
+			auto err = namespaceSyncRoutine(node, routineCtx->ns.Name(), syncMode, integralError);
+			if (!err.ok() && integralError.ok()) {
+				integralError = std::move(err);
+			}
+			if (integralError.ok()) {
+				statsCollector_.OnNamespaceSynchronized(node.uid);
 			}
 		});
 	}
@@ -608,7 +748,123 @@ Error ReplThread<BehaviourParamT>::namespacesSyncImpl(Node& node, std::span<cons
 }
 
 template <typename BehaviourParamT>
-Error ReplThread<BehaviourParamT>::nodeReplicationImpl(Node& node, const std::vector<NamespaceDef>& nsList) {
+Error ReplThread<BehaviourParamT>::namespaceSyncRoutine(Node& node, const NamespaceName& nsName, SyncMode syncMode,
+														const Error& integralError) noexcept {
+	try {
+		auto logGrd = MakeScopeGuard([&] { logInfo("{}:{} Sync routine for '{}' was completed", serverId_, node.uid, nsName); });
+		ReplicationStateV2 replState;
+		for (size_t i = 0; i < kMaxRetriesOnRoleSwitchAwait && integralError.ok(); ++i) {
+			if (terminate_) [[unlikely]] {
+				return Error(errCanceled, "{}:{}:{} Terminated", serverId_, node.uid, nsName);
+			}
+			auto err = node.client.GetReplState(nsName, replState);
+			bool nsExists = true;
+			if (err.code() == errNotFound) {
+				nsExists = false;
+				logInfo("{}:{} Namespace does not exist on remote node. Trying to get repl state for whole DB", serverId_, node.uid);
+				err = node.client.GetReplState(std::string_view(), replState);
+			}
+			if (!bhvParam_.IsLeader() && integralError.ok()) {
+				return Error(errParams, "Leader was switched");
+			} else if (!integralError.ok()) {
+				return integralError;
+			}
+			if (err.ok()) {
+				statsCollector_.OnSyncStateChanged(node.uid, NodeStats::SyncState::Syncing);
+				updateNodeStatus(node.uid, NodeStats::Status::Online);
+				if constexpr (isClusterReplThread()) {
+					if (replState.clusterStatus.role != ClusterOperationStatus::Role::ClusterReplica ||
+						replState.clusterStatus.leaderId != serverId_) {
+						// Await transition
+						logTrace("{}:{} Awaiting NS role switch on remote node", serverId_, node.uid);
+						loop.sleep(kRoleSwitchStepTime);
+						// TODO: Check if cluster is configured on remote node
+						continue;
+					}
+				} else if (nsExists) {
+					err = markExistingRemoteNs(node, nsName, replState);
+				}
+			} else {
+				logWarn("{}:{} Unable to get repl state: {}", serverId_, node.uid, err.whatStr());
+			}
+
+			if (err.ok()) {
+				if (!nsExists) {
+					replState = ReplicationStateV2();
+				}
+				err = syncNamespace(node, nsName, replState, syncMode);
+				if (!err.ok()) {
+					logWarn("{}:{}:{} Namespace sync error: {}", serverId_, node.uid, nsName, err.whatStr());
+					if (err.code() == errChecksumMismatch || needForceSyncOnLogicError(err)) {
+						replState = ReplicationStateV2();
+						err = syncNamespace(node, nsName, replState, syncMode);
+						if (!err.ok()) {
+							logWarn("{}:{}:{} Namespace sync error (resync due to {}): {}", serverId_, node.uid, nsName,
+									err.code() == errChecksumMismatch ? "checksum mismatch" : "logic error", err.whatStr());
+						}
+					}
+				}
+				if constexpr (isClusterReplThread()) {
+					if (err.ok()) {
+						err = syncNamespaceOwnership(node, nsName, IsPrimary(replState.clusterStatus.isPrimary));
+					}
+				}
+			}
+			return err;
+		}
+		return Error(errTimeout, "{}:{}:{} Unable to sync namespace", serverId_, node.uid, nsName);
+	} CATCH_AND_RETURN
+}
+
+// Async replication only: makes the existing remote namespace a replica of this node and renews its replication state
+template <typename BehaviourParamT>
+Error ReplThread<BehaviourParamT>::markExistingRemoteNs(Node& node, std::string_view nsName, ReplicationStateV2& replState) noexcept {
+	try {
+		Error err;
+		if (node.IsClusterTarget()) {
+			if (!replState.clusterStatus.isPrimary) {
+				return Error();
+			}
+			logInfo("{}:{} Taking ownership of '{}' on the secondary cluster", serverId_, node.uid, nsName);
+			err = node.client.WithLSN(lsn_t(0, serverId_)).SetClusterOperationStatus(nsName, ClusterOperationStatus{{}, false});
+		} else {
+			if (replState.clusterStatus.role == ClusterOperationStatus::Role::SimpleReplica &&
+				replState.clusterStatus.leaderId == serverId_) {
+				return Error();
+			}
+			logTrace("{}:{} Switching role for '{}' on remote node", serverId_, node.uid, nsName);
+			err = node.client.WithEmitterServerId(serverId_).SetClusterOperationStatus(
+				nsName, ClusterOperationStatus{{serverId_, ClusterOperationStatus::Role::SimpleReplica}});
+		}
+		if (!err.ok()) {
+			return err;
+		}
+		return node.client.GetReplState(nsName, replState);
+	} CATCH_AND_RETURN
+}
+
+// Async replication only: makes the namespace, just created on the remote node by this node, a replica of this node
+template <typename BehaviourParamT>
+Error ReplThread<BehaviourParamT>::markNewRemoteNs(Node& node, client::CoroReindexer& client, std::string_view nsName) noexcept {
+	// Namespaces of the cluster target are created in the non-primary state
+	if (node.IsClusterTarget()) {
+		return Error();
+	}
+	return client.WithEmitterServerId(serverId_).SetClusterOperationStatus(
+		nsName, ClusterOperationStatus{{serverId_, ClusterOperationStatus::Role::SimpleReplica}});
+}
+
+template <typename BehaviourParamT>
+Error ReplThread<BehaviourParamT>::nodeReplicationImpl(Node& node) {
+	if (auto err = addConnectionObserver(node); !err.ok()) {
+		return err;
+	}
+	const auto syncNss = generateSyncNssList(node);
+	if (!syncNss) {
+		return syncNss.error();
+	}
+	const std::vector<NamespaceDef>& nsList = *syncNss;
+	statsCollector_.OnEnqueueNamespacesSync(node.uid, nsList.size());
 	node.requireResync = false;
 	logTrace("{}:{} Performing ns data reconciliation...", serverId_, node.uid);
 	NsNamesHashSetT openOnLeader(nsList.size());
@@ -627,7 +883,7 @@ Error ReplThread<BehaviourParamT>::nodeReplicationImpl(Node& node, const std::ve
 			continue;
 		}
 		ReindexerImpl::NamespacePresence presence{};
-		const RdxDeadlineContext deadlineCtx(kLocalCallsTimeout);
+		const RdxDeadlineContext deadlineCtx(kLocalCallsTimeout, &terminateCtx_);
 		if (auto err = thisNode.GetNamespacePresence(nsDataIt->first, presence, RdxContext().WithCancelCtx(deadlineCtx)); !err.ok()) {
 			return err;
 		}
@@ -644,6 +900,10 @@ Error ReplThread<BehaviourParamT>::nodeReplicationImpl(Node& node, const std::ve
 			case ReindexerImpl::NamespacePresence::Absent: {
 				// Lost Drop (or never-created ns). Cluster forbids Close without drop, so the same
 				// reconstruction applies to both async and RAFT threads.
+				// Local namespaces of the former leader may be outdated, e.g. the namespace may be recreated by the new one
+				if (!bhvParam_.IsLeader()) {
+					return Error(errParams, "Leader was switched");
+				}
 				logInfo("{}:{}:{} Namespace is absent on leader. Dropping it on follower (reconciliation)", serverId_, node.uid,
 						nsDataIt->first);
 				auto err = node.client.WithLSN(lsn_t(0, serverId_)).DropNamespace(nsDataIt->first);
@@ -665,6 +925,13 @@ Error ReplThread<BehaviourParamT>::nodeReplicationImpl(Node& node, const std::ve
 			logWarn("{}", err.what());
 			return err;
 		}
+		// Before the updates loop, which skips the queued configs, covered by the pushed one
+		if (auto err = syncAsyncReplicationConfig(node); !err.ok()) {
+			// The push is not retried until the reconnect, so its error is shown in the node's stats
+			err = Error(err.code(), "Unable to apply leader's async replication config on follower: {}", err.whatStr());
+			logWarn("{}:{} {}", serverId_, node.uid, err.whatStr());
+			statsCollector_.SaveNodeError(node.uid, err);
+		}
 	}
 
 	// 3) Perform wal-sync/force-sync for node's namespaces
@@ -674,6 +941,7 @@ Error ReplThread<BehaviourParamT>::nodeReplicationImpl(Node& node, const std::ve
 	}
 	updateNodeStatus(node.uid, NodeStats::Status::Online);
 	statsCollector_.OnSyncStateChanged(node.uid, NodeStats::SyncState::OnlineReplication);
+	node.unavailabilityCheck = Node::UnavailabilityCheck::NotStarted;
 
 	// 4) Sending updates for this namespace
 	const UpdateApplyStatus res = nodeUpdatesHandlingLoop(node);
@@ -732,7 +1000,7 @@ Error ReplThread<BehaviourParamT>::handleMissingLeaderNs(Node& node, client::Cor
 
 	auto loadPresence = [this, &nsName](Presence& presence) -> Error {
 		presence = Presence{};
-		const RdxDeadlineContext deadlineCtx(kLocalCallsTimeout);
+		const RdxDeadlineContext deadlineCtx(kLocalCallsTimeout, &terminateCtx_);
 		return thisNode.GetNamespacePresence(nsName, presence, RdxContext().WithCancelCtx(deadlineCtx));
 	};
 
@@ -742,7 +1010,7 @@ Error ReplThread<BehaviourParamT>::handleMissingLeaderNs(Node& node, client::Cor
 	}
 
 	if (presence == Presence::Open && allowOpenRetry) {
-		const RdxDeadlineContext deadlineCtx(kLocalCallsTimeout);
+		const RdxDeadlineContext deadlineCtx(kLocalCallsTimeout, &terminateCtx_);
 		auto err = thisNode.GetReplState(nsName, retryLeaderState, RdxContext().WithCancelCtx(deadlineCtx));
 		if (err.ok()) {
 			logInfo("{}:{}:{} Namespace reappeared on leader at {}. Retrying sync", serverId_, node.uid, nsName, stage);
@@ -822,7 +1090,7 @@ Error ReplThread<BehaviourParamT>::syncNamespace(Node& node, const NamespaceName
 		auto client = node.client.WithTimeout(std::chrono::seconds(config_.SyncTimeoutSec));
 		TmpNsGuard tmpNsGuard{client, serverId_, log_};
 
-		RdxDeadlineContext deadlineCtx(kLocalCallsTimeout);
+		RdxDeadlineContext deadlineCtx(kLocalCallsTimeout, &terminateCtx_);
 		auto err = thisNode.GetReplState(nsName, localState, RdxContext().WithCancelCtx(deadlineCtx));
 		if (!err.ok()) {
 			if (err.code() != errNotFound) {
@@ -867,7 +1135,7 @@ Error ReplThread<BehaviourParamT>::syncNamespace(Node& node, const NamespaceName
 			}
 		}
 
-		deadlineCtx = RdxDeadlineContext(kLocalCallsTimeout);
+		deadlineCtx = RdxDeadlineContext(kLocalCallsTimeout, &terminateCtx_);
 		err = thisNode.GetSnapshot(nsName, SnapshotOpts(requiredLsn, config_.MaxWALDepthOnForceSync), snapshot,
 								   RdxContext().WithCancelCtx(deadlineCtx));
 		if (!err.ok()) {
@@ -886,7 +1154,7 @@ Error ReplThread<BehaviourParamT>::syncNamespace(Node& node, const NamespaceName
 			if (!retrySync) {
 				return Error();
 			}
-			deadlineCtx = RdxDeadlineContext(kLocalCallsTimeout);
+			deadlineCtx = RdxDeadlineContext(kLocalCallsTimeout, &terminateCtx_);
 			err = thisNode.GetSnapshot(nsName, SnapshotOpts(requiredLsn, config_.MaxWALDepthOnForceSync), snapshot,
 									   RdxContext().WithCancelCtx(deadlineCtx));
 			if (err.code() == errNotFound) {
@@ -916,12 +1184,16 @@ Error ReplThread<BehaviourParamT>::syncNamespace(Node& node, const NamespaceName
 			if (!err.ok()) {
 				return err;
 			}
-			if constexpr (std::is_same_v<BehaviourParamT, AsyncThreadParam>) {
-				err = client.WithEmitterServerId(serverId_).SetClusterOperationStatus(
-					tmpNsGuard.tmpNsName, ClusterOperationStatus{serverId_, ClusterOperationStatus::Role::SimpleReplica});
-				if (!err.ok()) {
-					return err;
+			if constexpr (isClusterReplThread()) {
+				// Ownership is set before the rename, so the replicated namespace is never writable on the follower
+				if (!snapshot.ClusterOperationStat().isPrimary) {
+					err = setNamespaceOwnership(node, tmpNsGuard.tmpNsName, IsPrimary_False);
 				}
+			} else {
+				err = markNewRemoteNs(node, client, tmpNsGuard.tmpNsName);
+			}
+			if (!err.ok()) {
+				return err;
 			}
 			replNsName = tmpNsGuard.tmpNsName;
 		} else {
@@ -1109,6 +1381,15 @@ UpdateApplyStatus ReplThread<BehaviourParamT>::nodeUpdatesHandlingLoop(Node& nod
 					if (!res.err.ok()) {
 						--node.nextUpdateId;  // Have to read this update again
 						break;
+					}
+					if (const uint64_t eventId = updatePtr->ID() + offset;
+						it.Type() == updates::URType::ApplyAsyncReplicationConfig && eventId < node.asyncConfigPushedAtQueueId) {
+						logTrace("{}:{} Skipping async replication config, id: {} (covered by the config, pushed at {})", serverId_,
+								 node.uid, eventId, node.asyncConfigPushedAtQueueId);
+						std::ignore = updatePtr->OnUpdateHandled(node.uid, consensusCnt_, requiredReplicas_, offset,
+																 it.EmitterServerID() == node.serverId, Error());
+						bhvParam_.OnUpdateSucceed(node.uid, eventId);
+						continue;
 					}
 
 					logTrace("{}:{} Applying db-level update with type {} (empty ns name), id: {}, ns version: {}, lsn: {}", serverId_,
@@ -1308,28 +1589,47 @@ bool ReplThread<BehaviourParamT>::handleUpdatesWithError(Node& node, const Error
 				continue;
 			}
 			const auto& nsName = it.NsName();
+			if (updatePtr->IsInvalidated()) {
+				logTrace("{}:{}:{} Update {} was invalidated", serverId_, node.uid, nsName, updatePtr->ID());
+				break;
+			}
 			if (!nsName.empty() && !bhvParam_.IsNamespaceInConfig(node.uid, nsName)) {
+				std::ignore = updatePtr->OnUpdateHandled(node.uid, consensusCnt_, requiredReplicas_, offset, false, Error());
 				continue;
+			}
+			if (!nsName.empty()) {
+				// Reconciliation on the reconnect drops the namespace on the node, if it is absent here
+				std::ignore = node.NsData(nsName);
 			}
 
 			if (it.Type() == updates::URType::AddNamespace || it.Type() == updates::URType::DropNamespace) {
 				bhvParam_.OnNewNsAppearance(nsName);
 			}
 
-			if (updatePtr->IsInvalidated()) {
-				logTrace("{}:{}:{} Update {} was invalidated", serverId_, node.uid, nsName, updatePtr->ID());
-				break;
-			}
-
 			assert(it.EmitterServerID() != serverId_);
 			const bool isEmitter = it.EmitterServerID() == node.serverId;
-			if (isEmitter) {
-				--node.nextUpdateId;
-				return true;  // Retry sync after receiving update from offline node
+			// FIXME: #2552 This check works incorrectly for async replication: node.serverId and EmitterServerID of most async updates are
+			// -1. Fast resync is kept for the target RAFT-clusters only: it detects their leader's switch
+			const bool isOwnUpdate = isEmitter && (isClusterReplThread() || node.IsClusterTarget());
+			if (isOwnUpdate) {
+				switch (node.unavailabilityCheck) {
+					case Node::UnavailabilityCheck::NotStarted:
+						node.unavailabilityCheck = Node::UnavailabilityCheck::SyncRetried;
+						--node.nextUpdateId;
+						return true;  // Retry sync after receiving update from offline node
+					case Node::UnavailabilityCheck::SyncRetried:
+						node.unavailabilityCheck = Node::UnavailabilityCheck::Confirmed;
+						logInfo("{}:{} Node is still unavailable after the sync retry, failing the updates proxied through it: {}",
+								serverId_, node.uid, err.whatStr());
+						break;
+					case Node::UnavailabilityCheck::Confirmed:
+						break;
+				}
 			}
 			const auto replRes = updatePtr->OnUpdateHandled(
 				node.uid, consensusCnt_, requiredReplicas_, offset, isEmitter,
-				Error(errUpdateReplication, "Unable to send update to enough amount of replicas. Last error: {}", err.whatStr()));
+				isOwnUpdate ? Error(errUpdateReplication, "{}: {}", updates::kNotReplicatedToEmitterMsg, err.whatStr())
+							: Error(errUpdateReplication, "{}. Last error: {}", updates::kNotEnoughReplicasMsg, err.whatStr()));
 
 			if (replRes == updates::ReplicationResult::Error && !hadErrorOnLastUpdate) {
 				hadErrorOnLastUpdate = true;
@@ -1356,18 +1656,25 @@ bool ReplThread<BehaviourParamT>::handleUpdatesWithError(Node& node, const Error
 }
 
 template <typename BehaviourParamT>
-Error ReplThread<BehaviourParamT>::checkIfReplicationAllowed(Node& node, LogLevel& logLevel) {
+Error ReplThread<BehaviourParamT>::prepareReplicationTarget(Node& node) noexcept {
 	if constexpr (!isClusterReplThread()) {
-		auto err = bhvParam_.CheckReplicationMode(node.uid);
-		if (!err.ok()) {
-			logLevel = LogTrace;
-			return err;
+		if (node.IsClusterTarget()) {
+			return node.isLeaderValidated ? Error() : connectToClusterTargetLeader(node);
 		}
-		logLevel = LogError;
+		return checkTargetNotInSyncCluster(node);
+	} else {
+		(void)node;
+		return Error();
+	}
+}
+
+template <typename BehaviourParamT>
+Error ReplThread<BehaviourParamT>::checkTargetNotInSyncCluster(Node& node) noexcept {
+	try {
 		logWarn("{}:{} Checking if replication is allowed for this node", serverId_, node.uid);
 		const Query q = Query(kReplicationStatsNamespace).Where("type", CondEq, Variant(cluster::kClusterReplStatsType));
 		client::CoroQueryResults qr;
-		err = node.client.Select(q, qr);
+		auto err = node.client.Select(q, qr);
 		if (!err.ok()) {
 			return err;
 		}
@@ -1403,11 +1710,8 @@ Error ReplThread<BehaviourParamT>::checkIfReplicationAllowed(Node& node, LogLeve
 				}
 			}
 		}
-	} else {
-		(void)node;
-		(void)logLevel;
-	}
-	return Error();
+		return Error();
+	} CATCH_AND_RETURN
 }
 
 template <typename BehaviourParamT>
@@ -1544,6 +1848,7 @@ UpdateApplyStatus ReplThread<BehaviourParamT>::applyUpdate(const updates::Update
 					case updates::URType::ResetOldShardingConfig:
 					case updates::URType::ResetCandidateConfig:
 					case updates::URType::RollbackCandidateConfig:
+					case updates::URType::ApplyAsyncReplicationConfig:
 						break;
 				}
 				std::abort();
@@ -1567,7 +1872,6 @@ UpdateApplyStatus ReplThread<BehaviourParamT>::applyUpdate(const updates::Update
 			case updates::URType::AddNamespace: {
 				auto& data = std::get<AddNamespaceReplicationRecord>(*rec.Data());
 				const lsn_t recNsVersion = rec.ExtLSN().NsVersion();
-				const auto sid = recNsVersion.Server();
 				if (nsData.isClosed) {
 					// Reopen after CloseNamespace. The record itself identifies the target incarnation
 					lsn_t followerNsVersion = nsData.latestLsn.NsVersion();
@@ -1583,7 +1887,7 @@ UpdateApplyStatus ReplThread<BehaviourParamT>::applyUpdate(const updates::Update
 					if (followerNsVersion.isEmpty()) {
 						// Missing on the follower — create it, then snapshot-resync.
 						auto err =
-							client.WithLSN(lsn_t(0, sid)).AddNamespace(*data.def, NsReplicationOpts{{data.stateToken}, recNsVersion});
+							client.WithLSN(lsn_t(0, serverId_)).AddNamespace(*data.def, NsReplicationOpts{{data.stateToken}, recNsVersion});
 						if (!err.ok()) {
 							return UpdateApplyStatus(std::move(err), rec.Type());
 						}
@@ -1603,11 +1907,14 @@ UpdateApplyStatus ReplThread<BehaviourParamT>::applyUpdate(const updates::Update
 					}
 					nsData.syncedAtQueueId = 0;
 				}
-				auto err = client.WithLSN(lsn_t(0, sid)).AddNamespace(*data.def, NsReplicationOpts{{data.stateToken}, recNsVersion});
-				if constexpr (!isClusterReplThread()) {
-					if (err.ok()) {
-						err = client.WithEmitterServerId(serverId_).SetClusterOperationStatus(
-							nsName, ClusterOperationStatus{serverId_, ClusterOperationStatus::Role::SimpleReplica});
+				auto err = client.WithLSN(lsn_t(0, serverId_)).AddNamespace(*data.def, NsReplicationOpts{{data.stateToken}, recNsVersion});
+				if (err.ok()) {
+					if constexpr (isClusterReplThread()) {
+						// Namespace, replicated from the primary cluster, accepts its updates only after the ownership is set.
+						// The follower creates the namespace in the primary state
+						err = syncNamespaceOwnership(node, nsName, IsPrimary_True);
+					} else {
+						err = markNewRemoteNs(node, client, nsName);
 					}
 				}
 				if (err.ok()) {
@@ -1682,6 +1989,14 @@ UpdateApplyStatus ReplThread<BehaviourParamT>::applyUpdate(const updates::Update
 							   .ShardingControlRequest({sharding::ControlCmdType::RollbackCandidate, data.sourceId}, res);
 				return UpdateApplyStatus(std::move(err), rec.Type());
 			}
+			case updates::URType::ApplyAsyncReplicationConfig:
+				if constexpr (isClusterReplThread()) {
+					const auto& data = std::get<AsyncReplicationCfgRecord>(*rec.Data());
+					return UpdateApplyStatus(applyAsyncReplicationConfig(node, {.config = data.config, .sourceId = data.sourceId}),
+											 rec.Type());
+				} else {
+					return UpdateApplyStatus(Error(), rec.Type());
+				}
 
 			case updates::URType::None:
 			case updates::URType::EmptyUpdate:

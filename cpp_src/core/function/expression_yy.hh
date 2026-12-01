@@ -483,24 +483,25 @@ namespace reindexer { namespace expr_yy {
     YYerror = 256,                 // error
     YYUNDEF = 257,                 // "invalid token"
     NUMBER = 258,                  // NUMBER
-    NAME = 259,                    // NAME
-    QUOTED_NAME = 260,             // QUOTED_NAME
-    FUNCTION = 261,                // FUNCTION
-    STRING = 262,                  // STRING
-    TRUE = 263,                    // TRUE
-    FALSE = 264,                   // FALSE
-    NULL_VALUE = 265,              // NULL_VALUE
-    OROR = 266,                    // "||"
-    PLUS = 267,                    // "+"
-    MINUS = 268,                   // "-"
-    MUL = 269,                     // "*"
-    DIV = 270,                     // "/"
-    LPAREN = 271,                  // "("
-    RPAREN = 272,                  // ")"
-    LBRACK = 273,                  // "["
-    RBRACK = 274,                  // "]"
-    COMMA = 275,                   // ","
-    UMINUS = 276                   // UMINUS
+    INT64_MIN_ABS = 259,           // INT64_MIN_ABS
+    NAME = 260,                    // NAME
+    QUOTED_NAME = 261,             // QUOTED_NAME
+    FUNCTION = 262,                // FUNCTION
+    STRING = 263,                  // STRING
+    TRUE = 264,                    // TRUE
+    FALSE = 265,                   // FALSE
+    NULL_VALUE = 266,              // NULL_VALUE
+    OROR = 267,                    // "||"
+    PLUS = 268,                    // "+"
+    MINUS = 269,                   // "-"
+    MUL = 270,                     // "*"
+    DIV = 271,                     // "/"
+    LPAREN = 272,                  // "("
+    RPAREN = 273,                  // ")"
+    LBRACK = 274,                  // "["
+    RBRACK = 275,                  // "]"
+    COMMA = 276,                   // ","
+    UMINUS = 277                   // UMINUS
       };
       /// Backward compatibility alias (Bison 3.6).
       typedef token_kind_type yytokentype;
@@ -517,40 +518,41 @@ namespace reindexer { namespace expr_yy {
     {
       enum symbol_kind_type
       {
-        YYNTOKENS = 22, ///< Number of tokens.
+        YYNTOKENS = 23, ///< Number of tokens.
         S_YYEMPTY = -2,
         S_YYEOF = 0,                             // "end of expression"
         S_YYerror = 1,                           // error
         S_YYUNDEF = 2,                           // "invalid token"
         S_NUMBER = 3,                            // NUMBER
-        S_NAME = 4,                              // NAME
-        S_QUOTED_NAME = 5,                       // QUOTED_NAME
-        S_FUNCTION = 6,                          // FUNCTION
-        S_STRING = 7,                            // STRING
-        S_TRUE = 8,                              // TRUE
-        S_FALSE = 9,                             // FALSE
-        S_NULL_VALUE = 10,                       // NULL_VALUE
-        S_OROR = 11,                             // "||"
-        S_PLUS = 12,                             // "+"
-        S_MINUS = 13,                            // "-"
-        S_MUL = 14,                              // "*"
-        S_DIV = 15,                              // "/"
-        S_LPAREN = 16,                           // "("
-        S_RPAREN = 17,                           // ")"
-        S_LBRACK = 18,                           // "["
-        S_RBRACK = 19,                           // "]"
-        S_COMMA = 20,                            // ","
-        S_UMINUS = 21,                           // UMINUS
-        S_YYACCEPT = 22,                         // $accept
-        S_input = 23,                            // input
-        S_expr = 24,                             // expr
-        S_primary = 25,                          // primary
-        S_array_lit = 26,                        // array_lit
-        S_opt_array_elems = 27,                  // opt_array_elems
-        S_array_elems = 28,                      // array_elems
-        S_array_elem = 29,                       // array_elem
-        S_opt_expr_args = 30,                    // opt_expr_args
-        S_expr_args = 31                         // expr_args
+        S_INT64_MIN_ABS = 4,                     // INT64_MIN_ABS
+        S_NAME = 5,                              // NAME
+        S_QUOTED_NAME = 6,                       // QUOTED_NAME
+        S_FUNCTION = 7,                          // FUNCTION
+        S_STRING = 8,                            // STRING
+        S_TRUE = 9,                              // TRUE
+        S_FALSE = 10,                            // FALSE
+        S_NULL_VALUE = 11,                       // NULL_VALUE
+        S_OROR = 12,                             // "||"
+        S_PLUS = 13,                             // "+"
+        S_MINUS = 14,                            // "-"
+        S_MUL = 15,                              // "*"
+        S_DIV = 16,                              // "/"
+        S_LPAREN = 17,                           // "("
+        S_RPAREN = 18,                           // ")"
+        S_LBRACK = 19,                           // "["
+        S_RBRACK = 20,                           // "]"
+        S_COMMA = 21,                            // ","
+        S_UMINUS = 22,                           // UMINUS
+        S_YYACCEPT = 23,                         // $accept
+        S_input = 24,                            // input
+        S_expr = 25,                             // expr
+        S_primary = 26,                          // primary
+        S_array_lit = 27,                        // array_lit
+        S_opt_array_elems = 28,                  // opt_array_elems
+        S_array_elems = 29,                      // array_elems
+        S_array_elem = 30,                       // array_elem
+        S_opt_expr_args = 31,                    // opt_expr_args
+        S_expr_args = 32                         // expr_args
       };
     };
 
@@ -844,6 +846,7 @@ switch (yykind)
 #if !defined _MSC_VER || defined __clang__
         YY_ASSERT (tok == token::END
                    || (token::YYerror <= tok && tok <= token::YYUNDEF)
+                   || tok == token::INT64_MIN_ABS
                    || (token::TRUE <= tok && tok <= token::UMINUS));
 #endif
       }
@@ -976,6 +979,21 @@ switch (yykind)
       make_NUMBER (const reindexer::Variant& v)
       {
         return symbol_type (token::NUMBER, v);
+      }
+#endif
+#if 201103L <= YY_CPLUSPLUS
+      static
+      symbol_type
+      make_INT64_MIN_ABS ()
+      {
+        return symbol_type (token::INT64_MIN_ABS);
+      }
+#else
+      static
+      symbol_type
+      make_INT64_MIN_ABS ()
+      {
+        return symbol_type (token::INT64_MIN_ABS);
       }
 #endif
 #if 201103L <= YY_CPLUSPLUS
@@ -1433,9 +1451,10 @@ switch (yykind)
       typedef typename S::size_type size_type;
       typedef typename std::ptrdiff_t index_type;
 
-      stack (size_type n = 200) YY_NOEXCEPT
-        : seq_ (n)
-      {}
+      stack (size_type n = 16) YY_NOEXCEPT
+      {
+        seq_.reserve (n);
+      }
 
 #if 201103L <= YY_CPLUSPLUS
       /// Non copyable.
@@ -1567,9 +1586,9 @@ switch (yykind)
     /// Constants.
     enum
     {
-      yylast_ = 59,     ///< Last index in yytable_.
+      yylast_ = 62,     ///< Last index in yytable_.
       yynnts_ = 10,  ///< Number of nonterminal symbols.
-      yyfinal_ = 29 ///< Termination state number.
+      yyfinal_ = 33 ///< Termination state number.
     };
 
 
@@ -1615,10 +1634,10 @@ switch (yykind)
        2,     2,     2,     2,     2,     2,     2,     2,     2,     2,
        2,     2,     2,     2,     2,     2,     1,     2,     3,     4,
        5,     6,     7,     8,     9,    10,    11,    12,    13,    14,
-      15,    16,    17,    18,    19,    20,    21
+      15,    16,    17,    18,    19,    20,    21,    22
     };
     // Last valid token kind.
-    const int code_max = 276;
+    const int code_max = 277;
 
     if (t <= 0)
       return symbol_kind::S_YYEOF;
@@ -1791,7 +1810,7 @@ switch (yykind)
 
 #line 6 "expression.y"
 } } // reindexer::expr_yy
-#line 1794 "expression_yy.hh"
+#line 1812 "expression_yy.hh"
 
 
 

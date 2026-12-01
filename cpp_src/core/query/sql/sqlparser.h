@@ -14,6 +14,8 @@
 namespace reindexer {
 
 class UpdateEntry;
+struct UpdateFieldValues;
+struct ArithmeticOperand;
 using EqualPosition_t = h_vector<std::string, 2>;
 
 class [[nodiscard]] SQLParser {
@@ -96,7 +98,9 @@ protected:
 	void parseWhere(Tokenizer& parser, TokenizerRange whereLocation);
 	template <typename T>
 	void parseWhereCondition(Tokenizer&, T&& firstArg, OpType, bool firstArgQuoted = false);
-	void parseWhereConditionLeftValue(Tokenizer&, Variant left, OpType);
+	/// Parse condition with arithmetic expression in any operand. Tokenizer should be at the beginning of the condition
+	void parseArithmeticCondition(Tokenizer&, OpType);
+	ArithmeticOperand parseValuesOperand(Tokenizer&);
 
 	/// Parse order by
 	template <typename Sortable>
@@ -131,12 +135,12 @@ protected:
 
 	Query parseSubQuery(Tokenizer& parser);
 
-	void parseArray(Tokenizer& parser, const Token& tok, UpdateEntry* updateField) const;
+	void parseArray(Tokenizer& parser, const Token& tok, UpdateFieldValues* updateField) const;
 	void parseCommand(Tokenizer& parser) const;
 	VariantArray parseValues(Tokenizer& parser) const;
 	CondType parseCondition(Tokenizer& parser, OpType& op);
 
-	static CondType getCondType(const Token& cond, TokenizerRange tokenPosition);
+	static CondType getCondType(const Token& cond, const Tokenizer& parser);
 
 	SqlParsingCtx ctx_;
 	QueryImpl query_;

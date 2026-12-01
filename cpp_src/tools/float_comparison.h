@@ -1,13 +1,17 @@
 #pragma once
 
+#include <algorithm>
 #include <cmath>
+#include <concepts>
+#include <cstddef>
+#include <limits>
 #include "estl/defines.h"
 
 namespace reindexer::fp {
 
-constexpr size_t kDefaultMaxULPs = 8;  // Value is empirical, based on possibe sort expression values difference
+constexpr std::size_t kDefaultMaxULPs = 8;	// Value is empirical, based on possibe sort expression values difference
 template <std::floating_point T>
-RX_ALWAYS_INLINE bool EqualWithinULPs(T x, T y, size_t n = kDefaultMaxULPs) {
+RX_ALWAYS_INLINE bool EqualWithinULPs(T x, T y, std::size_t n = kDefaultMaxULPs) {
 	// Implementation from https://en.cppreference.com/w/cpp/types/numeric_limits/epsilon.html
 	const auto m = std::min(std::fabs(x), std::fabs(y));
 	const int exp = m < std::numeric_limits<T>::min() ? (std::numeric_limits<T>::min_exponent - 1) : std::ilogb(m);

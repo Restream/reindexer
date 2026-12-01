@@ -27,11 +27,15 @@
 #include "estl/syncpool.h"
 #include "events/observer.h"
 #include "float_vectors_indexes.h"
+#include "index_cache_cleaner.h"
 #include "index_optimizer.h"
 #include "indexes/registry.h"
 #include "indexes/validator.h"
+#include "namespace_metadata_view.h"
+#include "namespace_user_metadata.h"
 #include "namespacename.h"
 #include "stringsholder.h"
+#include "sys_records_storage.h"
 #include "wal/waltracker.h"
 
 namespace reindexer {
@@ -41,13 +45,12 @@ class ConstQueryImpl;
 using reindexer::datastorage::StorageType;
 
 class Index;
+class IndexingVerdicts;
 class EmbeddersCache;
 class DBConfigProvider;
 class QueryPreprocessor;
-class SortExpression;
 class FloatVectorIndex;
 class TransactionContext;
-class ProxiedSortExpression;
 class LocalQueryResults;
 class Snapshot;
 class SnapshotChunk;
@@ -59,9 +62,6 @@ class BuiltinFunction;
 namespace joins {
 class ItemsProcessor;
 struct PreSelect;
-
-template <typename T>
-class SelectStrategy;
 }  // namespace joins
 
 namespace long_actions {
@@ -71,10 +71,6 @@ struct Logger;
 
 template <typename T, template <typename> class>
 class QueryStatCalculator;
-
-namespace SortExprFuncs {
-struct DistanceBetweenJoinedIndexesSameNs;
-}  // namespace SortExprFuncs
 
 namespace migrations {
 class PKMigrationService;
@@ -91,6 +87,18 @@ class TransactionDDL;
 class [[nodiscard]] NsContext {
 public:
 	explicit NsContext(const RdxContext& rdxCtx) noexcept : rdxContext(rdxCtx) {}
+	NsContext(const RdxContext& rdxCtx, Error& storageError) noexcept : rdxContext(rdxCtx), deferredStorageError_{&storageError} {}
+	/** @brief Shares the caller's error slot through transaction steps; the slot must outlive all derived contexts. */
+	NsContext& DeferStorageErrors(Error& error) noexcept {
+		deferredStorageError_ = &error;
+		return *this;
+	}
+	Error* DeferredStorageError() const noexcept { return deferredStorageError_; }
+	void ThrowOnStorageError() const {
+		if (deferredStorageError_ && !deferredStorageError_->ok()) {
+			throw *deferredStorageError_;
+		}
+	}
 	NsContext& InTransaction(lsn_t stepLsn, TransactionContext* _txCtx) noexcept {
 		inTransaction_ = true;
 		originLsn_ = stepLsn;
@@ -136,50 +144,29 @@ private:
 	lsn_t originLsn_;
 	// Points at CommitTransaction's stack slot; valid only for that call.
 	std::optional<IndexOptimization>* deferredMarkUpdated_{nullptr};
+	Error* deferredStorageError_{nullptr};
 };
 
-namespace composite_substitution_helpers {
-class CompositeSearcher;
+namespace ns_item_modify {
+class ItemModifier;
 }
 
 enum class [[nodiscard]] StoredValuesOptimizationStatus : int8_t { DisabledByCompositeIndex, DisabledByJoinedFieldSort, Enabled };
 
-class [[nodiscard]] NamespaceImpl final : public intrusive_atomic_rc_base {	 // NOLINT(*performance.Padding) Padding does not
-	// matter for this class
-	class [[nodiscard]] IndexesCacheCleaner {
-	public:
-		explicit IndexesCacheCleaner(const NamespaceImpl& ns) noexcept : ns_{ns} {}
-		IndexesCacheCleaner(const IndexesCacheCleaner&) = delete;
-		IndexesCacheCleaner(IndexesCacheCleaner&&) = delete;
-		IndexesCacheCleaner& operator=(const IndexesCacheCleaner&) = delete;
-		IndexesCacheCleaner& operator=(IndexesCacheCleaner&&) = delete;
-		void Add(Index& idx) noexcept;
-		~IndexesCacheCleaner();
-
-	private:
-		const NamespaceImpl& ns_;
-		bool requiresCleanup_{false};
-	};
-
-	template <typename T>
-	friend class joins::SelectStrategy;
+class [[nodiscard]] NamespaceImpl final
+	: public intrusive_atomic_rc_base {	 // NOLINT(*performance.Padding) Padding does not matter for this class
 	friend class NsSelecter;
 	friend class joins::ItemsProcessor;
 	friend class WALSelecter;
 	friend class QueryPreprocessor;
-	friend class composite_substitution_helpers::CompositeSearcher;
 	friend class SelectIteratorContainer;
-	friend class ItemComparator;
-	friend class ItemModifier;
+	friend class ns_item_modify::ItemModifier;
 	friend class Namespace;
-	friend class SortExpression;
-	friend class ProxiedSortExpression;
-	friend struct SortExprFuncs::DistanceBetweenJoinedIndexesSameNs;
+	friend class reindexer_tests::NamespaceStorageTestAccess;
 	friend class ReindexerImpl;
 	friend class RxSelector;
 	friend class LocalQueryResults;
 	friend class SnapshotHandler;
-	friend class FieldComparator;
 	friend class QueryResults;
 	friend class ItemsLoader;
 	friend class IndexInserters;
@@ -187,7 +174,6 @@ class [[nodiscard]] NamespaceImpl final : public intrusive_atomic_rc_base {	 // 
 	friend class TransactionConcurrentInserter;
 	friend class ann_storage_cache::Writer;
 	friend class FloatVectorsHolderMap;
-	friend class FieldsFilter;
 	friend struct ExprField;
 	friend class ExpressionEvaluator;
 	friend class BuiltinFunction;
@@ -255,18 +241,25 @@ public:
 
 			WLockT lck(mtx_, ctx, true);
 			checkInvalidation();
+			if (ctx.IsClusterTargetReplication()) {
+				const std::string_view baseName = demangleTmpNamespaceName(owner_.name_);
+				if (!syncer_.IsClusterNamespace(baseName)) [[unlikely]] {
+					cluster::throwNotInSecondaryRaftConfig(baseName);
+				}
+			}
 			const bool requireSync = !ctx.NoWaitSync() && ctx.GetOriginLSN().isEmpty() && !owner_.isSystem();
-			const bool isFollowerNS = owner_.repl_.clusterStatus.role == ClusterOperationStatus::Role::SimpleReplica ||
-									  owner_.repl_.clusterStatus.role == ClusterOperationStatus::Role::ClusterReplica;
 
+			// TODO: #2730 Think about replication tokens for RAFT-clusters.
+			// Replication tokens restrict async replication. Cluster replicas accept the RAFT leader's requests only
 			if (!ctx.GetOriginLSN().isEmpty() && !owner_.repl_.token.empty() && !owner_.isTemporary() &&
+				owner_.repl_.clusterStatus.role != ClusterOperationStatus::Role::ClusterReplica &&
 				owner_.repl_.token != ctx.LeaderReplicationToken()) {
 				throw Error(errReplParams,
 							"Different replication tokens on leader and follower for namespace '{}'. Expected '{}', but got '{}'",
 							owner_.name_, owner_.repl_.token, ctx.LeaderReplicationToken());
 			}
 
-			bool synchronized = isFollowerNS || !requireSync || syncer_.IsInitialSyncDone(owner_.name_);
+			bool synchronized = owner_.repl_.clusterStatus.IsReplica() || !requireSync || isInitialSyncDone();
 			while (!synchronized) {
 				// This is required in case of rename during sync wait
 				auto name = owner_.name_;
@@ -275,7 +268,11 @@ public:
 				syncer_.AwaitInitialSync(name, ctx);
 				lck.lock();
 				checkInvalidation();
-				synchronized = syncer_.IsInitialSyncDone(owner_.name_);
+				synchronized = isInitialSyncDone();
+			}
+			if (ctx.IsClusterTargetReplication() && !syncer_.IsInitialSyncDone()) [[unlikely]] {
+				throw Error(errWrongReplicationData,
+							"Can't modify ns '{}' from the primary cluster: node is not a synchronized RAFT leader", owner_.name_);
 			}
 
 			if (!skipClusterStatusCheck) {
@@ -308,6 +305,8 @@ public:
 		}
 
 	private:
+		// Namespaces created by the primary cluster's force sync (tmp namespace + rename) have no per-namespace sync mark
+		bool isInitialSyncDone() const { return syncer_.IsInitialSyncDone(owner_.name_) || syncer_.IsInitialSyncDone(); }
 		void checkInvalidation() const {
 			using namespace std::string_view_literals;
 			switch (NamespaceImpl::InvalidationType(invalidation_.load(std::memory_order_acquire))) {
@@ -402,8 +401,9 @@ public:
 
 	void OnConfigUpdated(const DBConfigProvider& configProvider, const RdxContext& ctx);
 	std::shared_ptr<const Schema> GetSchemaPtr(const RdxContext& ctx) const;
-	IndexesCacheCleaner GetIndexesCacheCleaner() { return IndexesCacheCleaner{*this}; }
-	void SetClusterOperationStatus(ClusterOperationStatus&& status, const RdxContext& ctx);
+	void SetClusterOperationStatus(ClusterRoleStatus&& status, const RdxContext& ctx);
+	void SetIsPrimary(IsPrimary isPrimary, const RdxContext& ctx);
+	void ResetClusterOperationStatus(int expectedLeaderId, const RdxContext& ctx);
 	void ApplySnapshotChunk(const SnapshotChunk& ch, bool isInitialLeaderSync, const RdxContext& ctx);
 	void GetSnapshot(Snapshot& snapshot, const SnapshotOpts& opts, const RdxContext& ctx);
 	void SetTagsMatcher(TagsMatcher&& tm, const RdxContext& ctx);
@@ -416,20 +416,15 @@ public:
 	}
 	void RebuildFreeItemsStorage(const RdxContext& ctx);
 	std::shared_ptr<const reindexer::QueryEmbedder> QueryEmbedder(std::string_view fieldName, const RdxContext& ctx) const;
+	[[nodiscard]] StrictMode GetStrictMode() const noexcept { return config_.strictMode; }
 
 private:
 	void loadHashMapStats() noexcept;
 
-	struct [[nodiscard]] SysRecordsVersions {
-		uint64_t idxVersion{0};
-		uint64_t tagsVersion{0};
-		uint64_t replVersion{0};
-		uint64_t schemaVersion{0};
-	};
-
 	struct [[nodiscard]] PKModifyRevertData {
-		PKModifyRevertData(PayloadValue& p, lsn_t l) : pv(p), lsn(l) {}
-		PayloadValue& pv;
+		PKModifyRevertData(const PayloadValue& p, lsn_t l) noexcept : pv(p), lsn(l) {}
+
+		const PayloadValue& pv;
 		lsn_t lsn;
 	};
 
@@ -439,16 +434,18 @@ private:
 	FloatVectorsIndexes getVectorIndexes(const PayloadType& pt) const;
 	bool haveFloatVectorsIndexes() const noexcept { return indexRegistry_.HasFloatVectorIndexes(); }
 	ReplicationState getReplState() const;
-	std::string sysRecordName(std::string_view sysTag, uint64_t version);
-	void writeSysRecToStorage(std::string_view data, std::string_view sysTag, uint64_t& version, bool direct);
-	void saveIndexesToStorage();
-	void saveSchemaToStorage();
-	Error loadLatestSysRecord(std::string_view baseSysTag, uint64_t& version, std::string& content);
+	/** @brief Borrows storage and the namespace name for service records; use under the namespace lock or during exclusive initialization.
+	 */
+	SysRecordsStorage sysRecordsStorage(Error* deferredError = nullptr) & noexcept {
+		return SysRecordsStorage{storage_, name_, deferredError};
+	}
+	auto sysRecordsStorage(Error* = nullptr) && = delete;
+	void saveIndexesToStorage(Error* deferredError = nullptr);
+	void saveSchemaToStorage(Error* deferredError = nullptr);
 	bool loadIndexesFromStorage();
-	void saveReplStateToStorage(bool direct = true);
-	void saveTagsMatcherToStorage(bool clearUpdate);
+	void saveReplStateToStorage(Error* deferredError = nullptr);
+	void saveTagsMatcherToStorage(bool clearUpdate, Error* deferredError = nullptr);
 	void loadReplStateFromStorage();
-	void loadMetaFromStorage();
 
 	void initWAL(int64_t minLSN, int64_t maxLSN);
 
@@ -464,7 +461,7 @@ private:
 				  const functions::PrecomputedValues&);
 	void doDeleteTr(LocalQueryResults& result, UpdatesContainer& pendedRepl, ConstQueryImpl query, const NsContext& ctx,
 					const functions::PrecomputedValues&);
-	void doUpsert(ItemImpl& item, IdType id, bool doUpdate, TransactionContext* txCtx);
+	void doUpsert(ItemImpl& item, IdType id, bool doUpdate, const IndexingVerdicts& verdicts, TransactionContext* txCtx);
 	void modifyItem(Item& item, ItemModifyMode mode, UpdatesContainer& pendedRepl, const NsContext& ctx);
 	void deleteItem(Item& item, UpdatesContainer& pendedRepl, const NsContext& ctx);
 	void doModifyItem(Item& item, ItemModifyMode mode, UpdatesContainer& pendedRepl, const NsContext& ctx,
@@ -499,7 +496,7 @@ private:
 
 	NamespaceDef getDefinition() const;
 
-	std::string getMeta(const std::string& key) const;
+	std::string getMeta(const std::string& key) const { return userMetadata_.Get(key); }
 	void putMeta(const std::string& key, std::string_view data, UpdatesContainer& pendedRepl, const NsContext& ctx);
 	void deleteMeta(const std::string& key, UpdatesContainer& pendedRepl, const NsContext& ctx);
 
@@ -516,16 +513,17 @@ private:
 	void putToJoinCache(joins::CacheRes& res, std::shared_ptr<const joins::PreSelect> preSelect) const;
 	void putToJoinCache(joins::CacheRes& res, joins::CacheVal&& val) const;
 	void getFromJoinCache(ConstQueryImpl, const JoinedQuery&, joins::CacheRes& out) const;
-	void getFromJoinCache(ConstQueryImpl, joins::CacheRes& out) const;
+	void getFromJoinCache(ConstQueryImpl, bool mayUsePreselectedValues, joins::CacheRes& out) const;
 	void getFromJoinCacheImpl(joins::CacheRes& out) const;
 	void getInsideFromJoinCache(joins::CacheRes& ctx) const;
 	int64_t lastUpdateTimeNano() const noexcept { return repl_.updatedUnixNano; }
 	void getFloatVectorView(VariantArray& result, const Index& index, IdType rowId, size_t elementsCount, bool isMultithreadTxInsertion,
 							const TransactionContext* txCtx, int field);
+	IndexesCacheCleaner getIndexesCacheCleaner() const noexcept { return IndexesCacheCleaner{indexes()}; }
 
 	const FieldsSet* pkFields() const noexcept;
 
-	std::vector<std::string> enumMeta() const;
+	std::vector<std::string> enumMeta() const { return userMetadata_.EnumKeys(); }
 
 	void warmupFtIndexes();
 	void updateSelectTime() noexcept {
@@ -543,10 +541,12 @@ private:
 	bool isNotLocked(const RdxContext& ctx) const { return locker_.IsNotLocked(ctx); }
 	Locker::RLockT rLock(const RdxContext& ctx) const { return locker_.RLock(ctx); }
 	Locker::RLockT tryRLock(const RdxContext& ctx) const { return locker_.TryRLock(ctx); }
-	void checkClusterRole(const RdxContext& ctx) const { checkClusterRole(ctx.GetOriginLSN()); }
-	void checkClusterRole(lsn_t originLsn) const;
-	void checkClusterStatus(const RdxContext& ctx) const { checkClusterStatus(ctx.GetOriginLSN()); }
-	void checkClusterStatus(lsn_t lsn) const;
+	void checkClusterRole(const RdxContext& ctx) const { checkClusterRole(ctx.GetOriginLSN(), ctx.GetReplicationSender()); }
+	void checkClusterRole(lsn_t originLsn, const ReplicationSender& sender) const;
+	void checkClusterStatus(const RdxContext& ctx) const { checkClusterStatus(ctx.GetOriginLSN(), ctx.GetReplicationSender()); }
+	void checkClusterStatus(lsn_t lsn, const ReplicationSender& sender) const;
+	// Leader's initial sync updates all of its namespaces, including the ones replicated from the primary cluster
+	void checkLeaderInitialSyncRole() const;
 	void checkSnapshotLSN(lsn_t lsn);
 	void replicateTmUpdateIfRequired(UpdatesContainer& pendedRepl, int oldTmVersion, const NsContext& ctx) noexcept;
 
@@ -566,30 +566,29 @@ private:
 	AsyncStorage storage_;
 	std::atomic<unsigned> replStateUpdates_{0};
 
-	std::unordered_map<std::string, std::string> meta_;
+	NamespaceUserMetadata userMetadata_;
 
 	VariantArray krefs, skrefs;
-
-	SysRecordsVersions sysRecordsVersions_;
 
 	Locker locker_;
 	std::shared_ptr<Schema> schema_;
 
 	/** @brief Returns the index position by name or '#pk'; throws if the index is absent. */
 	int getIndexByName(std::string_view name) const { return indexRegistry_.GetIndexPos(name); }
-	/** @brief Looks up an index by name or '#pk'; leaves pos unchanged if the index is absent. */
-	bool tryGetIndexByName(std::string_view name, int& pos) const noexcept { return indexRegistry_.TryGetIndexPos(name, pos); }
+	/** @brief Returns the position of an index by name or '#pk', or std::nullopt if absent. */
+	std::optional<int> tryGetIndexByName(std::string_view name) const noexcept { return indexRegistry_.TryGetIndexPos(name); }
 	/** @brief Like tryGetIndexByName(), but excludes composite indexes. */
-	bool tryGetNonCompositeIndexByName(std::string_view name, int& pos) const noexcept {
-		return indexRegistry_.TryGetNonCompositeIndexPos(name, pos);
+	std::optional<int> tryGetNonCompositeIndexByName(std::string_view name) const noexcept {
+		return indexRegistry_.TryGetNonCompositeIndexPos(name);
 	}
 	/** @brief Looks up by name or '#pk', then by JSON-path; multi only affects the JSON-path lookup. */
-	bool tryGetIndexByNameOrJsonPath(std::string_view name, int& pos, EnableMultiJsonPath multi = EnableMultiJsonPath_False) const {
-		return indexRegistry_.TryGetIndexPosByNameOrJsonPath(name, pos, multi);
+	std::optional<int> tryGetIndexByNameOrJsonPath(std::string_view name, EnableMultiJsonPath multi = EnableMultiJsonPath_False) const {
+		return indexRegistry_.TryGetIndexPosByNameOrJsonPath(name, multi);
 	}
 	/** @brief Looks up a regular or sparse index by JSON-path, excluding multi-path indexes unless enabled. */
-	bool tryGetIndexByJsonPath(std::string_view jsonPath, int& pos, EnableMultiJsonPath multi = EnableMultiJsonPath_False) const noexcept {
-		return indexRegistry_.TryGetIndexPosByJsonPath(jsonPath, pos, multi);
+	std::optional<int> tryGetIndexByJsonPath(std::string_view jsonPath,
+											 EnableMultiJsonPath multi = EnableMultiJsonPath_False) const noexcept {
+		return indexRegistry_.TryGetIndexPosByJsonPath(jsonPath, multi);
 	}
 	/** @brief Returns an index definition by case-insensitive name without resolving the '#pk' alias. */
 	IndexDef getIndexDefinition(std::string_view name) const { return indexRegistry_.GetIndexDefinition(name); }
@@ -598,6 +597,10 @@ private:
 	 * @pre pos is less than indexes().size().
 	 */
 	IndexDef getIndexDefinition(size_t pos) const { return indexRegistry_.GetIndexDefinition(pos); }
+
+	/** @brief Returns a borrowed view of field metadata for read-only access under the namespace lock. */
+	NamespaceMetadataView metadataView() const& noexcept { return NamespaceMetadataView{indexRegistry_}; }
+	auto metadataView() const&& = delete;
 
 	const IndexesStorage& indexes() const& noexcept { return indexRegistry_.Indexes(); }
 	const ns_indexes::Registry::CompositesMap& indexesToComposites() const& noexcept { return indexRegistry_.Composites(); }
@@ -620,6 +623,7 @@ private:
 
 	bool isSystem() const noexcept { return isSystemNamespaceNameFast(name_); }
 	bool isTemporary() const noexcept { return isTmpNamespaceName(name_); }
+	void throwIfSystem(std::string_view operation) const;
 	IdType createItem(size_t realSize, IdType suggestedId, const NsContext& ctx);
 
 	void processWalRecord(WALRecord&& wrec, const NsContext& ctx, lsn_t itemLsn = lsn_t(), Item* item = nullptr);
@@ -658,6 +662,7 @@ private:
 				statCalculator.LogFlushDuration(storage_, &AsyncStorage::TryForceFlush);
 			}
 		}
+		ctx.ThrowOnStorageError();
 	}
 
 	void removeIndex(std::unique_ptr<Index>&&);

@@ -1,8 +1,12 @@
 #pragma once
 
 #include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <exception>
 #include <functional>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include "estl/h_vector.h"
@@ -60,15 +64,19 @@ enum [[nodiscard]] HttpMethod : int {
 
 typedef std::string_view UrlParam;
 
-struct [[nodiscard]] HttpStatus {
-	HttpStatus() noexcept : code(StatusOK) {}
-	HttpStatus(HttpStatusCode httpcode, std::string httpwhat) : code(httpcode), what(std::move(httpwhat)) {}
-	explicit HttpStatus(const Error& err) : code(errCodeToHttpStatus(err.code())), what(err.whatStr()) {}
+struct [[nodiscard]] HttpStatus : public std::exception {
+	HttpStatus() noexcept : code_(StatusOK) {}
+	HttpStatus(HttpStatusCode httpcode, std::string httpwhat) : code_(httpcode), what_(std::move(httpwhat)) {}
+	explicit HttpStatus(const Error& err) : code_(errCodeToHttpStatus(err.code())), what_(err.whatStr()) {}
 
-	const HttpStatusCode code;
-	const std::string what;
-
+	const char* what() const noexcept override { return what_.c_str(); }
+	const std::string& whatStr() const noexcept { return what_; }
+	HttpStatusCode code() const noexcept { return code_; }
 	static HttpStatusCode errCodeToHttpStatus(int errCode);
+
+private:
+	const HttpStatusCode code_;
+	const std::string what_;
 };
 
 struct [[nodiscard]] Header {
@@ -87,7 +95,7 @@ struct [[nodiscard]] Param {
 class [[nodiscard]] Headers final : public h_vector<Header, 16> {
 public:
 	using h_vector::h_vector;
-	std::string_view Get(std::string_view name) noexcept {
+	std::string_view Get(std::string_view name) const noexcept {
 		auto it = std::find_if(begin(), end(), [=](const Header& hdr) { return iequals(name, hdr.name); });
 		return it != end() ? it->val : std::string_view();
 	}
@@ -96,7 +104,7 @@ public:
 class [[nodiscard]] Params final : public h_vector<Param, 8> {
 public:
 	using h_vector::h_vector;
-	std::string_view Get(std::string_view name, std::string_view defVal = std::string_view()) {
+	std::string_view Get(std::string_view name, std::string_view defVal = std::string_view()) const {
 		auto it = std::find_if(begin(), end(), [=](const Param& param) { return name == param.name; });
 		return it != end() ? it->val : defVal;
 	}
@@ -166,6 +174,50 @@ struct [[nodiscard]] Context {
 	Stat stat;
 };
 
+/// Reason of the IStreamHandler::Abort() call
+enum class [[nodiscard]] StreamAbortReason {
+	ConnectionClosed,  ///< Connection was closed before the whole body was received
+	ChunkRejected,	   ///< OnChunk() returned an error status
+	HandlerException,  ///< OnChunk() or Finish() threw an exception, or Preflight() wrote a response
+	Timeout,		   ///< No part of the body came during the idle timeout of the route
+};
+
+/// Handler of one request with a streamed body.
+/// The route factory creates a separate handler for each request. The connection owns the handler until the request ends.
+/// After a successful Preflight() the handler gets the parts of the body in OnChunk(). When the whole body is received,
+/// Finish() is called. A return from Finish() ends the request without Abort(). If the request ends earlier or Finish() throws,
+/// Abort() is called once. Nothing is called after a refusal from Preflight(), after a return from Finish() or after Abort().
+/// The calls are never concurrent. They may come from different threads, because a connection may move between listener threads.
+/// A method returns StatusOK or an error code of 400 or more. Other codes give 500: the response always has a body, and 200 is
+/// the only success code, like on the regular routes.
+/// An exception from the factory or from a method gives the same status as on the regular routes: the code of a thrown HttpStatus
+/// or Error, 500 for other exceptions.
+class [[nodiscard]] IStreamHandler {
+public:
+	virtual ~IStreamHandler() = default;
+
+	/// Checks the request before the body is read. Pending 'Expect: 100-continue' is answered after this call.
+	/// The handler may acquire resources for the whole upload here.
+	/// @param ctx - request context after the middlewares. The context, its request and the request head bytes stay valid
+	/// until the handler is destroyed. The handler must not write a response with ctx.
+	/// @param contentLength - body size from the 'Content-Length' header
+	/// @return StatusOK to receive the body. Any other status is sent to the client instead of reading the body.
+	/// Before such a return the handler must release everything it acquired: Abort() is not called after a refusal.
+	virtual HttpStatus Preflight(Context& ctx, uint64_t contentLength) = 0;
+	/// Receives the next part of the body. The next part is not read from the socket until this call returns.
+	/// @param chunk - non-empty part of the body. The memory is valid only during the call.
+	/// @return StatusOK to continue. Any other status leads to Abort(), the status is sent to the client
+	/// and the connection is closed without reading the rest of the body. An exception has the same effect.
+	virtual HttpStatus OnChunk(std::span<const char> chunk) = 0;
+	/// Called once, after exactly 'contentLength' bytes were passed to OnChunk().
+	/// @return final status of the request. Abort() is not called after a return from this method, whatever the status is.
+	/// If the method throws, Abort() is called and the client gets the status of the exception.
+	virtual HttpStatus Finish() = 0;
+	/// Called once if the request ends after a successful Preflight() without a return from Finish().
+	/// Must release all the request resources, e.g. remove a partially written file.
+	virtual void Abort(StreamAbortReason reason) noexcept = 0;
+};
+
 class ServerConnection;
 
 /// Http router implementation.
@@ -173,6 +225,9 @@ class [[nodiscard]] Router final {
 	friend class ServerConnection;
 
 public:
+	/// Default idle timeout of a streamed request body
+	static constexpr std::chrono::seconds kDefaultStreamIdleTimeout{60};
+
 	/// Add handler for http POST method.
 	/// @param path - URI pattern
 	/// @param object - handler class object
@@ -212,6 +267,20 @@ public:
 	template <class K, int (K::*func)(Context&)>
 	void PUT(const char* path, K* object) {
 		addRoute<K, func>(kMethodPUT, path, object);
+	}
+	/// Add handler for http PUT method with a streamed request body.
+	/// The body is not buffered: the factory creates a separate handler for each request, and the handler receives the body
+	/// in chunks. The request must have exactly one valid 'Content-Length' header and no 'Transfer-Encoding' header.
+	/// The request size limit of the connection applies to the request head only: the handler checks the body size in Preflight().
+	/// Streamed routes are matched before the routes of the same method, which were added with PUT().
+	/// @param path - URI pattern
+	/// @param object - factory class object
+	/// @param idleTimeout - if no part of the body comes during this time, Abort() is called, the client gets 408 and the connection
+	/// is closed. Time in the handler is not counted. Zero disables the timeout
+	/// @tparam func - factory. It is called after the middlewares and may be called from different threads at the same time
+	template <class K, std::unique_ptr<IStreamHandler> (K::*func)(const Request&)>
+	void PUTStream(const char* path, K* object, std::chrono::milliseconds idleTimeout = kDefaultStreamIdleTimeout) {
+		addStreamRoute<K, func>(kMethodPUT, path, object, idleTimeout);
 	}
 	/// Add handler for http PATCH method.
 	/// @param path - URI pattern
@@ -260,21 +329,49 @@ public:
 	}
 
 protected:
+	struct [[nodiscard]] StreamRoute {
+		using FactoryT = std::unique_ptr<IStreamHandler> (*)(void* obj, const Request& req);
+		StreamRoute(std::string&& p, FactoryT f, void* o, std::chrono::milliseconds t) noexcept
+			: path(std::move(p)), factory(f), object(o), idleTimeout(t) {}
+
+		std::unique_ptr<IStreamHandler> CreateHandler(const Request& req) const { return factory(object, req); }
+
+		const std::string path;
+		const FactoryT factory;
+		void* const object;
+		const std::chrono::milliseconds idleTimeout;
+	};
+
 	int handle(Context& ctx);
 	void log(Context& ctx) {
 		if (logger_) {
 			logger_(ctx);
 		}
 	}
+	int runMiddlewares(Context& ctx);
+	/// @return streamed route for the request or nullptr, if the request is handled by the regular routes
+	const StreamRoute* findStreamRoute(std::string_view method, std::string_view path) const;
+	/// Matches the URL path with the route pattern and fills urlParams with the values of the pattern parameters.
+	/// On mismatch urlParams keeps the parameters, which were found before the mismatch.
+	static bool matchRoute(std::string_view route, std::string_view url, h_vector<UrlParam, 4>& urlParams);
 
 	template <class K, int (K::*func)(Context&)>
 	void addRoute(HttpMethod method, const char* path, K* object) {
 		routes_[method].emplace_back(path, Handler{func_wrapper<K, func>, object});
 	}
+	template <class K, std::unique_ptr<IStreamHandler> (K::*func)(const Request&)>
+	void addStreamRoute(HttpMethod method, const char* path, K* object, std::chrono::milliseconds idleTimeout) {
+		streamRoutes_[method].emplace_back(path, factory_wrapper<K, func>, object, idleTimeout);
+		hasStreamRoutes_ = true;
+	}
 
 	template <class K, int (K::*func)(Context& ctx)>
 	static int func_wrapper(void* obj, Context& ctx) {
 		return (static_cast<K*>(obj)->*func)(ctx);
+	}
+	template <class K, std::unique_ptr<IStreamHandler> (K::*func)(const Request&)>
+	static std::unique_ptr<IStreamHandler> factory_wrapper(void* obj, const Request& req) {
+		return (static_cast<K*>(obj)->*func)(req);
 	}
 
 	struct [[nodiscard]] Handler {
@@ -293,6 +390,8 @@ protected:
 	};
 
 	std::vector<Route> routes_[kMaxMethod];
+	std::vector<StreamRoute> streamRoutes_[kMaxMethod];
+	bool hasStreamRoutes_ = false;
 	std::vector<Handler> middlewares_;
 
 	Handler notFoundHandler_{{}, nullptr};

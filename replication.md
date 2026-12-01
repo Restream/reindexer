@@ -1,6 +1,6 @@
 # Replication and cluster mode
 
-Reindexer supports async logical leader-follower replication and sync RAFT-cluster. Each node has to have unique server id, set via #config namespace or web interface. Maximum number of nodes in any replication setup is limited by server id value (max value is 999).
+Reindexer supports logical asynchronous leader-follower replication and synchronous replication within a RAFT cluster. A standalone node or a RAFT cluster can serve as the source or target of asynchronous replication. Set the node and cluster IDs in the [replication configuration](#configuration).
 
 # Table of contents:
 - [Write ahead log (WAL)](#write-ahead-log-wal)
@@ -13,20 +13,24 @@ Reindexer supports async logical leader-follower replication and sync RAFT-clust
     - [Configuration](#configuration)
     - [Check replication status](#check-replication-status)
     - [Actions](#actions)
-- [RAFT-cluster](#raft-cluster)
+- [RAFT cluster](#raft-cluster)
   - [Node roles](#node-roles)
     - [Base leader elections](#base-leader-elections)
     - [Operating as follower](#operating-as-follower)
     - [Operating as leader](#operating-as-leader)
   - [Guarantees](#guarantees)
-  - [Configuration](#configuration)
+  - [Configuration](#configuration-1)
     - [Configuration via YML-file](#configuration-via-yml-file)
     - [Configuration via system namespace](#configuration-via-system-namespace)
-  - [Async replication of RAFT-cluster namespaces](#async-replication-of-raft-cluster-namespaces)
   - [Statistics](#statistics)
-  - [Known issues and constraints](#known-issues-and-constraints)
+  - [Manual leader's selection](#manual-leaders-selection)
+- [Async replication and RAFT clusters](#async-replication-and-raft-clusters)
+  - [Replication from the RAFT cluster](#replication-from-the-raft-cluster)
+  - [Replication to the RAFT cluster](#replication-to-the-raft-cluster)
+    - [Detaching a secondary](#detaching-a-secondary)
+- [Known issues and constraints](#known-issues-and-constraints)
 - [Migration from Reindexer's v3.x.x replication config](#migration-from-reindexers-v3xx-replication-config)
-  - [Examples](#examples)
+  - [Examples](#examples-1)
     - [Single-level setup](#single-level-setup)
       - [Legacy replication config before migration](#legacy-replication-config-before-migration)
       - [New replication config after migration](#new-replication-config-after-migration)
@@ -131,8 +135,8 @@ First of all general replication parameters must be set via `replication` item (
 }
 ```
 
-- `server_id` - Server ID, unique ID of the node (must be set by user)
-- `cluster_id` - Cluster ID, must be same on each node in cluster
+- `server_id` - Identifies the node in replication setup. Must be a value from 0 to 999. IDs must be unique within each RAFT cluster (prefer a distinct ID for each node in any replication setup.).
+- `cluster_id` - Use the same value on all nodes connected by asynchronous or RAFT replication, including standalone nodes.
 - `admissible_replication_tokens` - Optional object with lists of namespaces and their admissible tokens. In the example above:
 	```json
 	{
@@ -164,13 +168,12 @@ Then you are able to configure specific async replication via `async_replication
 	"type":"async_replication",
 	"async_replication":{
 		"role":"none",
-		"replication_mode":"default",
 		"sync_threads": 4,
 		"syncs_per_thread": 2,
 		"online_updates_timeout_sec": 20,
 		"online_updates_delay_msec": 100,
 		"sync_timeout_sec": 60,
-		"retry_sync_interval_msec": 30000,
+		"retry_sync_interval_msec": 20000,
 		"enable_compression": true,
 		"batching_routines_count": 100,
 		"force_sync_on_logic_error": false,
@@ -190,18 +193,16 @@ Then you are able to configure specific async replication via `async_replication
 }
 ```
 
-- `role`  Replication role. May be one of
-   - `none` - replication is disabled
-   - `follower` - replication as follower
-   - `leader` - replication as leader
-- `replication_mode` - Replication mode. Allows to configure async replication from sync raft-cluster. May be one of
-   - `default` - async replication from this node is always enabled, if there are any target nodes to replicate on;
-   - `from_sync_leader` - async replication will be enabled only when current node is synchronous RAFT-cluster leader (or if this node does not have any sync cluster config)
+- `role` - Local role for asynchronous replication.
+  - `none` or `follower` - The async replicator preserves local namespace roles at startup.
+  - `leader` - At startup, the async replicator clears the replica role of local namespaces outside the RAFT configuration.
+
+  Any async role permits outgoing replication. In a multi-node RAFT cluster, only the elected leader can send updates, and it must first complete its initial RAFT sync. To stop sending updates, set `nodes` to `[]`.
 - `sync_threads` - Number of replication thread
 - `syncs_per_thread` - Max number of concurrent force/wal-syncs per each replication thread
 - `online_updates_timeout_sec` - Network timeout for communication with followers (for online-replication mode), in seconds
 - `sync_timeout_sec` - Network timeout for communication with followers (for force and wal synchronization), in seconds
-- `retry_sync_interval_msec` - Synchronization retry delay in case of any errors during online replication
+- `retry_sync_interval_msec` - Delay in milliseconds before the next synchronization attempt after an error (default `20000`).
 - `enable_compression` - Network traffic compression flag
 - `batching_routines_count` - Number of concurrent routines, used to asynchronously send online updates for each follower. Larger values may reduce network trip-around, but also increase RAM consumption
 - `force_sync_on_logic_error` - Force resync on logic error conditions
@@ -209,15 +210,16 @@ Then you are able to configure specific async replication via `async_replication
 - `log_level` - Replication log level on replicator's startup. Possible values: none, error, warning, info, trace
 - `max_wal_depth_on_force_sync` - Maximum number of WAL records, which will be copied after force-sync
 - `online_updates_delay_msec` - Delay between write operation and replication. Larger values here will lead to higher replication latency and buffering, but will also provide more effective network batching and CPU utilization
-- `namespaces` - List of namespaces for replication. If empty, all namespaces. All replicated namespaces will become read only for follower. This parameter is used, when node doesn't have specific namespace list
+- `namespaces` - Default list of namespaces to replicate. An empty list (`[]`) selects all user namespaces on the source. Replicated namespaces are read-only on the follower.
 - `self_replication_token` - Replication token of the current node that it sends to the follower for verification
-- `nodes` - List of follower nodes
+- `nodes` - Outgoing replication targets. All members of a RAFT cluster share this list. See [Replication from the RAFT cluster](#replication-from-the-raft-cluster).
 
-Follower settings:
-- `ip_addr` - IP of the follower node
-- `rpc_port` - Port of follower's RPC-server
-- `database` - Follower database name
-- `namespaces` - Optional list of namespaces to replicate to this specific node. If a specific list is not set, the value from the general replication config will be used
+Each entry in `nodes` must specify exactly one of the following fields. Both use database connection strings (DSNs), such as `cproto://db1:6534/mydb`. Use `cprotos://` for TLS.
+
+- Use `dsn` for a single target node. It can be a standalone follower or a RAFT member if the replicated namespaces are outside that member's RAFT configuration.
+- Use `dsns` for a target RAFT cluster. Supply one DSN for every member (at least three in total). The source discovers the current leader. See [Replication to the RAFT cluster](#replication-to-the-raft-cluster).
+
+Omit a target's `namespaces` to inherit the default list. Set `"namespaces": []` on the target entry to select all user namespaces on the source. For a RAFT target, its RAFT configuration must cover every namespace the source tries to replicate.
 
 As second option replication can be configured by YAML-config files, which has to be placed to database directory. Sample of async replication config file is [here](cpp_src/cluster/async_replication.conf) 
 and sample for general replication config file is [here](cpp_src/cluster/replication.conf).
@@ -226,45 +228,51 @@ If a config file is present, it overrides settings from the `#config` namespace 
 
 #### Check replication status
 
-Replication status is available in the system namespace `#memstats`. For example, execution of the statement:
+To check outgoing replication, query `#replicationstats` on the source. In a RAFT cluster, query the leader to see active asynchronous targets.
 
 ```SQL
-Reindexer> SELECT name,replication FROM #memstats WHERE name='media_items'
+Reindexer> SELECT * FROM #replicationstats WHERE type='async'
 ```
-will return a JSON object with the replication status of namespace `media_items`
+
+Each entry in `nodes` represents one target. Check `sync_state` for its progress and `last_error` for problems. See [Statistics](#statistics) for the field descriptions.
+
+To inspect one namespace on a specific node, query `#memstats`.
+
+```SQL
+Reindexer> SELECT name,replication FROM #memstats WHERE name='user_items'
+```
+
+This excerpt shows the `replication` field on a follower in the secondary RAFT cluster. Primary node `10` created `user_items` and wrote its latest update. Node `20` leads the secondary cluster.
 
 ```JSON
 {
 	"last_lsn_v2":{
-		"server_id":20,
+		"server_id":10,
 		"counter":5
 	},
 	"ns_version":{
-		"server_id":20,
+		"server_id":10,
 		"counter":5
 	},
 	"clusterization_status":{
 		"leader_id": 20,
-		"role": "simple_replica"
+		"role": "cluster_replica",
+		"is_primary": false
 	},
-	"temporary":false,
-	"incarnation_counter":0,
 	"checksum":6,
 	"data_count":4,
 	"updated_unix_nano":1594041127153561000,
-	"status":"none",
 	"wal_count":6,
 	"wal_size":311
 }
 ```
 
-- `last_lsn_v2` - current lsn of this node (leader and follower will have the same LSN values for each record)
-- `ns_version` - current namespace version. This value is set during namespace creation
-- `temporary` - namespace is temporary
+- `last_lsn_v2` - LSN of the latest WAL record. Its `server_id` identifies the node where the record originated.
+- `ns_version` - Version assigned when the namespace was created. Its `server_id` identifies the node that assigned the version.
+- `clusterization_status` - Replication state of this namespace on this node. On a secondary RAFT cluster, `is_primary: false` identifies a namespace owned by an external source. It is read-only for clients even on the RAFT leader. See [Replication to the RAFT cluster](#replication-to-the-raft-cluster).
 - `checksum` - Checksum of all records in namespace
 - `data_count` - number of records in the namespace
 - `updated_unix_nano` - last operation time
-- `status` - shows current synchronization status: idle, error, syncing, fatal
 - `wal_count` - number of records in WAL
 - `wal_size` - WAL size
 
@@ -278,7 +286,7 @@ There are also a few actions available to interact with async replication via re
 Reindexer> \upsert #config { "type":"action","action":{ "command":"restart_replication" } }
 ```
 
-- Reset replication role (useful to make follower's namespaces writable again, if you are going to use this follower outside of replication setup):
+- Reset replication role (useful to make follower's namespaces writable again, if you are going to use this follower outside of replication setup). On the leader of the secondary RAFT cluster it makes the replicated namespaces writable in the whole cluster (see [Replication to the RAFT cluster](#replication-to-the-raft-cluster)):
 
 ```SQL
 Reindexer> \upsert #config { "type":"action","action":{ "command":"reset_replication_role" } }
@@ -290,17 +298,43 @@ Reindexer> \upsert #config { "type":"action","action":{ "command":"reset_replica
 Reindexer> \upsert #config { "type":"action","action":{ "command":"reset_replication_role", "namespace": "ns_name" } }
 ```
 
+An asynchronous replication leader schedules role resets when a target is removed, its namespace list is narrowed, or the node's async role changes away from `leader`. Automatic resets apply only to namespaces marked `simple_replica` whose `leader_id` matches the async leader's `server_id`. This includes a namespace replicated to a single RAFT member outside its RAFT configuration. For a namespace replicated to the secondary cluster as a whole, follow [Detaching a secondary](#detaching-a-secondary).
+
+Automatic resets use each follower's previous namespace list. If that list was empty (`[]`), the leader uses its own local user namespaces to decide which resets to send.
+
+Automatic resets run in the background. A replication configuration update may return before the affected namespaces become writable on followers.
+
+- Synchronize followers' replication roles after an automatic role reset failed (call on the async replication leader):
+
+```SQL
+Reindexer> \upsert #config { "type":"action","action":{ "command":"synchronize_replication_roles" } }
+```
+
+The leader checks each currently configured follower. It clears the `simple_replica` role from namespaces that still belong to this leader but are outside the follower's configured namespace list. An empty list (`[]`) stands for the leader's local user namespaces. Resets apply only to the follower being checked and do not propagate down a cascade.
+
+The action waits for the checks to finish. Even if it succeeds, a reset on an individual follower may have failed. Check the server log for each follower's result. DSN credentials in the log are masked.
+
+Repeating the action skips namespaces whose roles have already been reset. Nodes removed entirely from the configuration cannot be discovered by this action; use `reset_replication_role` directly on such a node.
+
+- Apply the shared async replication configuration. Submit the following command in `reindexer_tool` on any node of the source cluster. A follower forwards it to the leader. On a standalone node it applies locally.
+
+```SQL
+Reindexer> \upsert #config {"type":"action","action":{"command":"apply_async_replication_config","config":{"nodes":[{"dsns":["cproto://secondary1:6534/mydb","cproto://secondary2:6534/mydb","cproto://secondary3:6534/mydb"],"namespaces":["orders"]}]}}}
+```
+
+  Supply the complete shared configuration each time. Omitted settings take their defaults and each node keeps its own `role`. To stop sending updates, submit the desired shared settings with `"nodes":[]`. Success requires a majority of the cluster to apply the configuration, including the node that forwarded the command. Offline followers receive it on reconnect. The action record in `#config` can contain unmasked credentials embedded in DSNs.
+
 - Control replication's log levels:
 
 ```SQL
 Reindexer> \upsert #config { "type":"action","action":{ "command":"set_log_level", "type": "async_replication", "level":"trace" } }
 ```
 
-Possible `types`: `async_replication` (controls log level for asynchronous replication), `cluster` (controls log level for synchronous replication and RAFT-manager).
+Possible `types`: `async_replication` (controls log level for asynchronous replication), `cluster` (controls log level for synchronous replication and RAFT manager).
 
 Possible `levels`: `none`, `error`, `warning`, `info`, `trace`.
 
-## RAFT-cluster
+## RAFT cluster
 
 Reindexer supports a RAFT-like algorithm for leader elections and synchronous replication with consensus awaiting. In a cluster setup, each node may be a standalone server or a Go application with the builtinserver binding.
 
@@ -380,56 +414,61 @@ In both examples default RPC ports are: 6534, 6535, 6536; and default HTTP ports
 
 ### Statistics
 
-Cluster statistics may be received via select-request to `#replicationstats` namespace:
+Query `#replicationstats` for the status of RAFT members.
 
 ```SQL
-Reindexer> SELECT * FROM #replicationstats where type="cluster"
+Reindexer> SELECT * FROM #replicationstats WHERE type='cluster'
 ```
 
-This select has to have filter by `type` field with either `cluster` or `async` value. When `type="cluster"` is used, request will be proxied to leader.
-
-Example of JSON-response:
+The `type` filter is required. Queries for `cluster` statistics go to the RAFT leader. Queries for `async` statistics show the outgoing targets of the node you contacted. The following example shows three online RAFT members.
 
 ```JSON
 {
     "type": "cluster",
     "initial_sync": {
-        "force_syncs": {
-            "count": 0,
-            "max_time_us": 0,
-            "avg_time_us": 0
-        },
-        "wal_syncs": {
-            "count": 0,
-            "max_time_us": 0,
-            "avg_time_us": 0
-        },
+        "force_syncs": {"count": 0, "max_time_us": 0, "avg_time_us": 0},
+        "wal_syncs": {"count": 0, "max_time_us": 0, "avg_time_us": 0},
         "total_time_us": 2806
     },
-    "force_syncs": {
-        "count": 0,
-        "max_time_us": 0,
-        "avg_time_us": 0
-    },
-    "wal_syncs": {
-        "count": 0,
-        "max_time_us": 0,
-        "avg_time_us": 0
-    },
+    "force_syncs": {"count": 0, "max_time_us": 0, "avg_time_us": 0},
+    "wal_syncs": {"count": 0, "max_time_us": 0, "avg_time_us": 0},
     "update_drops": 0,
-    "pending_updates_count": 275,
-    "allocated_updates_count": 275,
-    "allocated_updates_size": 43288,
+    "pending_updates_count": 0,
+    "allocated_updates_count": 0,
+    "allocated_updates_size": 0,
+    "log_level": "info",
     "nodes": [
         {
             "dsn": "cproto://127.0.0.1:14000/node0",
             "server_id": 0,
-            "pending_updates_count": 60,
-            "status": "offline",
-            "sync_state": "awaiting_resync",
-            "role": "none",
-            "is_synchronized": false,
-            "namespaces": []
+            "pending_updates_count": 0,
+            "status": "online",
+            "sync_state": "online_replication",
+            "role": "leader",
+            "is_synchronized": true,
+            "queued_namespace_syncs": 0,
+            "last_error": {"code": 0, "message": ""},
+            "namespaces": [],
+            "async_replication_config": {
+                "source_id": 1795000000000000,
+                "apply_error": {"code": 0, "message": ""}
+            }
+        },
+        {
+            "dsn": "cproto://127.0.0.1:14001/node1",
+            "server_id": 1,
+            "pending_updates_count": 0,
+            "status": "online",
+            "sync_state": "online_replication",
+            "role": "follower",
+            "is_synchronized": true,
+            "queued_namespace_syncs": 0,
+            "last_error": {"code": 0, "message": ""},
+            "namespaces": [],
+            "async_replication_config": {
+                "source_id": 1795000000000000,
+                "apply_error": {"code": 0, "message": ""}
+            }
         },
         {
             "dsn": "cproto://127.0.0.1:14002/node2",
@@ -439,43 +478,19 @@ Example of JSON-response:
             "sync_state": "online_replication",
             "role": "follower",
             "is_synchronized": true,
-            "namespaces": []
-        },
-        {
-            "dsn": "cproto://127.0.0.1:14003/node3",
-            "server_id": 3,
-            "pending_updates_count": 0,
-            "status": "online",
-            "sync_state": "online_replication",
-            "role": "follower",
-            "is_synchronized": true,
-            "namespaces": []
-        },
-        {
-            "dsn": "cproto://127.0.0.1:14004/node4",
-            "server_id": 4,
-            "pending_updates_count": 275,
-            "status": "online",
-            "sync_state": "online_replication",
-            "role": "follower",
-            "is_synchronized": true,
-            "namespaces": []
-        },
-        {
-            "dsn": "cproto://127.0.0.1:14001/node1",
-            "server_id": 1,
-            "pending_updates_count": 0,
-            "status": "online",
-            "sync_state": "online_replication",
-            "role": "leader",
-            "is_synchronized": true,
-            "namespaces": []
+            "queued_namespace_syncs": 0,
+            "last_error": {"code": 0, "message": ""},
+            "namespaces": [],
+            "async_replication_config": {
+                "source_id": 1795000000000000,
+                "apply_error": {"code": 0, "message": ""}
+            }
         }
     ]
 }
-
 ```
 
+- `log_level` - Current log level for this replication type.
 - `initial_sync` - statistics about leader's initial sync;
 - `force_syncs` - statistics about follower's namespaces force syncs;
 - `wal_syncs` - statistics about follower's namespaces wal syncs;
@@ -485,15 +500,30 @@ Example of JSON-response:
 - `allocated_updates_size` - total size of allocated updates in bytes;
 - `nodes` - statistics about each node.
 
+Both `last_error` and `apply_error` contain a `code` and a `message`. A code of `0` means no error is recorded.
+
 Node statistics fields:
-- `dsn` - node's DSN;
+
+- `dsn` - The node's DSN. For a RAFT target in the source's `async` statistics, this field is empty until the source validates the secondary leader. It then contains that leader's DSN.
+- `dsns` - Configured DSNs of all members of the target RAFT cluster. This field appears only for cluster targets in `async` statistics.
+- `last_error` - The most recent replication error for this node or target.
 - `server_id` - node's server ID;
 - `pending_updates_count` - number of updates, which are awaiting replication to this specific follower;
+- `queued_namespace_syncs` - Number of namespaces still waiting for synchronization to finish on this node.
 - `status` - node's status: `none`, `online`, `offline` or `raft_error`;
-- `sync_state` - node's replication sync state: `none`, `online_replication`, `awaiting_resync`, `syncing` or `initial_leader_sync`;
+- `sync_state` - node's replication sync state:
+  - `none` - unknown;
+  - `syncing` - namespaces are being synchronized (WAL or force sync);
+  - `awaiting_resync` - the next synchronization attempt is awaited (before the first one or after an error);
+  - `online_replication` - namespaces are synchronized, updates are replicated online;
+  - `initial_leader_sync` - RAFT leader synchronizes its namespaces with the cluster after the elections;
+  - `suspended` - the node of the RAFT cluster does not replicate to this target, e.g. it is the follower (see [Replication from the RAFT cluster](#replication-from-the-raft-cluster)). The node is not connected to the target (`status` is `none`) and does not keep the updates for it;
 - `role` - node's role: `leader` or `follower`;
 - `is_synchronized` - synchronization status. Shows if all the approved updates were replicated to this node;
 - `namespaces` - namespaces which are configured for this node.
+- `async_replication_config` - Status of the shared async configuration on this member, reported only in the `cluster` row. The leader updates follower entries when it sends the configuration.
+  - `source_id` - A 64-bit ID assigned by `apply_async_replication_config`. `-1` means the member's configuration has no associated action. If the field is absent, the leader has no confirmed ID for that member.
+  - `apply_error` - For a follower, reports errors sending or applying the configuration. For the leader, reports an error applying the configuration after an election.
 
 ### Manual leader's selection
 
@@ -503,79 +533,95 @@ Leader of the cluster may be changed manually via `#config` namespace. For examp
 Reindexer> \upsert #config { "type":"action","action":{ "command":"set_leader_node", "server_id": 2 } }
 ```
 
-## Async replication of RAFT-cluster namespaces
+## Async replication and RAFT clusters
 
-### Async replication with "default" replication mode
-
-It's possible to combine async replication and RAFT-cluster in setups like this:
+Source and target of the async replication may be a standalone node or a RAFT cluster in any combination. The target node is set via `dsn`, the target RAFT cluster - via `dsns`, the list of DSNs of all its nodes:
 
 ```
-        cluster1 (ns1, ns2)         cluster2 (ns1)
-updates -> cl10 - cl11               cl20 - cl21
-              \    /  async repl(ns2)  \    /
-               cl12 -------------------> cl22
+       updates                                 updates (ns3)
+          |                                          |
+          v                                          v
++--------------------+                     +--------------------+
+|  primary cluster   |  async repl (ns2)   | secondary cluster  |
+|     (ns1, ns2)     |-------------------->|     (ns2, ns3)     |
+|                    |        dsns         |                    |
+|   cl10 -- cl11     |                     |   cl20 -- cl21     |
+|      \    /        |                     |      \    /        |
+|       cl12         |                     |       cl22         |
++--------------------+                     +--------------------+
+          |
+          | async repl (ns1)
+          | dsn
+          v
+     +---------+
+     |  node1  |
+     +---------+
 ```
 
-In setup above there are 2 independent RAFT-clusters: `cluster1`(over `ns1` and `ns2`) and `cluster2`(over `ns1`). Also, one of the nodes of the first cluster replicating its data (`ns2`) asynchronously to one of the nodes of the second cluster.
+Upsert the following `#config` item on any primary member to send `ns2` to the secondary cluster and `ns1` to a single node. With the REST API, send the JSON as the body of `PATCH /api/v1/db/{database}/namespaces/%23config/items`.
 
-Take a notice:
-- `ns2` cannot take part in the second RAFT cluster
-- asynchronous replication here (with `default` replication mode) still works on a node-to-node basis, i.e. it replicates all the data from the `cl12` node to the `cl22` node, but not to other nodes of the second cluster (i.e. if `cl12` is down, data will not be asynchronously replicated)
-
-### Async replication with "from_sync_leader" replication mode
-
-It's possible to combine async replication and RAFT-cluster in setups like this:
-
-```
-        cluster1 (ns1, ns2)               cluster2 (ns1)
-updates -> cl10 - cl11   async repl(ns2)   cl20 - cl21
-              \    /   ------------------->   \    /
-               cl12                            cl22
-```
-
-In setup above there are 2 independent RAFT-clusters: `cluster1`(over `ns1` and `ns2`) and `cluster2`(over `ns1`). Also, *each* of the nodes of the first cluster has the same async replication config like this:
 ```JSON
 {
-	"type":"async_replication",
-	"async_replication":{
-		"role":"leader",
-		"replication_mode":"from_sync_leader",
-		"sync_threads": 4,
-		"syncs_per_thread": 2,
-		"online_updates_timeout_sec": 20,
-		"sync_timeout_sec": 60,
-		"retry_sync_interval_msec": 30000,
-		"enable_compression": true,
-		"batching_routines_count": 100,
-		"force_sync_on_logic_error": false,
-		"force_sync_on_wrong_data_hash": false,
-		"max_wal_depth_on_force_sync": 1000,
-		"nodes":
-		[
-			{
-				"dsn": "cproto://192.168.1.5:6534/mydb",
-				"namespaces": ["ns2"],
-				"replication_mode":"from_sync_leader"
-			},
-			{
-				"dsn": "cproto://192.168.1.6:6534/mydb",
-				"namespaces": ["ns2"],
-				"replication_mode":"from_sync_leader"
-			},
-			{
-				"dsn": "cproto://192.168.1.7:6534/mydb",
-				"namespaces": ["ns2"],
-				"replication_mode":"from_sync_leader"
-			}
-		]
-	}
+    "type": "action",
+    "action": {
+        "command": "apply_async_replication_config",
+        "config": {
+            "nodes": [
+                {
+                    "dsns": [
+                        "cproto://192.168.1.5:6534/mydb",
+                        "cproto://192.168.1.6:6534/mydb",
+                        "cproto://192.168.1.7:6534/mydb"
+                    ],
+                    "namespaces": ["ns2"]
+                },
+                {
+                    "dsn": "cproto://192.168.1.8:6534/mydb",
+                    "namespaces": ["ns1"]
+                }
+            ]
+        }
+    }
 }
 ```
- 
-With the `replication_mode: "from_sync_leader"` option, only the current leader of `cluster1` replicates its data (`ns2`) asynchronously to all the nodes of the second cluster (i.e. if one of the nodes from `cluster1` is down, asynchronous replication will still work via the new leader)
 
-Take a notice:
-- `ns2` cannot take part in the second RAFT cluster
+The primary leader sends updates asynchronously to the secondary leader, which replicates them to its followers through RAFT. A successful write on the primary can take time to appear on the secondary. Both clusters must use the same `cluster_id`. The primary and secondary may reuse the same `server_id` values across clusters.
+
+### Replication from the RAFT cluster
+
+Only the elected leader of a multi-node RAFT cluster sends async updates. When leadership changes, the former leader stops sending updates and its targets show `sync_state: suspended` and `status: none`. The new leader can resume replication after its initial RAFT sync.
+
+Use the [`apply_async_replication_config` action](#actions) to change the targets and other shared settings. The leader distributes them to the cluster, and each node keeps its local `role`.
+
+After applying a configuration, query [`#replicationstats` with `type='cluster'`](#statistics). Check that each member reports the leader's new `async_replication_config.source_id` and no configuration error in `apply_error`. Matching IDs identify the same configuration source. Local edits to settings such as `log_level` can leave the ID unchanged.
+
+If a new leader cannot apply the latest shared configuration, it suspends outgoing replication and configuration distribution until a configuration action succeeds or another election takes place. Its `apply_error` explains the failure.
+
+Direct edits to shared settings in `#config` or `async_replication.conf` can be overwritten when a follower reconnects or leadership changes. To change the local log level at runtime, use `set_log_level`.
+
+### Replication to the RAFT cluster
+
+Before sending data, the source checks the target against the secondary leader's view of its cluster.
+
+- The configured DSNs must match the host, port and database path of every member in the secondary's `cluster.conf`.
+- The source and the secondary leader must agree on which members are reachable. Every reachable member must support async replication to a cluster.
+- The secondary needs an online quorum and one reachable leader that has completed its initial sync.
+
+When the secondary elects a new leader, the source discovers and validates it automatically. If validation fails, replication to that target pauses while other targets can continue. On the source leader, run `SELECT * FROM #replicationstats WHERE type='async'` and inspect the target's `last_error`, `dsns` and `dsn`.
+
+Each replicated namespace must be included in the secondary's RAFT configuration on every member. A single namespace outside that configuration can stop replication to the entire target until the configurations agree. If the secondary already has a namespace with the same name, synchronization can overwrite its data.
+
+Replicated namespaces are read-only for clients on every secondary member and keep `is_primary: false` after a restart. The secondary can accept writes to its own namespaces and act as a source in a cascade. Assign each namespace to one primary.
+
+If several primaries feed one secondary, assign each namespace to one primary. You may also give each primary a distinct `self_replication_token` and set `admissible_replication_tokens` for its namespaces on every secondary member to control incoming async replication strictly. The secondary's internal RAFT replication runs independently of those tokens.
+
+#### Detaching a secondary
+
+1. Remove the target or namespace from the primary's replication configuration. Alternatively, set a new nonempty admissible token for each namespace you are detaching on every secondary member so the old primary cannot reclaim it.
+2. Release the namespaces with [`reset_replication_role`](#actions).
+   - For a namespace in the secondary's `cluster.conf`, run the action on the secondary leader. Specify `namespace` to release just that namespace. Omitting the name releases open RAFT namespaces replicated from any primary and also resets local async replicas on this node.
+   - If the namespace has already been removed from the secondary's `cluster.conf`, run the action with its name on each secondary member.
+3. Before routing writes to the secondary, check `#memstats` on every member. Verify that `replication.clusterization_status.is_primary` is `true` for each released namespace.
 
 ## Known issues and constraints
 
@@ -726,7 +772,7 @@ And finally create new async replication config for `leader`:
 		"sync_threads": 4,
 		"syncs_per_thread": 2,
 		"online_updates_timeout_sec": 60,
-		"retry_sync_interval_msec": 30000,
+		"retry_sync_interval_msec": 20000,
 		"enable_compression": true,
 		"batching_routines_count": 100,
 		"force_sync_on_logic_error": false,
@@ -859,11 +905,11 @@ Then follower-role should be set for `follower2`:
 {
 	"type":"async_replication",
 	"async_replication":{
-		"role":"leader",
+		"role":"follower",
 		"sync_threads": 4,
 		"syncs_per_thread": 2,
 		"online_updates_timeout_sec": 60,
-		"retry_sync_interval_msec": 30000,
+		"retry_sync_interval_msec": 20000,
 		"enable_compression": true,
 		"batching_routines_count": 100,
 		"force_sync_on_logic_error": false,
@@ -872,7 +918,7 @@ Then follower-role should be set for `follower2`:
 		"nodes":
 		[
 			{
-				"dsn": "cproto://192.168.10.3:6534/mydb",
+				"dsn": "cproto://192.168.10.3:6534/mydb"
 			}
 		]
 	}
@@ -904,7 +950,7 @@ And finally create new async replication config for `leader` (it looks like simi
 		"sync_threads": 4,
 		"syncs_per_thread": 2,
 		"online_updates_timeout_sec": 60,
-		"retry_sync_interval_msec": 30000,
+		"retry_sync_interval_msec": 20000,
 		"enable_compression": true,
 		"batching_routines_count": 100,
 		"force_sync_on_logic_error": false,

@@ -148,7 +148,7 @@ Error ReindexerService::getDB(const std::string& dbName, int userRole, reindexer
 					jsonPaths.emplace_back(index.jsonpaths(j));
 				}
 				nsDef.indexes.emplace_back(index.name(), std::move(jsonPaths), index.indextype(), index.fieldtype(), std::move(opts),
-										   index.expireafter());
+										   index.expireafter(), index.options().indexingcondition());
 			}
 			assertrx(rx);
 			status = rx->AddNamespace(nsDef);
@@ -223,7 +223,13 @@ static IndexDef toIndexDef(const Index& src) {
 	for (const std::string& jsonPath : src.jsonpaths()) {
 		jsonPaths.emplace_back(jsonPath);
 	}
-	return {src.name(), std::move(jsonPaths), src.indextype(), src.fieldtype(), std::move(opts), src.expireafter()};
+	return IndexDef{src.name(),
+					std::move(jsonPaths),
+					src.indextype(),
+					src.fieldtype(),
+					std::move(opts),
+					src.expireafter(),
+					src.options().indexingcondition()};
 }
 
 ::grpc::Status ReindexerService::AddIndex(::grpc::ServerContext* context, const AddIndexRequest* request, ErrorResponse* response) {
@@ -356,6 +362,7 @@ static IndexDef toIndexDef(const Index& src) {
 							IndexOptions* indexOpts = indexDef->options().New();
 							indexOpts->set_ispk(*index.Opts().IsPK());
 							indexOpts->set_config(index.Opts().Config());
+							indexOpts->set_indexingcondition(index.IndexingCondition());
 							indexOpts->set_isarray(*index.Opts().IsArray());
 							indexOpts->set_isdense(*index.Opts().IsDense());
 							indexOpts->set_issparse(*index.Opts().IsSparse());

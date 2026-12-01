@@ -31,16 +31,33 @@ struct [[nodiscard]] InitialSyncStats {
 	size_t totalTimeUs;
 };
 
+// State of the cluster's part of the async replication config on the RAFT cluster's node
+struct [[nodiscard]] AsyncReplConfigStats {
+	void FromJSON(const gason::JsonNode&);
+	void GetJSON(JsonBuilder& builder) const;
+	bool operator==(const AsyncReplConfigStats&) const noexcept = default;
+	bool operator!=(const AsyncReplConfigStats&) const noexcept = default;
+
+	// Is not set, if the node's source is unknown
+	std::optional<int64_t> sourceId = std::nullopt;
+	// Result of the last applying of the cluster's part on the node
+	Error applyError{};
+};
+
 struct [[nodiscard]] NodeStats {
 	enum class [[nodiscard]] Status { None, Offline, Online, RaftError };
-	enum class [[nodiscard]] SyncState { None, Syncing, AwaitingResync, OnlineReplication, InitialLeaderSync };
+	enum class [[nodiscard]] SyncState { None, Syncing, AwaitingResync, OnlineReplication, InitialLeaderSync, Suspended };
 
 	void FromJSON(const gason::JsonNode&);
 	void GetJSON(JsonBuilder& builder) const;
 	bool operator==(const NodeStats& r) const noexcept(noexcept(dsn == r.dsn)) = default;
 	bool operator!=(const NodeStats& r) const noexcept(noexcept(dsn != r.dsn)) = default;
 
+	// Node, the updates are replicated to. RAFT cluster target is replicated to its leader only, so the DSN is empty,
+	// until the leader is found and validated
 	DSN dsn;
+	// All the DSNs of the RAFT cluster target. Empty for the single node target
+	std::vector<DSN> dsns;
 	int64_t updatesCount;
 	int64_t nssSyncQueue;
 	int serverId;
@@ -50,6 +67,8 @@ struct [[nodiscard]] NodeStats {
 	bool isSynchronized;
 	std::vector<std::string> namespaces;
 	Error lastError;
+	// Is set for the nodes of the RAFT cluster only
+	std::optional<AsyncReplConfigStats> asyncReplConfig;
 };
 
 struct [[nodiscard]] ReplicationStats {
@@ -84,34 +103,52 @@ struct [[nodiscard]] SyncStatsCounter {
 };
 
 struct [[nodiscard]] NodeStatsCounter {
+	static constexpr size_t kNoActiveDsn = std::numeric_limits<size_t>::max();
+
 	NodeStatsCounter(DSN d, std::vector<std::string> nss) : dsn(std::move(d)), namespaces(std::move(nss)) {}
+	NodeStatsCounter(std::vector<DSN> dsns, std::vector<std::string> nss) : clusterDsns(std::move(dsns)), namespaces(std::move(nss)) {
+		assertrx_throw(!clusterDsns.empty());
+	}
 	void OnUpdateApplied(int64_t updateId) noexcept { lastAppliedUpdateId.store(updateId, std::memory_order_relaxed); }
 	void OnStatusChanged(NodeStats::Status st) noexcept { status.store(st, std::memory_order_relaxed); }
 	void OnSyncStateChanged(NodeStats::SyncState st) noexcept { syncState.store(st, std::memory_order_relaxed); }
 	void OnServerIdChanged(int sId) noexcept { serverId.store(sId, std::memory_order_relaxed); }
+	void OnActiveDsnChanged(std::optional<size_t> idx) noexcept {
+		assertrx_dbg(!idx.has_value() || *idx < clusterDsns.size());
+		activeDsnIdx.store(idx.value_or(kNoActiveDsn), std::memory_order_relaxed);
+	}
 	void OnEnqueueNamespacesSync(size_t count) noexcept { nssSyncQueueSize.store(count, std::memory_order_relaxed); }
 	void OnNamespaceSynchronized() noexcept {
 		[[maybe_unused]] auto curVal = nssSyncQueueSize.fetch_sub(1, std::memory_order_relaxed);
 		assertrx_dbg(curVal > 0);
 	}
 	void SaveLastError(const Error& err) noexcept RX_REQUIRES(!mtx_);
-	Error GetLastError() const RX_REQUIRES(!mtx_);
+	void SaveAsyncReplConfig(const AsyncReplConfigStats& stats) noexcept RX_REQUIRES(!mtx_);
 	NodeStats Get() const RX_REQUIRES(!mtx_);
 
 	const DSN dsn;
+	const std::vector<DSN> clusterDsns;
 	const std::vector<std::string> namespaces;
+	std::atomic<size_t> activeDsnIdx = {kNoActiveDsn};
 	std::atomic<int64_t> lastAppliedUpdateId = {-1};
 	std::atomic<int64_t> nssSyncQueueSize = {0};
 	std::atomic<int> serverId = {-1};
 	std::atomic<NodeStats::Status> status = {NodeStats::Status::None};
 	std::atomic<NodeStats::SyncState> syncState = {NodeStats::SyncState::None};
 	Error lastError RX_GUARDED_BY(mtx_);
+	std::optional<AsyncReplConfigStats> asyncReplConfig RX_GUARDED_BY(mtx_);
 	mutable spinlock mtx_;
 };
 
 class [[nodiscard]] ReplicationStatCounter {
 public:
 	static constexpr size_t kLeaderUID = std::numeric_limits<size_t>::max();
+
+	// Values of this node's element, which are evaluated by the owner on reading instead of collecting
+	struct [[nodiscard]] ThisNodeOverrides {
+		AsyncReplConfigStats asyncReplConfig;
+		Error lastError;
+	};
 
 	ReplicationStatCounter(std::string t) : type_(std::move(t)) {}
 	template <typename NodeT>
@@ -121,7 +158,7 @@ public:
 		thisNode_.reset();
 		nodeCounters_.reserve(nodes.size());
 		for (size_t i = 0; i < nodes.size(); ++i) {
-			nodeCounters_.emplace(i, std::make_unique<NodeStatsCounter>(nodes[i].GetRPCDsn(), nodes[i].GetNssVector()));
+			nodeCounters_.emplace(i, makeNodeCounter(nodes[i], nodes[i].GetNssVector()));
 		}
 	}
 	template <typename NodeT>
@@ -133,7 +170,8 @@ public:
 		thisNode_->status.store(NodeStats::Status::Online, std::memory_order_relaxed);
 		nodeCounters_.reserve(nodes.size());
 		for (size_t i = 0; i < nodes.size(); ++i) {
-			nodeCounters_.emplace(i, std::make_unique<NodeStatsCounter>(nodes[i].GetRPCDsn(), namespaces));
+			// Only the nodes of the RAFT cluster have the async replication config's stats
+			nodeCounters_.emplace(i, makeNodeCounter(nodes[i], namespaces)).first->second->SaveAsyncReplConfig(AsyncReplConfigStats());
 		}
 	}
 	void OnWalSync(std::chrono::microseconds time) noexcept { walSyncs_.Hit(time); }
@@ -170,11 +208,24 @@ public:
 	void OnNamespaceSynchronized(size_t nodeId) noexcept RX_REQUIRES(!mtx_);
 	void OnEnqueueNamespacesSync(size_t nodeId, size_t count) noexcept RX_REQUIRES(!mtx_);
 	void OnServerIdChanged(size_t nodeId, int serverId) const noexcept RX_REQUIRES(!mtx_);
+	void OnActiveDsnChanged(size_t nodeId, std::optional<size_t> dsnIdx) const noexcept RX_REQUIRES(!mtx_);
 	void SaveNodeError(size_t nodeId, const Error& lastError) noexcept RX_REQUIRES(!mtx_);
+	void SaveNodeAsyncReplConfig(size_t nodeId, const AsyncReplConfigStats& stats) noexcept RX_REQUIRES(!mtx_);
 	void Clear() noexcept RX_REQUIRES(!mtx_);
-	ReplicationStats Get() const RX_REQUIRES(!mtx_);
+	ReplicationStats Get(const ThisNodeOverrides& thisNodeOverrides = {}) const RX_REQUIRES(!mtx_);
 
 private:
+	template <typename NodeT>
+	static std::unique_ptr<NodeStatsCounter> makeNodeCounter(const NodeT& node, std::vector<std::string> nss) {
+		if constexpr (requires { node.IsClusterTarget(); }) {
+			if (node.IsClusterTarget()) {
+				return std::make_unique<NodeStatsCounter>(node.GetDSNs(), std::move(nss));
+			}
+			return std::make_unique<NodeStatsCounter>(node.GetDSNs().front(), std::move(nss));
+		} else {
+			return std::make_unique<NodeStatsCounter>(node.GetRPCDsn(), std::move(nss));
+		}
+	}
 	static int64_t getUpdatesCountById(int64_t lastPushedId, int64_t lastErasedId) noexcept;
 
 	const std::string type_;

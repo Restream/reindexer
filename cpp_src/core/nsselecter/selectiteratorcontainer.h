@@ -10,7 +10,6 @@
 #include "core/nsselecter/comparator/comporator_distinct_multi.h"
 #include "core/nsselecter/comparator/equalposition_comparator.h"
 #include "core/nsselecter/comparator/fieldscomparator.h"
-#include "core/nsselecter/comparator/functions_comparator.h"
 #include "core/nsselecter/selectiterator.h"
 #include "core/query/queryentry.h"
 
@@ -62,7 +61,7 @@ using ComparatorsPackT =
 			  ComparatorDistinctMultiScalarBase<ComparatorDistinctMultiColumnGetter>,
 			  ComparatorDistinctMultiScalarBase<ComparatorDistinctMultiScalarGetter>, ComparatorIndexed<bool>, ComparatorIndexed<int>,
 			  ComparatorIndexed<int64_t>, ComparatorIndexed<double>, ComparatorIndexed<key_string>, ComparatorIndexed<PayloadValue>,
-			  ComparatorIndexed<Point>, ComparatorIndexed<Uuid>, ComparatorIndexed<FloatVector>, FunctionsComparator, ArithmeticComparator>;
+			  ComparatorIndexed<Point>, ComparatorIndexed<Uuid>, ComparatorIndexed<FloatVector>, ArithmeticComparator>;
 
 template <typename... Ts>
 using SelectIteratorContainerTreeBase =

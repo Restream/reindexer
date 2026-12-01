@@ -12,6 +12,7 @@ Registry::Registry(const std::string& nsName, int32_t tmStateToken) : md_{nsName
 Registry::Registry(const Registry& src, size_t newItemsCapacity)
 	: md_{src.md_}, indexes_{md_}, names_{src.names_}, composites_{src.composites_}, floatVectorsPositions_{src.floatVectorsPositions_} {
 	indexes_.sparseIndexesCount_ = src.indexes_.sparseIndexesCount_;
+	indexes_.conditionalIndexes_ = src.indexes_.conditionalIndexes_;
 	indexes_.reserve(src.indexes_.size());
 	for (const auto& idx : src.indexes_) {
 		indexes_.emplace_back(idx->Clone(newItemsCapacity, IndexCloneKind::Logical));
@@ -21,40 +22,35 @@ Registry::Registry(const Registry& src, size_t newItemsCapacity)
 Registry::~Registry() = default;
 
 int Registry::GetIndexPos(std::string_view index) const {
-	int pos = 0;
-	if (!TryGetIndexPos(index, pos)) [[unlikely]] {
+	const auto pos = TryGetIndexPos(index);
+	if (!pos) [[unlikely]] {
 		throw Error(errParams, "Index '{}' not found in '{}'", index, nsName());
 	}
-	return pos;
+	return *pos;
 }
 
-bool Registry::TryGetNonCompositeIndexPos(std::string_view name, int& index) const noexcept {
-	int idx = 0;
-	if (TryGetIndexPos(name, idx)) {
-		if (idx < Indexes().firstCompositePos()) {
-			index = idx;
-			return true;
-		}
+std::optional<int> Registry::TryGetNonCompositeIndexPos(std::string_view name) const noexcept {
+	if (const auto pos = TryGetIndexPos(name); pos && *pos < Indexes().firstCompositePos()) {
+		return pos;
 	}
-	return false;
+	return std::nullopt;
 }
 
-bool Registry::TryGetIndexPosByNameOrJsonPath(std::string_view name, int& index, EnableMultiJsonPath multi) const {
-	if (TryGetIndexPos(name, index)) {
-		return true;
+std::optional<int> Registry::TryGetIndexPosByNameOrJsonPath(std::string_view name, EnableMultiJsonPath multi) const {
+	if (const auto pos = TryGetIndexPos(name)) {
+		return pos;
 	}
-	return TryGetIndexPosByJsonPath(name, index, multi);
+	return TryGetIndexPosByJsonPath(name, multi);
 }
 
-bool Registry::TryGetIndexPosByJsonPath(std::string_view name, int& index, EnableMultiJsonPath multi) const noexcept {
+std::optional<int> Registry::TryGetIndexPosByJsonPath(std::string_view name, EnableMultiJsonPath multi) const noexcept {
 	// regular indexes handling
 	auto idx = GetPayloadType().FieldByJsonPath(name);
 	if (idx > 0) {
 		if (!multi && GetPayloadType().Field(idx).JsonPaths().size() > 1) {
-			return false;
+			return std::nullopt;
 		}
-		index = idx;
-		return true;
+		return idx;
 	}
 
 	// sparse indexes handling
@@ -64,15 +60,14 @@ bool Registry::TryGetIndexPosByJsonPath(std::string_view name, int& index, Enabl
 		try {
 			auto& idxData = GetTagsMatcher().SparseIndex(field.SparseNumber());
 			if (!multi && idxData.paths.size() > 1) {
-				return false;
+				return std::nullopt;
 			}
-			return TryGetIndexPos(idxData.name, index);
+			return TryGetIndexPos(idxData.name);
 		} catch (const std::exception& err) {
 			assertf(false, "Error getting sparse index {}: {}", field.SparseNumber(), err.what());
-			return false;
 		}
 	}
-	return false;
+	return std::nullopt;
 }
 
 IndexDef Registry::GetIndexDefinition(std::string_view indexName) const {
@@ -98,9 +93,10 @@ IndexDef Registry::GetIndexDefinition(size_t i) const {
 				jsonPaths.push_back(index.Fields().getJsonPath(fIdx++));
 			}
 		}
-		return {index.Name(), std::move(jsonPaths), index.Type(), index.Opts(), index.GetTTLValue()};
+		return {index.Name(), std::move(jsonPaths), index.Type(), index.Opts(), index.GetTTLValue(), index.IndexingConditionStr()};
 	} else {
-		return {index.Name(), GetPayloadType().Field(i).JsonPaths(), index.Type(), index.Opts(), index.GetTTLValue()};
+		return {index.Name(),		 GetPayloadType().Field(i).JsonPaths(), index.Type(), index.Opts(),
+				index.GetTTLValue(), index.IndexingConditionStr()};
 	}
 }
 
@@ -115,6 +111,9 @@ std::unique_ptr<Index> Registry::ReplaceIndex(int pos, std::unique_ptr<Index>&& 
 				oldIndex.IsFloatVector() == newIndex->IsFloatVector(),
 			"[{}] Attempt to replace index '{}' at position {} with the index of the incompatible kind", nsName(), oldIndex.Name(), pos);
 
+	[[maybe_unused]] const bool hasCondition = oldIndex.HasIndexingCondition();
+	assertrx_throw(hasCondition == newIndex->HasIndexingCondition() &&
+				   (!hasCondition || oldIndex.IndexingConditionStr() == newIndex->IndexingConditionStr()));
 	std::swap(indexes_[pos], newIndex);
 	return std::move(newIndex);
 }
@@ -226,8 +225,15 @@ void Registry::CheckConsistency() const noexcept(consistencyState == Consistency
 	int sparseCount = 0;
 	int pkCount = 0;
 	size_t floatVectorsCount = 0;
+	size_t conditionalCount = 0;
 	for (int i = 0; i < total; ++i) {
 		const auto& idx = *indexes_[i];
+		if (idx.HasIndexingCondition()) {
+			assertf_or_assertrx(
+				conditionalCount < indexes_.conditionalIndexes_.size() && indexes_.conditionalIndexes_[conditionalCount] == i,
+				"[{}] {}: conditional index '{}' at position {} is missing from the condition positions", name, step, idx.Name(), i);
+			++conditionalCount;
+		}
 		const bool isComposite = IsComposite(idx.Type());
 		assertf_or_assertrx(isComposite == (i >= firstComposite),
 							"[{}] {}: index '{}' at position {} is {}composite, but positions [{}, {}) are reserved for the composites",
@@ -278,6 +284,7 @@ void Registry::CheckConsistency() const noexcept(consistencyState == Consistency
 							idx.Name(), i, nameIt->second);
 	}
 
+	assertf_or_assertrx(conditionalCount == indexes_.conditionalIndexes_.size(), "[{}] {}: stale conditional index positions", name, step);
 	assertf_or_assertrx(sparseCount == indexes_.sparseIndexesSize(),
 						"[{}] {}: sparse indexes count is {}, but {} sparse indexes were found", name, step, indexes_.sparseIndexesSize(),
 						sparseCount);

@@ -31,7 +31,7 @@ RUN mkdir build && \
 
 FROM alpine:3.23
 
-ARG RX_VERSION=v5.18.1
+ARG RX_VERSION=v5.19.0
 
 COPY --from=build /usr/local /usr/local
 COPY --from=build /entrypoint.sh /entrypoint.sh

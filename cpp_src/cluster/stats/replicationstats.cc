@@ -76,6 +76,8 @@ static std::string_view NodeSyncStateToStr(NodeStats::SyncState state) {
 			return "online_replication"sv;
 		case NodeStats::SyncState::InitialLeaderSync:
 			return "initial_leader_sync"sv;
+		case NodeStats::SyncState::Suspended:
+			return "suspended"sv;
 		default:;
 	}
 	return "none"sv;
@@ -91,6 +93,8 @@ static NodeStats::SyncState NodeSyncStateFromStr(std::string_view state) {
 		return NodeStats::SyncState::Syncing;
 	} else if (state == "initial_leader_sync"sv) {
 		return NodeStats::SyncState::InitialLeaderSync;
+	} else if (state == "suspended"sv) {
+		return NodeStats::SyncState::Suspended;
 	} else {
 		return NodeStats::SyncState::None;
 	}
@@ -100,6 +104,26 @@ static Error NodeErrorFromJson(const gason::JsonNode& lastErrorRoot) {
 	int code = lastErrorRoot["code"sv].As<int>(0);
 	std::string_view what = lastErrorRoot["message"sv].As<std::string_view>(""sv);
 	return Error(ErrorCode(code), what);
+}
+
+static void NodeErrorToJson(std::string_view name, const Error& err, JsonBuilder& builder) {
+	auto errorBuilder = builder.Object(name);
+	errorBuilder.Put("code"sv, int(err.code()));
+	errorBuilder.Put("message"sv, err.what());
+}
+
+void AsyncReplConfigStats::FromJSON(const gason::JsonNode& root) {
+	if (const auto& sourceIdNode = root["source_id"sv]; !sourceIdNode.isEmpty()) {
+		sourceId = sourceIdNode.As<int64_t>();
+	}
+	applyError = NodeErrorFromJson(root["apply_error"sv]);
+}
+
+void AsyncReplConfigStats::GetJSON(JsonBuilder& builder) const {
+	if (sourceId.has_value()) {
+		builder.Put("source_id"sv, *sourceId);
+	}
+	NodeErrorToJson("apply_error"sv, applyError, builder);
 }
 
 void NodeStats::FromJSON(const gason::JsonNode& root) {
@@ -112,6 +136,12 @@ void NodeStats::FromJSON(const gason::JsonNode& root) {
 	nssSyncQueue = root["queued_namespace_syncs"sv].As<size_t>(0);
 	syncState = NodeSyncStateFromStr(root["sync_state"sv].As<std::string_view>("none"sv));
 	lastError = NodeErrorFromJson(root["last_error"sv]);
+	if (const auto& asyncReplConfigNode = root["async_replication_config"sv]; !asyncReplConfigNode.isEmpty()) {
+		asyncReplConfig.emplace().FromJSON(asyncReplConfigNode);
+	}
+	for (auto& dsnNode : root["dsns"sv]) {
+		dsns.emplace_back(dsnNode.As<std::string>());
+	}
 	for (auto& ns : root["namespaces"sv]) {
 		namespaces.emplace_back(ns.As<std::string>());
 	}
@@ -119,6 +149,12 @@ void NodeStats::FromJSON(const gason::JsonNode& root) {
 
 void NodeStats::GetJSON(JsonBuilder& builder) const {
 	builder.Put("dsn"sv, dsn);
+	if (!dsns.empty()) {
+		auto dsnsArray = builder.Array("dsns"sv);
+		for (const auto& clusterDsn : dsns) {
+			dsnsArray.Put(TagName::Empty(), clusterDsn);
+		}
+	}
 	builder.Put("server_id"sv, serverId);
 	builder.Put("pending_updates_count"sv, updatesCount);
 	builder.Put("status"sv, NodeStatusToStr(status));
@@ -126,16 +162,16 @@ void NodeStats::GetJSON(JsonBuilder& builder) const {
 	builder.Put("sync_state"sv, NodeSyncStateToStr(syncState));
 	builder.Put("is_synchronized"sv, isSynchronized);
 	builder.Put("queued_namespace_syncs"sv, nssSyncQueue);
-	{
-		auto lastErrorJsonBuilder = builder.Object("last_error"sv);
-		lastErrorJsonBuilder.Put("code"sv, int(lastError.code()));
-		lastErrorJsonBuilder.Put("message"sv, lastError.what());
-	}
+	NodeErrorToJson("last_error"sv, lastError, builder);
 	{
 		auto nsArray = builder.Array("namespaces"sv);
 		for (auto& ns : namespaces) {
 			nsArray.Put(TagName::Empty(), ns);
 		}
+	}
+	if (asyncReplConfig.has_value()) {
+		auto asyncReplConfigBuilder = builder.Object("async_replication_config"sv);
+		asyncReplConfig->GetJSON(asyncReplConfigBuilder);
 	}
 }
 
@@ -242,22 +278,26 @@ void NodeStatsCounter::SaveLastError(const Error& err) noexcept {
 	lastError = err;
 }
 
-Error NodeStatsCounter::GetLastError() const {
+void NodeStatsCounter::SaveAsyncReplConfig(const AsyncReplConfigStats& stats) noexcept {
 	lock_guard lck(mtx_);
-	return lastError;
+	asyncReplConfig = stats;
 }
 
 NodeStats NodeStatsCounter::Get() const {
 	NodeStats stats{};
-	stats.dsn = dsn;
+	const size_t activeIdx = activeDsnIdx.load(std::memory_order_relaxed);
+	stats.dsn = (activeIdx == kNoActiveDsn) ? dsn : clusterDsns[activeIdx];
+	stats.dsns = clusterDsns;
 	stats.namespaces = namespaces;
 	stats.serverId = serverId.load(std::memory_order_relaxed);
 	stats.status = status.load(std::memory_order_relaxed);
 	stats.syncState = syncState.load(std::memory_order_relaxed);
 	stats.role = RaftInfo::Role::None;
 	stats.isSynchronized = false;
-	stats.lastError = GetLastError();
 	stats.nssSyncQueue = nssSyncQueueSize.load(std::memory_order_relaxed);
+	lock_guard lck(mtx_);
+	stats.lastError = lastError;
+	stats.asyncReplConfig = asyncReplConfig;
 	return stats;
 }
 
@@ -315,12 +355,30 @@ void ReplicationStatCounter::OnServerIdChanged(size_t nodeId, int serverId) cons
 	}
 }
 
+void ReplicationStatCounter::OnActiveDsnChanged(size_t nodeId, std::optional<size_t> dsnIdx) const noexcept {
+	shared_lock rlck(mtx_);
+	auto found = nodeCounters_.find(nodeId);
+	assertf_dbg(found != nodeCounters_.end(), "nodeId={}", nodeId);
+	if (found != nodeCounters_.end()) {
+		found->second->OnActiveDsnChanged(dsnIdx);
+	}
+}
+
 void ReplicationStatCounter::SaveNodeError(size_t nodeId, const Error& lastError) noexcept {
 	shared_lock rlck(mtx_);
 	auto found = nodeCounters_.find(nodeId);
 	assertf_dbg(found != nodeCounters_.end(), "nodeId={}", nodeId);
 	if (found != nodeCounters_.end()) {
 		found->second->SaveLastError(lastError);
+	}
+}
+
+void ReplicationStatCounter::SaveNodeAsyncReplConfig(size_t nodeId, const AsyncReplConfigStats& stats) noexcept {
+	shared_lock rlck(mtx_);
+	auto found = nodeCounters_.find(nodeId);
+	assertf_dbg(found != nodeCounters_.end(), "nodeId={}", nodeId);
+	if (found != nodeCounters_.end()) {
+		found->second->SaveAsyncReplConfig(stats);
 	}
 }
 
@@ -341,7 +399,7 @@ void ReplicationStatCounter::Clear() noexcept {
 	thisNode_.reset();
 }
 
-ReplicationStats ReplicationStatCounter::Get() const {
+ReplicationStats ReplicationStatCounter::Get(const ThisNodeOverrides& thisNodeOverrides) const {
 	ReplicationStats stats;
 	stats.type = type_;
 
@@ -365,8 +423,10 @@ ReplicationStats ReplicationStatCounter::Get() const {
 		lastNode.isSynchronized = false;
 	}
 	if (thisNode_.has_value()) {
-		stats.nodeStats.emplace_back(thisNode_->Get());
-		stats.nodeStats.back().isSynchronized = false;
+		auto& node = stats.nodeStats.emplace_back(thisNode_->Get());
+		node.isSynchronized = false;
+		node.lastError = thisNodeOverrides.lastError;
+		node.asyncReplConfig = thisNodeOverrides.asyncReplConfig;
 	}
 	return stats;
 }

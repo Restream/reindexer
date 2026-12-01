@@ -386,6 +386,7 @@ enum REINDEX_CPP_NODISCARD BindingCapability {
 	kBindingCapabilityIncarnationTags = 1 << 2,
 	kBindingCapabilityComplexRank = 1 << 3,
 	kBindingCapabilityQueryFormatV2 = 1 << 4,
+	kBindingCapabilityAsyncClusterReplication = 1 << 5,
 };
 
 typedef struct REINDEX_CPP_NODISCARD BindingCapabilities {
@@ -397,6 +398,7 @@ typedef struct REINDEX_CPP_NODISCARD BindingCapabilities {
 	bool HasIncarnationTags() const noexcept { return caps & kBindingCapabilityIncarnationTags; }
 	bool HasComplexRank() const noexcept { return caps & kBindingCapabilityComplexRank; }
 	bool HasQueryFormatV2() const noexcept { return caps & kBindingCapabilityQueryFormatV2; }
+	bool HasAsyncClusterReplication() const noexcept { return caps & kBindingCapabilityAsyncClusterReplication; }
 	QueryFormat GetQueryFormat() const noexcept { return HasQueryFormatV2() ? QueryFormatV2 : QueryFormatV1; }
 #endif
 	int64_t caps;

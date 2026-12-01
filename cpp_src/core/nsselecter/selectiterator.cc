@@ -63,13 +63,13 @@ std::string SelectIterator::Dump() const {
 				ret += "unbuilt idx;";
 				break;
 		}
-		ret += ",";
+		ret += ',';
 		if (ret.length() > 256) {
 			ret += "...";
 			break;
 		}
 	}
-	ret += ")";
+	ret += ')';
 	return ret;
 }
 

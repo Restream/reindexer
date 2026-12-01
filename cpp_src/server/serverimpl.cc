@@ -402,6 +402,39 @@ int ServerImpl::run() {
 		LoggerWrapper rpcLogger = loggerRegistry_.Rpc();
 		LoggerWrapper grpcLogger = loggerRegistry_.Grpc();
 
+		auto sigCallback = [&](ev::sig& sig) {
+			logger_.info("Signal received. Terminating...");
+#ifndef REINDEX_WITH_ASAN
+			if (config_.AllowNamespaceLeak && mode_ == ServerMode::Standalone) {
+				rxAllowNamespaceLeak = true;
+			}
+#endif
+			running_ = false;
+			sig.loop.break_loop();
+		};
+
+		// Install handlers before starting listeners: shared HTTP can report readiness before the main loop runs (#2033).
+		// Keep SIGTERM/SIGINT at their default disposition during Init(), so a hung initialization can still be terminated.
+		ev::sig sterm, sint, shup;
+
+		if (enableHandleSignals_) {
+			sterm.set(loop_);
+			sterm.set(sigCallback);
+			sterm.start(SIGTERM);
+			sint.set(loop_);
+			sint.set(sigCallback);
+			sint.start(SIGINT);
+#ifndef _WIN32
+			auto sigHupCallback = [&](ev::sig& sig) {
+				(void)sig;
+				ReopenLogFiles();
+			};
+			shup.set(loop_);
+			shup.set(sigHupCallback);
+			shup.start(SIGHUP);
+#endif
+		}
+
 		std::unique_ptr<HTTPServer> httpServer;
 		std::unique_ptr<HTTPServer> httpsServer;
 		std::unique_ptr<RPCServer> rpcServerTCP;
@@ -479,39 +512,8 @@ int ServerImpl::run() {
 		}
 #endif	// WITH_GRPC
 
-		auto sigCallback = [&](ev::sig& sig) {
-			logger_.info("Signal received. Terminating...");
-#ifndef REINDEX_WITH_ASAN
-			if (config_.AllowNamespaceLeak && mode_ == ServerMode::Standalone) {
-				rxAllowNamespaceLeak = true;
-			}
-#endif
-			running_ = false;
-			sig.loop.break_loop();
-		};
-
 		if (statsCollector) {
 			statsCollector->Start();
-		}
-
-		ev::sig sterm, sint, shup;
-
-		if (enableHandleSignals_) {
-			sterm.set(loop_);
-			sterm.set(sigCallback);
-			sterm.start(SIGTERM);
-			sint.set(loop_);
-			sint.set(sigCallback);
-			sint.start(SIGINT);
-#ifndef _WIN32
-			auto sigHupCallback = [&](ev::sig& sig) {
-				(void)sig;
-				ReopenLogFiles();
-			};
-			shup.set(loop_);
-			shup.set(sigHupCallback);
-			shup.start(SIGHUP);
-#endif
 		}
 
 		async_.set([](ev::async& a) { a.loop.break_loop(); });

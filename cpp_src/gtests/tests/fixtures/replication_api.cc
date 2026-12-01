@@ -107,7 +107,7 @@ void ReplicationApi::ForceSync() {
 	awaitForceSync.join();
 }
 
-void ReplicationApi::SwitchMaster(size_t id, const AsyncReplicationConfigTest::NsSet& namespaces, std::string replMode) {
+void ReplicationApi::SwitchMaster(size_t id, const AsyncReplicationConfigTest::NsSet& namespaces) {
 	if (id == masterId_) {
 		return;
 	}
@@ -123,11 +123,10 @@ void ReplicationApi::SwitchMaster(size_t id, const AsyncReplicationConfigTest::N
 			conf.nodes.clear();
 			conf.role = "follower";
 			srv->SetReplicationConfig(conf);
-			followers.emplace_back(ReplNode{MakeDsn(UserRole::kRoleReplication, srv)});
+			followers.emplace_back(MakeDsn(UserRole::kRoleReplication, srv));
 		}
 	}
-	AsyncReplicationConfigTest config("leader", std::move(followers), false, true, id, "node" + std::to_string(masterId_), namespaces,
-									  std::move(replMode));
+	AsyncReplicationConfigTest config("leader", std::move(followers), false, true, id, "node" + std::to_string(masterId_), namespaces);
 	GetSrv(masterId_)->SetReplicationConfig(config);
 }
 
@@ -154,15 +153,15 @@ void ReplicationApi::SetUp() {
 	reindexer::lock_guard lock(m_);
 	std::ignore = reindexer::fs::RmDirAll(kStoragePath + "node");
 
-	svc_.push_back(ServerControl());
+	svc_.emplace_back();
 	std::vector<AsyncReplicationConfigTest::Node> followers;
 	for (size_t i = 1; i < kDefaultServerCount; ++i) {
 		const uint16_t rpcPort = uint16_t(kDefaultRpcPort) + uint16_t(i);
 		const auto dbName = "node" + std::to_string(i);
-		svc_.push_back(ServerControl());
+		svc_.emplace_back();
 		svc_.back().InitServer(ServerControlConfig(i, rpcPort, kDefaultHttpPort + i, kStoragePath + "node/" + std::to_string(i), dbName));
 		svc_.back().Get()->MakeFollower();
-		followers.emplace_back(AsyncReplicationConfigTest::Node{MakeDsn(UserRole::kRoleReplication, svc_.back().Get())});
+		followers.emplace_back(MakeDsn(UserRole::kRoleReplication, svc_.back().Get()));
 	}
 
 	svc_.front().InitServer(ServerControlConfig(0, kDefaultRpcPort, kDefaultHttpPort, kStoragePath + "node/0", "node0"));

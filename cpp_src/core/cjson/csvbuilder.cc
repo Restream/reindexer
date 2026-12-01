@@ -41,6 +41,7 @@ CsvBuilder::CsvBuilder(WrSerializer& ser, CsvOrdering& ordering)
 	  ordering_(!ordering.ordering_.empty() ? &ordering.ordering_ : nullptr),
 	  buf_(ordering_ ? &ordering.buf_ : nullptr) {}
 
+// NOLINTNEXTLINE(bugprone-unsafe-to-allow-exceptions) tryAppendEnd suppresses exceptions during stack unwinding.
 CsvBuilder::~CsvBuilder() noexcept(false) { serialize_helpers::tryAppendEnd(*this); }
 
 std::string_view CsvBuilder::getNameByTag(TagName tagName) { return tagName.IsEmpty() ? std::string_view{} : tm_->tag2name(tagName); }

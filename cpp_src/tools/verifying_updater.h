@@ -16,6 +16,7 @@ public:
 		touched_ = true;
 		return base_.*field;
 	}
+	// NOLINTNEXTLINE(bugprone-unsafe-to-allow-exceptions) Verification errors propagate only outside stack unwinding.
 	~VerifyingUpdater() noexcept(false) {
 		if (touched_ && std::uncaught_exceptions() == 0) {
 			base_.Verify();

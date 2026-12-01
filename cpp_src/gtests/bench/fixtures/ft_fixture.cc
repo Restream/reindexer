@@ -13,6 +13,7 @@
 #include "core/namespace/check_string_refs.h"
 #include "core/system_ns_names.h"
 #include "tools/errors.h"
+#include "tools/scope_guard.h"
 
 namespace reindexer_benchmarks {
 
@@ -24,6 +25,7 @@ using reindexer::IndexOpts;
 
 static uint8_t printFlags = AllocsTracker::kPrintAllocs | AllocsTracker::kPrintHold;
 constexpr int kShortSuffixPreselectItems = 20'000;
+constexpr int kIndexingConditionItems = 10'000;
 constexpr std::string_view kShortSuffixPreselectTerm1 = "*на";
 constexpr std::string_view kShortSuffixPreselectTerm2 = "*ка";
 
@@ -208,6 +210,16 @@ void FullText::RegisterAllCases(std::optional<size_t> fastIterationCount, std::o
 	RegisterWrapper wrapVerySlow(verySlowIterationCount);
 	RegisterWrapper wrapFast(fastIterationCount);
 	// NOLINTBEGIN(*cplusplus.NewDeleteLeaks)
+	const auto conditionItems = std::min(id_seq_->Count(), kIndexingConditionItems);
+	const auto insertWithCondition = [this](State& state, std::string_view condition) { InsertWithIndexingCondition(state, condition); };
+	RegisterF("InsertIndexingCondition.NoCondition", insertWithCondition, "")->Iterations(conditionItems)->Unit(benchmark::kMicrosecond);
+	RegisterF("InsertIndexingCondition.AllMatch", insertWithCondition, "bucket < 100")
+		->Iterations(conditionItems)
+		->Unit(benchmark::kMicrosecond);
+	RegisterF("InsertIndexingCondition.HalfMatch", insertWithCondition, "bucket < 50")
+		->Iterations(conditionItems)
+		->Unit(benchmark::kMicrosecond);
+
 	Register("BuildAndInsertNs2", &FullText::BuildInsertLowDiversityNs, this)->Iterations(25000)->Unit(benchmark::kMicrosecond);
 	wrapVerySlow.SetOptions(Register("Fast3PhraseLowDiversity", &FullText::Fast3PhraseLowDiversity, this));
 	wrapVerySlow.SetOptions(Register("Fast3WordsLowDiversity", &FullText::Fast3WordsLowDiversity, this));
@@ -435,6 +447,46 @@ void FullText::Insert(State& state) {
 			state.SkipWithError(err.what());
 		}
 	}
+}
+
+void FullText::InsertWithIndexingCondition(State& state, std::string_view condition) {
+	static constexpr std::string_view kNs = "FtIndexingConditionInsert";
+	NamespaceDef nsDef{kNs, StorageOpts{}};
+	nsDef.AddIndex("id", "hash", "int", IndexOpts{}.PK())
+		.AddIndex("bucket", "hash", "int")
+		.AddIndex(reindexer::IndexDef{"title", {"title"}, "text", "string", IndexOpts{}, 0, std::string{condition}});
+	if (const auto err = db_->AddNamespace(nsDef); !err.ok()) {
+		state.SkipWithError(err.what());
+		return;
+	}
+	const auto nsGuard = reindexer::MakeScopeGuard([this, &state] { dropNamespace(kNs, state); });
+
+	// Each case uses the same documents. Prepare them before timing starts at the benchmark loop.
+	const int itemsCount = std::min(id_seq_->Count(), kIndexingConditionItems);
+	std::vector<reindexer::Item> items;
+	items.reserve(static_cast<size_t>(itemsCount));
+	for (int id = 0; id < itemsCount; ++id) {
+		auto item = db_->NewItem(kNs);
+		if (!item.Status().ok()) {
+			state.SkipWithError(item.Status().what());
+			return;
+		}
+		item["id"] = id;
+		item["bucket"] = id % 100;
+		item["title"] = "document about full text search and conditional indexing number " + std::to_string(id);
+		items.emplace_back(std::move(item));
+	}
+
+	// Measure Insert only; the deferred FT build on the first search is not included.
+	AllocsTracker allocsTracker(state, printFlags);
+	size_t nextItem = 0;
+	for (auto _ : state) {	// NOLINT(*deadcode.DeadStores)
+		if (const auto err = db_->Insert(kNs, items[nextItem++]); !err.ok()) {
+			state.SkipWithError(err.what());
+			break;
+		}
+	}
+	state.SetItemsProcessed(state.iterations());
 }
 
 void FullText::BuildCommonIndexes(benchmark::State& state) {

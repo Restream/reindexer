@@ -1,6 +1,8 @@
 #include "reindexer_storage_api.h"
 
 #include <algorithm>
+#include <tuple>
+#include "core/system_ns_names.h"
 #include "core/type_consts.h"
 
 namespace reindexer_tests {
@@ -79,6 +81,51 @@ TEST_F(ReindexerStorageApi, MetaIndexTxPersistence) {
 	ASSERT_EQ(GetMeta("txkey"), "");
 	keys = EnumMeta();
 	ASSERT_EQ(std::find(keys.begin(), keys.end(), "txkey"), keys.end());
+}
+
+TEST_F(ReindexerStorageApi, MetaCopiedTransactionIsolationAndPersistence) {
+	rt.AddIndex(default_namespace, {"id", "hash", "int", IndexOpts().PK()});
+	rt.UpsertJSON(default_namespace, R"({"id":1})");
+	PutMeta("txkey", "original");
+	PutMeta("untouched", "preserved");
+	ASSERT_GT(
+		rt.Update(Query(reindexer::kConfigNamespace).Where("type", CondEq, "namespaces").Set("namespaces[*].tx_size_to_always_copy", 1)),
+		0);
+
+	auto failedTx = rt.NewTransaction(default_namespace);
+	auto err = failedTx.PutMeta("txkey", "failed");
+	ASSERT_TRUE(err.ok()) << err.what();
+	err = failedTx.PutMeta("newkey", "failed");
+	ASSERT_TRUE(err.ok()) << err.what();
+	// Fail after applying the metadata steps to the unpublished namespace copy.
+	err = failedTx.Modify(Query(default_namespace).Where("id", CondEq, 1).Set("id", "not_an_integer"));
+	ASSERT_TRUE(err.ok()) << err.what();
+	QueryResults result;
+	err = rt.reindexer->CommitTransaction(failedTx, result);
+	ASSERT_FALSE(err.ok()) << err.what();
+	EXPECT_EQ(GetMeta("txkey"), "original");
+	EXPECT_EQ(GetMeta("newkey"), "");
+	EXPECT_EQ(GetMeta("untouched"), "preserved");
+
+	ReopenNamespace();
+	EXPECT_EQ(GetMeta("txkey"), "original");
+	EXPECT_EQ(GetMeta("newkey"), "");
+	EXPECT_EQ(GetMeta("untouched"), "preserved");
+
+	auto tx = rt.NewTransaction(default_namespace);
+	err = tx.PutMeta("txkey", "committed");
+	ASSERT_TRUE(err.ok()) << err.what();
+	err = tx.PutMeta("newkey", "created");
+	ASSERT_TRUE(err.ok()) << err.what();
+	std::ignore = rt.CommitTransaction(tx);
+	EXPECT_EQ(GetMeta("txkey"), "committed");
+	EXPECT_EQ(GetMeta("newkey"), "created");
+	EXPECT_EQ(GetMeta("untouched"), "preserved");
+
+	ReopenNamespace();
+	EXPECT_EQ(GetMeta("txkey"), "committed");
+	EXPECT_EQ(GetMeta("newkey"), "created");
+	EXPECT_EQ(GetMeta("untouched"), "preserved");
 }
 
 }  // namespace reindexer_tests

@@ -1,14 +1,18 @@
 #include "sqlparser.h"
 #include <charconv>
+#include <optional>
 #include <type_traits>
 #include "core/formatters/tokenizer_range.h"
+#include "core/function/function.h"
 #include "core/keyvalue/geometry.h"
-#include "core/nsselecter/joins/helpers.h"
+#include "core/query/condition_inversion.h"
+#include "core/query/expression/arithmetic_expression.h"
 #include "core/query/query_consts.h"
 #include "core/queryresults/aggregationresult.h"
 #include "core/type_consts_helpers.h"
 #include "estl/gift_str.h"
 #include "estl/tokenizer_range.h"
+#include "sqlarithmetic.h"
 #include "sqltokenmatching.h"
 #include "tools/stringstools.h"
 #include "vendor/double-conversion/double-conversion.h"
@@ -60,25 +64,70 @@ void validateNamespaceToken(Tokenizer& parser, const Token& tok) {
 	}
 }
 
-bool isLiteralWhereOperand(const Token& tok) noexcept {
-	if (tok.Type() == TokenNumber || tok.Type() == TokenString) {
-		return true;
+std::string expressionSource(const Tokenizer& parser, size_t begin) {
+	const std::string_view source{parser.Begin() + begin, parser.GetPos() - begin};
+	Tokenizer tokens{source};
+	tokens.SkipSpace();
+	std::string text;
+	for (size_t end = 0;;) {
+		const size_t start = tokens.GetPos();
+		const Token tok = tokens.NextToken(Tokenizer::Flags::TreatSignAsToken);
+		if (tok.Type() == TokenEnd) {
+			return text;
+		}
+		if (end != 0) {
+			const auto gap = source.substr(end, start - end);
+			text.append(gap.find("--"sv) == std::string_view::npos ? gap : " "sv);
+		}
+		text.append(source.substr(start, tok.SourceEnd() - start));
+		end = tok.SourceEnd();
 	}
-	return tok.IsKeyword("true"sv) || tok.IsKeyword("false"sv) || tok.IsKeyword("null"sv);
 }
 
-bool isFieldNameToken(const Token& tok) noexcept {
-	return tok.Type() == TokenName && !tok.IsKeyword("true"sv) && !tok.IsKeyword("false"sv) && !tok.IsKeyword("null"sv);
+enum class [[nodiscard]] PlainListValue : uint8_t { None, More, Last };
+
+PlainListValue parsePlainListValue(Tokenizer& parser, std::string_view closing, NullAllowed allowNull, VariantArray& values) {
+	const size_t start = parser.GetPos();
+	const auto tok = parser.NextToken();
+	if (tok.Type() == TokenNumber || tok.Type() == TokenString || tok.Type() == TokenName) {
+		const auto separator = parser.NextToken();
+		const bool last = isSymbol(separator, closing);
+		if (last || isSymbol(separator, ","sv)) {
+			values.emplace_back(Token2kv(tok, parser, CompositeAllowed_False, FieldAllowed_False, allowNull));
+			return last ? PlainListValue::Last : PlainListValue::More;
+		}
+	}
+	parser.SetPos(start);
+	return PlainListValue::None;
 }
 
-std::string tokenAsExpressionText(const Token& tok) {
-	if (tok.Type() == TokenString) {
-		return "'" + std::string{tok.Text()} + "'";
+TokenizerRange joinRanges(TokenizerRange first, TokenizerRange last) noexcept {
+	return {.lineStart = first.lineStart, .columnStart = first.columnStart, .lineEnd = last.lineEnd, .columnEnd = last.columnEnd};
+}
+
+void addComparison(QueryImpl query, const Tokenizer& parser, OpType op, ArithmeticOperand&& left, const Token& condTok, CondType condition,
+				   ArithmeticOperand&& right) {
+	const bool subQueryOnLeft = std::holds_alternative<comparison::SubQuery>(left.value);
+	const bool subQueryOnRight = std::holds_alternative<comparison::SubQuery>(right.value);
+	try {
+		query.AddComparison(op, std::move(left.value), condition, std::move(right.value));
+	} catch (const SqlParserError&) {
+		throw;
+	} catch (const comparison::OperandError& err) {
+		using Site = comparison::OperandError::Site;
+		const TokenizerRange range = err.GetSite() == Site::Left	? left.Range(parser)
+									 : err.GetSite() == Site::Right ? right.Range(parser)
+																	: parser.Where(condTok);
+		throw SqlParserError(range, "{}, {}", err.what(), range);
+	} catch (const Error& err) {
+		if (!subQueryOnLeft && !subQueryOnRight) {
+			throw;
+		}
+		const TokenizerRange condRange = parser.Where(condTok);
+		const TokenizerRange range =
+			subQueryOnRight ? joinRanges(left.Range(parser), condRange) : joinRanges(condRange, right.Range(parser));
+		throw SqlParserError(range, "{}, {}", err.what(), range);
 	}
-	if (tok.Quoted()) {
-		return "\"" + std::string{tok.Text()} + "\"";
-	}
-	return std::string{tok.Text()};
 }
 }  // namespace
 
@@ -172,7 +221,7 @@ int SQLParser::Parse(Tokenizer& parser) {
 	}
 
 	tok = parser.NextToken();
-	if (tok.Text() == ";"sv) {
+	if (isSymbol(tok, ";"sv)) {
 		tok = parser.NextToken();
 	}
 	parser.SkipSpace();
@@ -193,7 +242,7 @@ void SQLParser::selectParse(Tokenizer& parser) {
 		auto nameWithCase = peekSqlToken(parser, SingleSelectFieldSqlToken, false);
 		auto name = parser.NextToken();
 		tok = peekSqlToken(parser, FromSqlToken);
-		if (tok.Text() == "("sv) {
+		if (isSymbol(tok, "("sv)) {
 			parser.SkipToken();
 			tok = peekSqlToken(parser, SingleSelectFieldSqlToken);
 			if (name.Text() == "count"sv) {
@@ -233,15 +282,16 @@ void SQLParser::selectParse(Tokenizer& parser) {
 						const auto range = parser.Where(name);
 						throw SqlParserError(range, kAggregationWithSelectFieldsMsgError);
 					}
+					tok = peekSqlToken(parser, SingleSelectFieldSqlToken, false);
 					if (tok.Type() != TokenName) {
 						const auto range = parser.Where(tok);
 						throw SqlParserError(range, "Expected field name, but found '{}' in query, {}", tok.Text(), range);
 					}
 					h_vector<std::string, 1> fields{{std::string(tok.Text())}};
 					tok = parser.NextToken();
-					for (tok = parser.PeekToken(); tok.Type() == TokenSymbol && tok.Text() == ","sv; tok = parser.PeekToken()) {
+					for (tok = parser.PeekToken(); isSymbol(tok, ","sv); tok = parser.PeekToken()) {
 						parser.SkipToken();
-						tok = peekSqlToken(parser, SingleSelectFieldSqlToken);
+						tok = peekSqlToken(parser, SingleSelectFieldSqlToken, false);
 						if (tok.Type() != TokenName) {
 							const auto range = parser.Where(tok);
 							throw SqlParserError(range, "Expected field name, but found '{}' in query, {}", tok.Text(), range);
@@ -252,7 +302,7 @@ void SQLParser::selectParse(Tokenizer& parser) {
 					SortingEntries sortingEntries;
 					auto limit = kQueryMaxLimit;
 					auto offset = kQueryMinOffset;
-					for (tok = parser.PeekToken(); tok.Text() != ")"sv; tok = parser.PeekToken()) {
+					for (tok = parser.PeekToken(); !isSymbol(tok, ")"sv); tok = parser.PeekToken()) {
 						if (tok.Text() == "order"sv) {
 							parser.SkipToken();
 							parseOrderBy(parser, sortingEntries);
@@ -283,7 +333,7 @@ void SQLParser::selectParse(Tokenizer& parser) {
 				}
 			}
 			tok = parser.PeekToken();
-			if (tok.Text() != ")"sv) {
+			if (!isSymbol(tok, ")"sv)) {
 				const auto range = parser.Where(tok);
 				throw SqlParserError(range, "Expected ')', but found '{}', {}", tok.Text(), range);
 			}
@@ -306,7 +356,7 @@ void SQLParser::selectParse(Tokenizer& parser) {
 			wasSelectFilter = true;
 			query_->Select("*");
 		}
-		if (tok.Text() != ","sv) {
+		if (!isSymbol(tok, ","sv)) {
 			break;
 		}
 		tok = parser.NextToken();
@@ -352,10 +402,11 @@ void SQLParser::selectParse(Tokenizer& parser) {
 			parseOrderBy(parser, query_);
 			ctx_.updateLinkedNs(query_.NsName());
 		} else {
-			if (tok.Text() == "join"sv) {
+			const auto next = parser.PeekSecondToken(kArithmeticTokFlags);
+			if (isJoinKeyword(tok, "join"sv, next)) {
 				parser.SkipToken();
 				parseJoin(nextOp.Extract(), JoinType::LeftJoin, parser);
-			} else if (tok.Text() == "left"sv) {
+			} else if (isJoinKeyword(tok, "left"sv, next)) {
 				parser.SkipToken();
 				std::ignore = peekSqlToken(parser, LeftSqlToken);
 				tok = parser.NextToken();
@@ -364,7 +415,7 @@ void SQLParser::selectParse(Tokenizer& parser) {
 					throw SqlParserError(range, "Expected JOIN, but found '{}' in query, {}", tok.Text(), range);
 				}
 				parseJoin(nextOp.Extract(), JoinType::LeftJoin, parser);
-			} else if (tok.Text() == "inner"sv) {
+			} else if (isJoinKeyword(tok, "inner"sv, next)) {
 				parser.SkipToken();
 				std::ignore = peekSqlToken(parser, InnerSqlToken);
 				tok = parser.NextToken();
@@ -417,7 +468,7 @@ private:
 };
 
 Variant Token2kv(const Token& tok, Tokenizer& parser, CompositeAllowed allowComposite, FieldAllowed allowField, NullAllowed allowNull) {
-	if (tok.Text() == "{"sv) {
+	if (isSymbol(tok, "{"sv)) {
 		// Composite value parsing
 		if (!allowComposite) {
 			const auto range = parser.Where(tok);
@@ -425,13 +476,29 @@ Variant Token2kv(const Token& tok, Tokenizer& parser, CompositeAllowed allowComp
 		}
 		VariantArray compositeValues;
 		for (;;) {
+			if (const auto plain = parsePlainListValue(parser, "}"sv, allowNull, compositeValues); plain != PlainListValue::None) {
+				if (plain == PlainListValue::Last) {
+					return Variant(compositeValues);
+				}
+				continue;
+			}
+			if (isSymbol(parser.PeekToken(kArithmeticTokFlags), "("sv) || operandHasArithmetic(parser)) {
+				auto operand = parseArithmeticOperand(parser);
+				auto* literal = std::get_if<comparison::Literal>(&operand.value);
+				if (!literal) [[unlikely]] {
+					throw SqlParserError(operand.Range(parser), "Expected literal value, but found '{}' in query, {}",
+										 operand.Source(parser), operand.Range(parser));
+				}
+				compositeValues.emplace_back(std::move(literal->value));
+			} else {
+				auto nextTok = parser.NextToken();
+				compositeValues.push_back(Token2kv(nextTok, parser, CompositeAllowed_False, FieldAllowed_False, allowNull));
+			}
 			auto nextTok = parser.NextToken();
-			compositeValues.push_back(Token2kv(nextTok, parser, CompositeAllowed_False, FieldAllowed_False, allowNull));
-			nextTok = parser.NextToken();
-			if (nextTok.Text() == "}"sv) {
+			if (isSymbol(nextTok, "}"sv)) {
 				return Variant(compositeValues);  // end process
 			}
-			if (nextTok.Text() != ","sv) {
+			if (!isSymbol(nextTok, ","sv)) {
 				const auto range = parser.Where(nextTok);
 				throw SqlParserError(range, "Expected ',', but found '{}' in query, {}", nextTok.Text(), range);
 			}
@@ -482,7 +549,7 @@ void SQLParser::parseOrderBy(Tokenizer& parser, Sortable& sortable) {
 		}
 		tok = peekSqlToken(parser, SortDirectionSqlToken);
 		VariantArray forcedSortOrder;
-		if (tok.Text() == "("sv && iequals(nameWithCase.Text(), "field"sv)) {
+		if (isSymbol(tok, "("sv) && iequals(nameWithCase.Text(), "field"sv)) {
 			if constexpr (!std::is_same_v<Sortable, QueryImpl>) {
 				const auto range = parser.Where(tok);
 				throw SqlParserError(range, "Forced sort order is not available in aggregation sort");
@@ -497,10 +564,10 @@ void SQLParser::parseOrderBy(Tokenizer& parser, Sortable& sortable) {
 			tok = parser.NextToken(Tokenizer::Flags::NoFlags);
 			for (;;) {
 				tok = parser.NextToken();
-				if (tok.Text() == ")"sv) {
+				if (isSymbol(tok, ")"sv)) {
 					break;
 				}
-				if (tok.Text() != ","sv) {
+				if (!isSymbol(tok, ","sv)) {
 					const auto range = parser.Where(tok);
 					throw SqlParserError(range, "Expected ')' or ',', but found '{}' in query, {}", tok.Text(), range);
 				}
@@ -522,7 +589,7 @@ void SQLParser::parseOrderBy(Tokenizer& parser, Sortable& sortable) {
 		}
 
 		tok = parser.PeekToken();
-		if (tok.Text() != ","sv) {
+		if (!isSymbol(tok, ","sv)) {
 			break;
 		}
 		parser.SkipToken();
@@ -546,21 +613,27 @@ void SQLParser::deleteParse(Tokenizer& parser) {
 	parseModifyConditions(parser);
 }
 
-static void addUpdateValue(const Token& tok, Tokenizer& parser, UpdateEntry& updateField) {
+struct [[nodiscard]] UpdateFieldValues {
+	VariantArray values;
+	FieldModifyMode mode{FieldModeSet};
+	bool isExpression{false};
+};
+
+static void addUpdateValue(const Token& tok, size_t tokStart, Tokenizer& parser, UpdateFieldValues& updateField) {
 	if (tok.Type() == TokenString) {
-		updateField.Values().push_back(Token2kv(tok, parser, CompositeAllowed_False, FieldAllowed_False, NullAllowed_True));
+		updateField.values.push_back(Token2kv(tok, parser, CompositeAllowed_False, FieldAllowed_False, NullAllowed_True));
 	} else {
 		if (tok.IsKeyword("null"sv)) {
-			updateField.Values().push_back(Variant());
-		} else if (tok.Text() == "{"sv) {
+			updateField.values.push_back(Variant());
+		} else if (isSymbol(tok, "{"sv)) {
 			try {
 				const size_t jsonPos = parser.GetPrevPos();
 				std::string json(parser.Begin() + jsonPos, parser.Length() - jsonPos);
 				size_t jsonLength = 0;
 				gason::JsonParser jsonParser;
 				jsonParser.Parse(giftStr(json), &jsonLength);
-				updateField.Values().emplace_back(Variant(std::string(parser.Begin() + jsonPos, jsonLength)));
-				updateField.SetMode(FieldModeSetJson);
+				updateField.values.emplace_back(Variant(std::string(parser.Begin() + jsonPos, jsonLength)));
+				updateField.mode = FieldModeSetJson;
 				parser.SetPos(jsonPos + jsonLength);
 			} catch (const gason::Exception& e) {
 				const auto range = parser.Where(tok);
@@ -573,67 +646,65 @@ static void addUpdateValue(const Token& tok, Tokenizer& parser, UpdateEntry& upd
 				}
 				auto nextTok = parser.PeekToken();
 				bool result = nextTok.IsKeyword("where"sv) || nextTok.IsKeyword("order"sv) || nextTok.IsKeyword("limit"sv) ||
-							  nextTok.IsKeyword("offset"sv) || (nextTok.Text() == ";"sv) || (!inArray && nextTok.Text() == "]"sv) ||
-							  (!inArray && nextTok.Text() == ","sv);
-				if (nextTok.Text() == "["sv && !inArray) {
+							  nextTok.IsKeyword("offset"sv) || isSymbol(nextTok, ";"sv) || (!inArray && isSymbol(nextTok, "]"sv)) ||
+							  (!inArray && isSymbol(nextTok, ","sv));
+				if (isSymbol(nextTok, "["sv) && !inArray) {
 					inArray = true;
 				}
-				if (nextTok.Text() == "]"sv && inArray) {
+				if (isSymbol(nextTok, "]"sv) && inArray) {
 					inArray = false;
 				}
 				return result;
 			};
 			int count = 0;
-			std::string expression = tokenAsExpressionText(tok);
 			bool inArray = false;
 			while (!eof(parser, inArray)) {
-				auto nextTok = parser.NextToken(Tokenizer::Flags::TreatSignAsToken);
-				expression += tokenAsExpressionText(nextTok);
+				parser.SkipToken(Tokenizer::Flags::TreatSignAsToken);
 				++count;
 			}
 			if (count > 0) {
-				updateField.Values().emplace_back(std::move(expression));
-				updateField.SetIsExpression(true);
+				updateField.values.emplace_back(expressionSource(parser, tokStart));
+				updateField.isExpression = true;
 			} else {
 				try {
 					Variant val = Token2kv(tok, parser, CompositeAllowed_False, FieldAllowed_False, NullAllowed_True);
-					updateField.Values().emplace_back(std::move(val));
+					updateField.values.emplace_back(std::move(val));
 				} catch (const Error&) {
-					updateField.Values().emplace_back(std::move(expression));
-					updateField.SetIsExpression(true);
+					updateField.values.emplace_back(expressionSource(parser, tokStart));
+					updateField.isExpression = true;
 				}
 			}
 		}
 	}
 }
 
-void SQLParser::parseArray(Tokenizer& parser, const Token& tok, UpdateEntry* updateField) const {
-	std::string_view tokText = tok.Text();
-	if (tokText != "["sv) {
+void SQLParser::parseArray(Tokenizer& parser, const Token& tok, UpdateFieldValues* updateField) const {
+	if (!isSymbol(tok, "["sv)) {
 		const auto range = parser.Where();
-		throw SqlParserError(range, "Expected '[' after field parameter, not {}, {}", tokText, range);
+		throw SqlParserError(range, "Expected '[' after field parameter, not {}, {}", tok.Text(), range);
 	}
 
 	Token nextTok;
 	for (;;) {
+		const size_t valueStart = parser.GetPos();
 		nextTok = parser.NextToken(Tokenizer::Flags::NoFlags);
-		if (nextTok.Text() == "]"sv) {
-			if (updateField && updateField->Values().empty()) {
+		if (isSymbol(nextTok, "]"sv)) {
+			if (updateField && updateField->values.empty()) {
 				break;
 			}
 			const auto range = parser.Where(nextTok);
 			throw SqlParserError(range, "Expected field value, but found ']' in query, {}", range);
 		}
-		if (nextTok.Text() == "["sv) {
+		if (isSymbol(nextTok, "["sv)) {
 			if (updateField) {
-				UpdateEntry nestedArray{"nested_array", {}};
-				std::ignore = nestedArray.Values().MarkArray();
+				UpdateFieldValues nestedArray;
+				std::ignore = nestedArray.values.MarkArray();
 				parseArray(parser, nextTok, &nestedArray);
-				if (nestedArray.Mode() == FieldModeSetJson) {
+				if (nestedArray.mode == FieldModeSetJson) {
 					const auto range = parser.Where(nextTok);
 					throw SqlParserError(range, "Objects in nested array literals are not supported, {}", range);
 				}
-				updateField->Values().emplace_back(nestedArray.Values());
+				updateField->values.emplace_back(nestedArray.values);
 			} else {
 				parseArray(parser, nextTok, nullptr);
 			}
@@ -642,24 +713,24 @@ void SQLParser::parseArray(Tokenizer& parser, const Token& tok, UpdateEntry* upd
 				const auto range = parser.Where(nextTok);
 				throw SqlParserError(range, "Field references are not supported in array literals, {}", range);
 			}
-			addUpdateValue(nextTok, parser, *updateField);
-			if (updateField->IsExpression()) {
+			addUpdateValue(nextTok, valueStart, parser, *updateField);
+			if (updateField->isExpression) {
 				const auto range = parser.Where(nextTok);
 				throw SqlParserError(range, "Expressions are not supported in array literals, {}", range);
 			}
 		}
 		nextTok = parser.NextToken(Tokenizer::Flags::NoFlags);
-		if (nextTok.Text() == "]"sv) {
+		if (isSymbol(nextTok, "]"sv)) {
 			break;
 		}
-		if (nextTok.Text() != ","sv) {
+		if (!isSymbol(nextTok, ","sv)) {
 			const auto range = parser.Where(nextTok);
 			throw SqlParserError(range, "Expected ']' or ',', but found '{}' in query, {}", nextTok.Text(), range);
 		}
 	}
 
-	if (updateField && (updateField->Mode() == FieldModeSetJson)) {
-		for (const auto& it : updateField->Values()) {
+	if (updateField && (updateField->mode == FieldModeSetJson)) {
+		for (const auto& it : updateField->values) {
 			if ((!it.Type().Is<KeyValueType::String>()) || std::string_view(it).front() != '{') {
 				throw SqlParserError(parser.Where(tok),
 									 "Unexpected variant type in Array: {}. Expecting KeyValueType::String with JSON-content",
@@ -673,7 +744,7 @@ void SQLParser::parseCommand(Tokenizer& parser) const {
 	// parse input, for example: array_remove(array_field, [24, 3, 81]) || [11,22]
 
 	auto tok = parser.NextToken();
-	if (tok.Text() != "("sv) {
+	if (!isSymbol(tok, "("sv)) {
 		const auto range = parser.Where(tok);
 		throw SqlParserError(range, "Expected '(' after command name, not {}, {}", tok.Text(), range);
 	}
@@ -685,7 +756,7 @@ void SQLParser::parseCommand(Tokenizer& parser) const {
 	}
 
 	tok = parser.NextToken();
-	if (tok.Text() != ","sv) {
+	if (!isSymbol(tok, ","sv)) {
 		const auto range = parser.Where(tok);
 		throw SqlParserError(range, "Expected ',' after field parameter, not {}, {}", tok.Text(), range);
 	}
@@ -700,17 +771,17 @@ void SQLParser::parseCommand(Tokenizer& parser) const {
 	}
 
 	tok = parser.NextToken();
-	if (tok.Text() != ")"sv) {
+	if (!isSymbol(tok, ")"sv)) {
 		const auto range = parser.Where(tok);
 		throw SqlParserError(range, "Expected ')' after command name and params, not {}, {}", tok.Text(), range);
 	}
 
 	// parse of possible concatenation
 	tok = parser.PeekToken(Tokenizer::Flags::NoFlags);
-	while (tok.Text() == "|"sv) {
+	while (isSymbol(tok, "|"sv)) {
 		parser.SkipToken();
 		tok = parser.NextToken();
-		if (tok.Text() != "|"sv) {
+		if (!isSymbol(tok, "|"sv)) {
 			const auto range = parser.Where(tok);
 			throw SqlParserError(range, "Expected '|', not '{}', {}", tok.Text(), range);
 		}
@@ -733,11 +804,12 @@ UpdateEntry SQLParser::parseUpdateField(Tokenizer& parser) {
 		const auto range = parser.Where(tok);
 		throw SqlParserError(range, "Expected field name but found '{}' in query {}", tok.Text(), range);
 	}
-	UpdateEntry updateField{tok.Text(), {}};
+	std::string column{tok.Text()};
+	UpdateFieldValues updateField;
 
 	parser.SkipToken();
 	tok = parser.NextToken();
-	if (tok.Text() != "="sv) {
+	if (tok.Type() != TokenOp || tok.Text() != "="sv) {
 		const auto range = parser.Where(tok);
 		throw SqlParserError(range, "Expected '=' but found '{}' in query, '{}'", tok.Text(), range);
 	}
@@ -746,24 +818,24 @@ UpdateEntry SQLParser::parseUpdateField(Tokenizer& parser) {
 	bool withArrayExpressions = false;
 
 	tok = parser.NextToken(Tokenizer::Flags::NoFlags);
-	if (tok.Text() == "["sv) {
-		std::ignore = updateField.Values().MarkArray();
+	if (isSymbol(tok, "["sv)) {
+		std::ignore = updateField.values.MarkArray();
 		parseArray(parser, tok, &updateField);
-		updateField.SetIsExpression(false);
+		updateField.isExpression = false;
 	} else if (tok.IsKeyword("array_remove"sv) || tok.IsKeyword("array_remove_once"sv)) {
 		parseCommand(parser);
 
-		updateField.SetIsExpression(true);
-		updateField.Values() = {Variant(std::string(parser.Begin() + startPos, parser.GetPos() - startPos))};
+		updateField.isExpression = true;
+		updateField.values = {Variant(expressionSource(parser, startPos))};
 	} else {
-		addUpdateValue(tok, parser, updateField);
+		addUpdateValue(tok, startPos, parser, updateField);
 	}
 
 	tok = parser.PeekToken(Tokenizer::Flags::NoFlags);
-	while (tok.Text() == "|"sv) {
+	while (isSymbol(tok, "|"sv)) {
 		parser.SkipToken();
 		tok = parser.NextToken();
-		if (tok.Text() != "|"sv) {
+		if (!isSymbol(tok, "|"sv)) {
 			const auto range = parser.Where(tok);
 			throw SqlParserError(range, "Expected '|', not '{}', {}", tok.Text(), range);
 		}
@@ -779,11 +851,11 @@ UpdateEntry SQLParser::parseUpdateField(Tokenizer& parser) {
 	}
 
 	if (withArrayExpressions) {
-		updateField.SetIsExpression(true);
-		updateField.Values() = {Variant(std::string(parser.Begin() + startPos, parser.GetPos() - startPos))};
+		updateField.isExpression = true;
+		updateField.values = {Variant(expressionSource(parser, startPos))};
 	}
 
-	return updateField;
+	return UpdateEntry{std::move(column), std::move(updateField.values), updateField.mode, updateField.isExpression};
 }
 
 void SQLParser::updateParse(Tokenizer& parser) {
@@ -801,7 +873,7 @@ void SQLParser::updateParse(Tokenizer& parser) {
 		while (!parser.End()) {
 			query_.Set(parseUpdateField(parser));
 			tok = parser.PeekToken();
-			if (tok.Text() != ","sv) {
+			if (!isSymbol(tok, ","sv)) {
 				break;
 			}
 			parser.SkipToken();
@@ -817,7 +889,7 @@ void SQLParser::updateParse(Tokenizer& parser) {
 			query_->Drop(tok.Text());
 			parser.SkipToken();
 			tok = parser.PeekToken();
-			if (tok.Text() != ","sv) {
+			if (!isSymbol(tok, ","sv)) {
 				break;
 			}
 		}
@@ -871,10 +943,18 @@ void SQLParser::truncateParse(Tokenizer& parser) {
 	parser.SkipToken();
 }
 
-RX_ALWAYS_INLINE static bool isCondition(std::string_view text) noexcept {
+RX_ALWAYS_INLINE static bool isQuoted(const Token& tok) noexcept { return tok.Quoted() || tok.Type() == TokenString; }
+
+RX_ALWAYS_INLINE static bool isCondition(const Token& tok) noexcept {
+	if (isQuoted(tok)) {
+		return false;
+	}
+	const std::string_view text = tok.Text();
 	return text == "="sv || text == "=="sv || text == "<>"sv || iequals(text, "is"sv) || text == ">"sv || text == ">="sv || text == "<"sv ||
 		   text == "<="sv || iequals(text, "in"sv) || iequals(text, "range"sv) || iequals(text, "like"sv) || iequals(text, "allset"sv);
 }
+
+static bool isNullOrEmptyKeyword(const Token& tok) noexcept { return tok.IsKeyword("null"sv) || tok.IsKeyword("empty"sv); }
 
 Query SQLParser::parseSubQuery(Tokenizer& parser) {
 	Query subquery;
@@ -890,7 +970,7 @@ Query SQLParser::parseSubQuery(Tokenizer& parser) {
 	auto tok = parser.NextToken();
 	subparser.selectParse<Nested::Yes>(parser);
 	tok = parser.NextToken();
-	if (tok.Text() != ")"sv) {
+	if (!isSymbol(tok, ")"sv)) {
 		const auto range = parser.Where(tok);
 		throw SqlParserError(range, "Expected ')', but found {}, {}", tok.Text(), range);
 	}
@@ -900,16 +980,41 @@ Query SQLParser::parseSubQuery(Tokenizer& parser) {
 VariantArray SQLParser::parseValues(Tokenizer& parser) const {
 	VariantArray values;
 	for (;;) {
+		if (const auto plain = parsePlainListValue(parser, ")"sv, NullAllowed_True, values); plain != PlainListValue::None) {
+			if (plain == PlainListValue::Last) {
+				break;
+			}
+			continue;
+		}
+		// `(1+2)` is one operand. The comma after `)` is the list separator, so operandHasArithmetic is false here.
+		if (isSymbol(parser.PeekToken(kArithmeticTokFlags), "("sv) || operandHasArithmetic(parser)) {
+			auto operand = parseArithmeticOperand(parser);
+			auto* literal = std::get_if<comparison::Literal>(&operand.value);
+			if (!literal) [[unlikely]] {
+				throw SqlParserError(operand.Range(parser), "Expected literal value, but found '{}' in query, {}", operand.Source(parser),
+									 operand.Range(parser));
+			}
+			values.push_back(std::move(literal->value));
+			auto tok = parser.NextToken();
+			if (isSymbol(tok, ")"sv)) {
+				break;
+			}
+			if (!isSymbol(tok, ","sv)) {
+				const auto range = parser.Where(tok);
+				throw SqlParserError(range, "Expected ')' or ',', but found '{}' in query, {}", tok.Text(), range);
+			}
+			continue;
+		}
 		auto tok = parser.NextToken();
-		if (tok.Text() == ")"sv && tok.Type() == TokenSymbol) {
+		if (isSymbol(tok, ")"sv)) {
 			break;
 		}
 		values.push_back(Token2kv(tok, parser, CompositeAllowed_True, FieldAllowed_False, NullAllowed_True));
 		tok = parser.NextToken();
-		if (tok.Text() == ")"sv) {
+		if (isSymbol(tok, ")"sv)) {
 			break;
 		}
-		if (tok.Text() != ","sv) {
+		if (!isSymbol(tok, ","sv)) {
 			const auto range = parser.Where(tok);
 			throw SqlParserError(range, "Expected ')' or ',', but found '{}' in query, {}", tok.Text(), range);
 		}
@@ -933,7 +1038,7 @@ CondType SQLParser::parseCondition(Tokenizer& parser, OpType& op) {
 		throw SqlParserError(range, "Expected condition operator, but found end of query");
 	}
 	auto tok = peekSqlToken(parser, ConditionSqlToken);
-	if (tok.Quoted()) {
+	if (isQuoted(tok)) {
 		const auto range = parser.Where(tok);
 		throw SqlParserError(range, "Expected condition operator, but found '{}' in query, {}", tok.Text(), range);
 	}
@@ -948,7 +1053,7 @@ CondType SQLParser::parseCondition(Tokenizer& parser, OpType& op) {
 			throw SqlParserError(range, "<> condition with OR is not supported, {}", range);
 		}
 	} else {
-		condition = getCondType(tok, parser.Where(tok));
+		condition = getCondType(tok, parser);
 	}
 	parser.SkipToken();
 	return condition;
@@ -959,44 +1064,86 @@ void SQLParser::parseWhereCondition(Tokenizer& parser, T&& firstArg, OpType op, 
 	std::optional<functions::FunctionVariant> function;
 
 	auto tryToParseFunction = [&](const auto& name, bool quoted = false) {
-		if (auto tok = parser.PeekToken(); !quoted && tok.Text() == "(") {
+		if (auto tok = parser.PeekToken(); !quoted && isSymbol(tok, "("sv)) {
 			function.emplace(functions::Function::FromSQL(name, parser));
 		}
 	};
 
-	if constexpr (std::is_constructible_v<std::string, T>) {
+	if constexpr (std::is_same_v<std::remove_cvref_t<T>, functions::FunctionVariant>) {
+		function.emplace(std::forward<T>(firstArg));
+	} else if constexpr (std::is_constructible_v<std::string, T>) {
 		tryToParseFunction(firstArg, firstArgQuoted);
 	}
 
-	auto setWhereCondition = [this, &firstArg, &function](OpType op, CondType condition, VariantArray&& values) {
-		if (function.has_value()) {
-			query_.AddConditionFunction(op, std::move(function.value()), condition, std::move(values));
+	auto leftOperand = [&]() -> comparison::Operand {
+		if constexpr (std::is_same_v<std::remove_cvref_t<T>, functions::FunctionVariant>) {
+			return comparison::Function{std::move(function.value())};
 		} else if constexpr (std::is_same_v<std::remove_cvref_t<T>, Query>) {
-			query_.AddConditionSubQuery(op, std::forward<T>(firstArg), condition, std::move(values));
+			return comparison::SubQuery{&firstArg};
 		} else {
-			query_.AddCondition<QueryEntry>(op, std::forward<T>(firstArg), condition, std::move(values));
+			if (function.has_value()) {
+				return comparison::Function{std::move(function.value())};
+			}
+			return comparison::Field{std::string{std::forward<T>(firstArg)}};
 		}
+	};
+	auto setWhereCondition = [&](OpType op, CondType condition, VariantArray&& values) {
+		query_.AddComparison(op, leftOperand(), condition, comparison::Values{std::move(values)});
 	};
 
 	// Operator. `IS` and `=` both map to CondEq; peek the raw token to keep `IS NULL` distinct from `= NULL`.
-	const bool isIsPredicate = parser.PeekToken().IsKeyword("is"sv);
+	const auto condTok = parser.PeekToken();
+	const bool isIsPredicate = condTok.IsKeyword("is"sv);
 	CondType condition{parseCondition(parser, op)};
+
+	if constexpr (std::is_same_v<T, Query>) {
+		const auto peeked = parser.PeekToken(kArithmeticTokFlags);
+		bool arithmetic = false;
+		if (isSymbol(peeked, "("sv)) {
+			arithmetic = !parser.PeekSecondToken(kArithmeticTokFlags).IsKeyword("select"sv) && isArithmeticValueBracket(parser);
+		} else if (peeked.Type() == TokenName || peeked.Type() == TokenNumber || peeked.Type() == TokenSign) {
+			const bool call = !peeked.Quoted() && isSymbol(parser.PeekSecondToken(kArithmeticTokFlags), "("sv);
+			const bool keyword = peeked.IsKeyword("not"sv)
+									 ? isIsPredicate || isNullOrEmptyKeyword(parser.PeekSecondToken(kArithmeticTokFlags))
+									 : isIsPredicate && peeked.IsKeyword("empty"sv);
+			const bool field = isFieldNameToken(peeked) && !keyword && !call;
+			arithmetic = field || call || operandHasArithmetic(parser);
+		}
+		if (arithmetic && isIsPredicate) [[unlikely]] {
+			const auto range = parser.Where(condTok);
+			throw SqlParserError(range, "Condition IS NULL/IS NOT NULL is not supported by arithmetic expressions in WHERE, {}", range);
+		}
+		if (arithmetic) {
+			if (ctx_.autocompleteMode) {
+				std::ignore = peekSqlToken(parser, WhereFieldValueSqlToken, false);
+			}
+			addComparison(query_, parser, op, ArithmeticOperand{.value = comparison::SubQuery{&firstArg}}, condTok, condition,
+						  parseArithmeticOperand(parser));
+			return;
+		}
+	}
 
 	// Value
 	if (ctx_.autocompleteMode) {
 		std::ignore = peekSqlToken(parser, WhereFieldValueSqlToken, false);
 	}
+	const auto throwLikeWithArithmetic = [&] {
+		const auto range = parser.Where(condTok);
+		throw SqlParserError(range, "Condition LIKE is not supported by arithmetic expressions in WHERE, {}", range);
+	};
+	if constexpr (!std::is_same_v<T, Query>) {
+		if (condition == CondLike && operandHasArithmetic(parser)) [[unlikely]] {
+			throwLikeWithArithmetic();
+		}
+	}
 	auto tok = parser.NextToken();
-	if (tok.IsKeyword("null"sv) || tok.IsKeyword("empty"sv)) {
+	if (tok.IsKeyword("null"sv) || (isIsPredicate && tok.IsKeyword("empty"sv))) {
 		if (isIsPredicate) {
 			setWhereCondition(op, CondEmpty, VariantArray{});
-		} else if (tok.IsKeyword("null"sv)) {
-			setWhereCondition(op, condition, {Variant{}});
 		} else {
-			const auto range = parser.Where(tok);
-			throw SqlParserError(range, "Expected parameter, but found '{}' in query, {}", tok.Text(), range);
+			setWhereCondition(op, condition, {Variant{}});
 		}
-	} else if (tok.IsKeyword("not"sv)) {
+	} else if (tok.IsKeyword("not"sv) && (isIsPredicate || isNullOrEmptyKeyword(parser.PeekToken()))) {
 		if (!isIsPredicate) {
 			const auto range = parser.Where(tok);
 			throw SqlParserError(range, "Expected parameter, but found '{}' in query, {}", tok.Text(), range);
@@ -1008,15 +1155,12 @@ void SQLParser::parseWhereCondition(Tokenizer& parser, T&& firstArg, OpType op, 
 		}
 		setWhereCondition(op, CondAny, VariantArray{});
 		tok = parser.NextToken(Tokenizer::Flags::NoFlags);
-	} else if (tok.Text() == "("sv) {
+	} else if (isSymbol(tok, "("sv)) {
 		if constexpr (!std::is_same_v<T, Query>) {
-			if (iequals(peekSqlToken(parser, WhereFieldValueOrSubquerySqlToken, false).Text(), "select"sv) &&
-				!isCondition(parser.PeekSecondToken().Text())) {
-				if (function.has_value()) {
-					query_.AddConditionFunctionSubQuery(op, std::move(function.value()), condition, parseSubQuery(parser));
-				} else {
-					query_.AddConditionSubQuery(op, std::forward<T>(firstArg), condition, parseSubQuery(parser));
-				}
+			if (peekSqlToken(parser, WhereFieldValueOrSubquerySqlToken, false).IsKeyword("select"sv) &&
+				!isCondition(parser.PeekSecondToken())) {
+				Query subQuery = parseSubQuery(parser);
+				query_.AddComparison(op, leftOperand(), condition, comparison::SubQuery{&subQuery});
 				return;
 			}
 		}
@@ -1025,63 +1169,93 @@ void SQLParser::parseWhereCondition(Tokenizer& parser, T&& firstArg, OpType op, 
 	} else if (tok.Type() != TokenName || tok.IsKeyword("true"sv) || tok.IsKeyword("false"sv)) {
 		setWhereCondition(op, condition, {Token2kv(tok, parser, CompositeAllowed_True, FieldAllowed_False, NullAllowed_True)});
 	} else {
-		if constexpr (std::is_same_v<T, Query>) {
-			tryToParseFunction(tok.Text(), tok.Quoted());
-			if (function.has_value()) {
-				query_.AddConditionSubQueryFunction(op, std::forward<T>(firstArg), condition, std::move(function.value()));
-			} else {
-				const auto range = parser.Where(tok);
-				throw SqlParserError(range, "Field cannot be after subquery. (text = '{}'  location = {})", tok.Text(), range);
+		if constexpr (std::is_same_v<T, Query> || std::is_same_v<std::remove_cvref_t<T>, functions::FunctionVariant>) {
+			if (!std::is_same_v<T, Query> && condition == CondLike) {
+				throwLikeWithArithmetic();
 			}
+			const auto range = parser.Where(tok);
+			throw SqlParserError(range, "Expected parameter, but found '{}' in query, {}", tok.Text(), range);
 		} else {
 			static_assert(std::is_same_v<T, std::string>);
 			if (function.has_value()) {
-				query_.AddConditionFunction(op, std::move(function.value()), condition, VariantArray::Create(std::forward<T>(firstArg)));
+				query_.AddComparison(op, comparison::Function{std::move(function.value())}, condition,
+									 comparison::Values{VariantArray::Create(std::forward<T>(firstArg))});
 			} else {
 				// Second field
 				tryToParseFunction(tok.Text(), tok.Quoted());
 				if (function.has_value()) {
-					query_.AddConditionFunction(op, std::forward<T>(firstArg), condition, std::move(function.value()));
+					query_.AddComparison(op, comparison::Field{std::forward<T>(firstArg)}, condition,
+										 comparison::Function{std::move(function.value())});
 				} else {
-					query_.AddCondition<BetweenFieldsQueryEntry>(op, std::forward<T>(firstArg), condition, std::string{tok.Text()});
+					query_.AddComparison(op, comparison::Field{std::forward<T>(firstArg)}, condition,
+										 comparison::Field{std::string{tok.Text()}});
 				}
 			}
 		}
 	}
 }
 
-void SQLParser::parseWhereConditionLeftValue(Tokenizer& parser, Variant left, OpType op) {
-	CondType condition{parseCondition(parser, op)};
+ArithmeticOperand SQLParser::parseValuesOperand(Tokenizer& parser) {
+	parser.SkipSpace();
+	const size_t begin = parser.GetPos();
+	parser.SkipToken();
+	VariantArray values{parseValues(parser)};
+	const size_t end = parser.GetPos();
+	return ArithmeticOperand{.value = comparison::Values{std::move(values)}, .sourceBegin = begin, .sourceEnd = end};
+}
+
+void SQLParser::parseArithmeticCondition(Tokenizer& parser, OpType op) {
+	auto left = isValueListBracket(parser) ? parseValuesOperand(parser) : parseArithmeticOperand(parser);
+	const bool literalOnLeft = std::holds_alternative<comparison::Literal>(left.value);
+
+	const auto condTok = parser.PeekToken();
+	if (condTok.IsKeyword("is"sv) || condTok.IsKeyword("like"sv)) {
+		if (auto* field = std::get_if<comparison::Field>(&left.value)) {
+			parseWhereCondition(parser, std::move(field->name), op, true);
+			return;
+		}
+		if (auto* function = std::get_if<comparison::Function>(&left.value);
+			function && std::holds_alternative<functions::FlatArrayLen>(function->function)) {
+			parseWhereCondition(parser, std::move(function->function), op);
+			return;
+		}
+		const auto range = parser.Where(condTok);
+		const auto condName = condTok.IsKeyword("is"sv) ? "IS NULL/IS NOT NULL"sv : "LIKE"sv;
+		if (literalOnLeft) [[unlikely]] {
+			throw SqlParserError(range, "Condition {} is not supported with value on the left side, {}", condName, range);
+		}
+		[[unlikely]] throw SqlParserError(range, "Condition {} is not supported by arithmetic expressions in WHERE, {}", condName, range);
+	}
+	const CondType condition{parseCondition(parser, op)};
 
 	if (ctx_.autocompleteMode) {
 		std::ignore = peekSqlToken(parser, WhereFieldValueSqlToken, false);
 	}
-	auto tok = parser.NextToken();
-	auto throwExpectedField = [&]() {
-		const auto range = parser.Where(tok);
-		throw SqlParserError(range, "Expected field or index name, but found '{}' in query, {}", tok.Text(), range);
-	};
-
-	if (tok.Text() == "("sv) {
-		if (iequals(peekSqlToken(parser, WhereFieldValueOrSubquerySqlToken, false).Text(), "select"sv) &&
-			!isCondition(parser.PeekSecondToken().Text())) {
-			query_.AddConditionSubQuery(op, parseSubQuery(parser), joins::InvertJoinCondition(condition), VariantArray{std::move(left)});
+	const auto valueTok = parser.PeekToken();
+	if (isSymbol(valueTok, "("sv)) {
+		const size_t parenPos = parser.GetPos();
+		parser.SkipToken();
+		// Same hook as parseWhereCondition: `select` / NULL / EMPTY / NOT, and ErrorEOF on an incomplete token.
+		const auto inner = peekSqlToken(parser, WhereFieldValueOrSubquerySqlToken, false);
+		const bool subquery = inner.IsKeyword("select"sv) && !isCondition(parser.PeekSecondToken());
+		if (subquery) {
+			Query subQuery = parseSubQuery(parser);
+			addComparison(query_, parser, op, std::move(left), condTok, condition,
+						  ArithmeticOperand{.value = comparison::SubQuery{&subQuery}});
 			return;
 		}
-		throwExpectedField();
+		parser.SetPos(parenPos);
 	}
-
-	if (tok.IsKeyword("null"sv) || tok.IsKeyword("empty"sv) || tok.IsKeyword("not"sv) || !isFieldNameToken(tok)) {
-		throwExpectedField();
-	}
-
-	if (!tok.Quoted() && parser.PeekToken().Text() == "("sv) {
-		auto function = functions::Function::FromSQL(std::string{tok.Text()}, parser);
-		query_.AddConditionFunction(op, std::move(function), joins::InvertJoinCondition(condition), VariantArray{std::move(left)});
+	if (isSymbol(valueTok, "("sv) && !isArithmeticValueBracket(parser)) {
+		addComparison(query_, parser, op, std::move(left), condTok, condition, parseValuesOperand(parser));
 		return;
 	}
 
-	query_.AddCondition<QueryEntry>(op, std::string{tok.Text()}, joins::InvertJoinCondition(condition), VariantArray{std::move(left)});
+	if (valueTok.IsKeyword("not"sv) && isNullOrEmptyKeyword(parser.PeekSecondToken(kArithmeticTokFlags))) {
+		const auto range = parser.Where(valueTok);
+		throw SqlParserError(range, "Expected parameter, but found '{}' in query, {}", valueTok.Text(), range);
+	}
+	addComparison(query_, parser, op, std::move(left), condTok, condition, parseArithmeticOperand(parser));
 }
 
 template <SQLParser::Nested nested>
@@ -1094,6 +1268,7 @@ void SQLParser::parseWhere(Tokenizer& parser, TokenizerRange whereLocation) {
 		parser.SkipToken();
 	}
 	int openBracketsCount = 0;
+	ArithmeticBracketDetector arithmeticBrackets;
 	bool expectSecondLogicalOperand = false;
 	auto throwIfExpectSecondLogicalOperand = [&tok, &parser, &expectSecondLogicalOperand]() {
 		if (expectSecondLogicalOperand) {
@@ -1103,20 +1278,25 @@ void SQLParser::parseWhere(Tokenizer& parser, TokenizerRange whereLocation) {
 	};
 	while (!parser.End()) {
 		tok = peekSqlToken(parser, nested == Nested::Yes ? NestedWhereFieldSqlToken : WhereFieldSqlToken, false);
+		size_t conditionStart = parser.GetPos();
 		parser.SkipToken(Tokenizer::Flags::NoFlags);
 		while (tok.IsKeyword("equal_position"sv)) {
 			parseEqualPositions(parser);
 			tok = peekSqlToken(parser, nested == Nested::Yes ? NestedWhereFieldSqlToken : WhereFieldSqlToken, false);
+			conditionStart = parser.GetPos();
 			parser.SkipToken(Tokenizer::Flags::NoFlags);
 		}
 		expectSecondLogicalOperand = false;
-		if (tok.Text() == "("sv) {
+		if (isSymbol(tok, "("sv)) {
 			tok = peekSqlToken(parser, nested == Nested::Yes ? NestedWhereFieldSqlToken : WhereFieldOrSubquerySqlToken, false);
 			// isCondition(parser.peek_second_token().text() to distinguish the token type operator 'select' or field with name 'select'
-			if (tok.IsKeyword("select"sv) && !isCondition(parser.PeekSecondToken().Text())) {
+			if (tok.IsKeyword("select"sv) && !isCondition(parser.PeekSecondToken())) {
 				parseWhereCondition(parser, parseSubQuery(parser), nextOp.Extract());
+			} else if (arithmeticBrackets.IsArithmetic(parser)) {
+				parser.SetPos(conditionStart);
+				parseArithmeticCondition(parser, nextOp.Extract());
 			} else {
-				if (nextOp != OpAnd && tok.IsKeyword("left"sv)) {
+				if (nextOp != OpAnd && isJoinKeyword(tok, "left"sv, parser.PeekSecondToken(kArithmeticTokFlags))) {
 					const auto range = parser.Where(tok);
 					throw SqlParserError(range, "Left join with {} operation, {}", OpTypeToStr(nextOp.Extract()), range);
 				}
@@ -1133,17 +1313,14 @@ void SQLParser::parseWhere(Tokenizer& parser, TokenizerRange whereLocation) {
 			}
 		} else if (tok.Type() == TokenName) {
 			const auto nextToken = parser.PeekToken();
-			if (isLiteralWhereOperand(tok)) {
-				parseWhereConditionLeftValue(parser, Token2kv(tok, parser, CompositeAllowed_False, FieldAllowed_False, NullAllowed_True),
-											 nextOp.Extract());
-			} else if (tok.IsKeyword("st_dwithin"sv) && nextToken.Text() == "("sv) {
+			if (tok.IsKeyword("st_dwithin"sv) && isSymbol(nextToken, "("sv)) {
 				parseDWithin(nextOp.Extract(), parser);
-			} else if (tok.IsKeyword("knn"sv) && nextToken.Text() == "("sv) {
+			} else if (tok.IsKeyword("knn"sv) && isSymbol(nextToken, "("sv)) {
 				parseKnn(nextOp.Extract(), parser);
 			} else {
-				if (tok.IsKeyword("join"sv)) {
+				if (isJoinKeyword(parser, tok, "join"sv)) {
 					parseJoin(nextOp.Extract(), JoinType::LeftJoin, parser);
-				} else if (tok.IsKeyword("left"sv)) {
+				} else if (isJoinKeyword(parser, tok, "left"sv)) {
 					if (nextOp != OpAnd) {
 						const auto range = parser.Where(tok);
 						throw SqlParserError(range, "Left join with {} operation, {}", OpTypeToStr(nextOp.Extract()), range);
@@ -1155,7 +1332,7 @@ void SQLParser::parseWhere(Tokenizer& parser, TokenizerRange whereLocation) {
 						throw SqlParserError(range, "Expected JOIN, but found '{}' in query, {}", tok.Text(), range);
 					}
 					parseJoin(nextOp.Extract(), JoinType::LeftJoin, parser);
-				} else if (tok.IsKeyword("inner"sv)) {
+				} else if (isJoinKeyword(parser, tok, "inner"sv)) {
 					std::ignore = peekSqlToken(parser, InnerSqlToken);
 					tok = parser.NextToken();
 					if (tok.Text() != "join"sv) {
@@ -1164,19 +1341,29 @@ void SQLParser::parseWhere(Tokenizer& parser, TokenizerRange whereLocation) {
 					}
 					parseJoin(nextOp.Extract(), InnerJoin, parser);
 				} else {
-					parseWhereCondition(parser, std::string{tok.Text()}, nextOp.Extract(), tok.Quoted());
+					parser.SetPos(conditionStart);
+					parseArithmeticCondition(parser, nextOp.Extract());
 				}
 			}
-		} else if (tok.Type() == TokenNumber || tok.Type() == TokenString) {
-			const auto condTok = parser.PeekToken();
-			if (condTok.Quoted() || !isCondition(condTok.Text())) {
-				const auto range = parser.Where(tok);
-				throw SqlParserError(range, "{} is invalid at this location. (text = '{}'  location = {})",
-									 tok.Type() == TokenNumber ? "Number" : "String", tok.Text(), range);
+		} else if (tok.Type() == TokenSign || tok.Type() == TokenNumber || tok.Type() == TokenString) {
+			if (tok.Type() != TokenSign) {
+				parser.SetPos(conditionStart);
+				if (!operandHasArithmetic(parser)) {
+					parser.SetPos(conditionStart);
+					parser.SkipToken(Tokenizer::Flags::NoFlags);
+					const auto condTok = parser.PeekToken();
+					if (!isCondition(condTok)) {
+						const auto range = parser.Where(tok);
+						throw SqlParserError(range, "{} is invalid at this location. (text = '{}'  location = {})",
+											 tok.Type() == TokenNumber ? "Number" : "String", tok.Text(), range);
+					}
+				}
 			}
-			parseWhereConditionLeftValue(parser, Token2kv(tok, parser, CompositeAllowed_False, FieldAllowed_False, NullAllowed_True),
-										 nextOp.Extract());
-			nextOp = OpAnd;
+			parser.SetPos(conditionStart);
+			parseArithmeticCondition(parser, nextOp.Extract());
+			if (tok.Type() != TokenSign) {
+				nextOp = OpAnd;
+			}
 		} else {
 			expectSecondLogicalOperand = true;
 		}
@@ -1188,7 +1375,7 @@ void SQLParser::parseWhere(Tokenizer& parser, TokenizerRange whereLocation) {
 			tok = parser.PeekToken();
 		}
 
-		while (openBracketsCount > 0 && tok.Text() == ")"sv) {
+		while (openBracketsCount > 0 && isSymbol(tok, ")"sv)) {
 			throwIfExpectSecondLogicalOperand();
 			query_->CloseBracket();
 			--openBracketsCount;
@@ -1220,7 +1407,8 @@ void SQLParser::parseWhere(Tokenizer& parser, TokenizerRange whereLocation) {
 			std::ignore = peekSqlToken(parser, FieldNameSqlToken);
 			nextOp = OpOr;
 			expectSecondLogicalOperand = true;
-		} else if (!tok.IsKeyword("join"sv) && !tok.IsKeyword("inner"sv) && !tok.IsKeyword("left"sv)) {
+		} else if ((!tok.IsKeyword("join"sv) && !tok.IsKeyword("inner"sv) && !tok.IsKeyword("left"sv)) ||
+				   !isJoinKeyword(tok, tok.Text(), parser.PeekSecondToken(kArithmeticTokFlags))) {
 			break;
 		}
 	}
@@ -1233,7 +1421,7 @@ void SQLParser::parseWhere(Tokenizer& parser, TokenizerRange whereLocation) {
 
 void SQLParser::parseEqualPositions(Tokenizer& parser) {
 	auto tok = parser.NextToken();
-	if (tok.Text() != "("sv) {
+	if (!isSymbol(tok, "("sv)) {
 		const auto range = parser.Where(tok);
 		throw SqlParserError(range, "Expected '(', but found '{}', {}", tok.Text(), range);
 	}
@@ -1247,10 +1435,10 @@ void SQLParser::parseEqualPositions(Tokenizer& parser) {
 		}
 		fieldNames.emplace_back(nameWithCase.Text());
 		tok = parser.NextToken(Tokenizer::Flags::NoFlags);
-		if (tok.Text() == ")"sv) {
+		if (isSymbol(tok, ")"sv)) {
 			break;
 		}
-		if (tok.Text() != ","sv) {
+		if (!isSymbol(tok, ","sv)) {
 			const auto range = parser.Where(tok);
 			throw SqlParserError(range, "Expected ',', but found '{}', {}", tok.Text(), range);
 		}
@@ -1260,7 +1448,7 @@ void SQLParser::parseEqualPositions(Tokenizer& parser) {
 
 Point SQLParser::parseGeomFromText(Tokenizer& parser) const {
 	auto tok = parser.NextToken();
-	if (tok.Text() != "("sv) {
+	if (!isSymbol(tok, "("sv)) {
 		const auto range = parser.Where(tok);
 		throw SqlParserError(range, "Expected '(', but found '{}', {}", tok.Text(), range);
 	}
@@ -1321,7 +1509,7 @@ Point SQLParser::parseGeomFromText(Tokenizer& parser) const {
 	}
 
 	tok = parser.NextToken();
-	if (tok.Text() != ")"sv) {
+	if (!isSymbol(tok, ")"sv)) {
 		const auto range = parser.Where(tok);
 		throw SqlParserError(range, "Expected ')', but found '{}', {}", tok.Text(), range);
 	}
@@ -1347,7 +1535,7 @@ void SQLParser::parseSingleKnnParam(Tokenizer& parser, std::optional<T>& param, 
 		throw SqlParserError(range, "Duplicate KNN parameter '{}': {}", paramName, range);
 	}
 	auto tok = parser.NextToken();
-	if (tok.Text() != "="sv) {
+	if (tok.Type() != TokenOp || tok.Text() != "="sv) {
 		const auto range = parser.Where(tok);
 		throw SqlParserError(range, "Expected '=', but found {}, {}", tok.Text(), range);
 	}
@@ -1396,9 +1584,9 @@ KnnSearchParams SQLParser::parseKnnParams(Tokenizer& parser) {
 			throw SqlParserError(range, "Expected KNN parameter, but found '{}', {}", tok.Text(), range);
 		}
 		tok = parser.NextToken();
-		if (tok.Text() == ")"sv) {
+		if (isSymbol(tok, ")"sv)) {
 			break;
-		} else if (tok.Text() != ","sv) {
+		} else if (!isSymbol(tok, ","sv)) {
 			const auto range = parser.Where(tok);
 			throw SqlParserError(range, "Expected ',' or ')', but found '{}', {}", tok.Text(), range);
 		}
@@ -1417,7 +1605,7 @@ KnnSearchParams SQLParser::parseKnnParams(Tokenizer& parser) {
 
 void SQLParser::parseKnn(OpType nextOp, Tokenizer& parser) {
 	auto tok = parser.NextToken();
-	if (tok.Text() != "("sv) {
+	if (!isSymbol(tok, "("sv)) {
 		const auto range = parser.Where(tok);
 		throw SqlParserError(range, "Expected '(', but found '{}', {}", tok.Text(), range);
 	}
@@ -1429,19 +1617,19 @@ void SQLParser::parseKnn(OpType nextOp, Tokenizer& parser) {
 	}
 	std::string field(tok.Text());
 	tok = parser.NextToken();
-	if (tok.Text() != ","sv) {
+	if (!isSymbol(tok, ","sv)) {
 		const auto range = parser.Where(tok);
 		throw SqlParserError(range, "Expected ',', but found '{}', {}", tok.Text(), range);
 	}
 	tok = parser.NextToken();
-	if (tok.Text() != "["sv) {
+	if (!isSymbol(tok, "["sv)) {
 		if (tok.Type() == TokenString) {
 			std::string value(tok.Text());
 			tok = parser.NextToken();
 			KnnSearchParams params;
-			if (tok.Text() == ")"sv) {
+			if (isSymbol(tok, ")"sv)) {
 				params = KnnSearchParamsBase();
-			} else if (tok.Text() == ","sv) {
+			} else if (isSymbol(tok, ","sv)) {
 				params = parseKnnParams(parser);
 			} else {
 				const auto range = parser.Where(tok);
@@ -1475,9 +1663,9 @@ void SQLParser::parseKnn(OpType nextOp, Tokenizer& parser) {
 			throw SqlParserError(range, "Expected number, but found '{}', {}", tok.Text(), range);
 		}
 		tok = parser.NextToken();
-		if (tok.Text() == "]"sv) {
+		if (isSymbol(tok, "]"sv)) {
 			break;
-		} else if (tok.Text() != ","sv) {
+		} else if (!isSymbol(tok, ","sv)) {
 			const auto range = parser.Where(tok);
 			throw SqlParserError(range, "Expected ',' or ']', but found '{}', {}", tok.Text(), range);
 		}
@@ -1486,9 +1674,9 @@ void SQLParser::parseKnn(OpType nextOp, Tokenizer& parser) {
 
 	tok = parser.NextToken();
 	KnnSearchParams params;
-	if (tok.Text() == ")"sv) {
+	if (isSymbol(tok, ")"sv)) {
 		params = KnnSearchParamsBase();
-	} else if (tok.Text() == ","sv) {
+	} else if (isSymbol(tok, ","sv)) {
 		params = parseKnnParams(parser);
 	} else {
 		const auto range = parser.Where(tok);
@@ -1500,7 +1688,7 @@ void SQLParser::parseKnn(OpType nextOp, Tokenizer& parser) {
 
 void SQLParser::parseDWithin(OpType nextOp, Tokenizer& parser) {
 	auto tok = parser.NextToken();
-	if (tok.Text() != "("sv) {
+	if (!isSymbol(tok, "("sv)) {
 		const auto range = parser.Where(tok);
 		throw SqlParserError(range, "Expected '(', but found '{}', {}", tok.Text(), range);
 	}
@@ -1517,7 +1705,7 @@ void SQLParser::parseDWithin(OpType nextOp, Tokenizer& parser) {
 	}
 
 	tok = parser.NextToken();
-	if (tok.Text() != ","sv) {
+	if (!isSymbol(tok, ","sv)) {
 		const auto range = parser.Where(tok);
 		throw SqlParserError(range, "Expected ',', but found '{}', {}", tok.Text(), range);
 	}
@@ -1539,7 +1727,7 @@ void SQLParser::parseDWithin(OpType nextOp, Tokenizer& parser) {
 	}
 
 	tok = parser.NextToken();
-	if (tok.Text() != ","sv) {
+	if (!isSymbol(tok, ","sv)) {
 		const auto range = parser.Where(tok);
 		throw SqlParserError(range, "Expected ',', but found '{}', {}", tok.Text(), range);
 	}
@@ -1555,7 +1743,7 @@ void SQLParser::parseDWithin(OpType nextOp, Tokenizer& parser) {
 		});
 
 	tok = parser.NextToken();
-	if (tok.Text() != ")"sv) {
+	if (!isSymbol(tok, ")"sv)) {
 		const auto range = parser.Where(tok);
 		throw SqlParserError(range, "Expected ')', but found '{}', {}", tok.Text(), range);
 	}
@@ -1574,7 +1762,7 @@ void SQLParser::parseJoin(OpType op, JoinType type, Tokenizer& parser) {
 	}
 	auto nameWithCase = peekSqlToken(parser, NamespaceSqlToken, false);
 	auto tok = parser.NextToken();
-	if (tok.Text() == "("sv) {
+	if (isSymbol(tok, "("sv)) {
 		std::ignore = peekSqlToken(parser, SelectSqlToken);
 		tok = parser.NextToken();
 		if (tok.Text() != "select"sv) {
@@ -1585,7 +1773,7 @@ void SQLParser::parseJoin(OpType op, JoinType type, Tokenizer& parser) {
 		jparser.selectParse<Nested::Yes>(parser);
 
 		tok = parser.NextToken();
-		if (tok.Text() != ")"sv) {
+		if (!isSymbol(tok, ")"sv)) {
 			const auto range = parser.Where(tok);
 			throw SqlParserError(range, "Expected ')', but found '{}', {}", tok.Text(), range);
 		}
@@ -1612,7 +1800,7 @@ void SQLParser::parseMerge(Tokenizer& parser) {
 		mparser.ctx_.possibleSuggestionDetectedInThisClause = ctx_.possibleSuggestionDetectedInThisClause;
 	}
 	auto tok = parser.NextToken();
-	if (tok.Text() == "("sv) {
+	if (isSymbol(tok, "("sv)) {
 		std::ignore = peekSqlToken(parser, SelectSqlToken);
 		tok = parser.NextToken();
 		if (tok.Text() != "select"sv) {
@@ -1623,7 +1811,7 @@ void SQLParser::parseMerge(Tokenizer& parser) {
 		mparser.selectParse<Nested::No>(parser);
 
 		tok = parser.NextToken();
-		if (tok.Text() != ")"sv) {
+		if (!isSymbol(tok, ")"sv)) {
 			const auto range = parser.Where(tok);
 			throw SqlParserError(range, "Expected ')', but found '{}', {}", tok.Text(), range);
 		}
@@ -1667,7 +1855,7 @@ void SQLParser::parseJoinEntries(Tokenizer& parser, const std::string& mainNs, J
 
 	tok = parser.PeekToken();
 
-	const bool brackets = tok.Text() == "("sv;
+	const bool brackets = isSymbol(tok, "("sv);
 	if (brackets) {
 		parser.SkipToken();
 	}
@@ -1691,7 +1879,7 @@ void SQLParser::parseJoinEntries(Tokenizer& parser, const std::string& mainNs, J
 			tok = parser.PeekToken();
 		}
 
-		if (brackets && tok.Text() == ")"sv) {
+		if (brackets && isSymbol(tok, ")"sv)) {
 			parser.SkipToken();
 			return;
 		}
@@ -1699,14 +1887,14 @@ void SQLParser::parseJoinEntries(Tokenizer& parser, const std::string& mainNs, J
 		std::string ns1 = mainNs, ns2 = jqueryImpl.NsName();
 		std::string fld1 = parseJoinedFieldName(parser, ns1);
 		const auto condTok = parser.NextToken();
-		CondType condition = getCondType(condTok, parser.Where(condTok));
+		CondType condition = getCondType(condTok, parser);
 		std::string fld2 = parseJoinedFieldName(parser, ns2);
 		ReverseNsOrder reverseNamespacesOrder{ReverseNsOrder_False};
 
 		if (ns1 != mainNs || ns2 != jqueryImpl.NsName()) {
 			if (ns2 == mainNs && ns1 == jqueryImpl.NsName()) {
 				std::swap(fld1, fld2);
-				condition = joins::InvertJoinCondition(condition);
+				condition = InvertCondition(condition);
 				reverseNamespacesOrder = ReverseNsOrder_True;
 			} else {
 				const auto range = parser.Where();
@@ -1722,8 +1910,12 @@ void SQLParser::parseJoinEntries(Tokenizer& parser, const std::string& mainNs, J
 	}
 }
 
-CondType SQLParser::getCondType(const Token& condToken, TokenizerRange tokenPosition) {
+CondType SQLParser::getCondType(const Token& condToken, const Tokenizer& parser) {
 	const std::string_view cond = condToken.Text();
+	if (isQuoted(condToken)) {
+		const auto range = parser.Where(condToken);
+		throw SqlParserError(range, "Expected condition operator, but found '{}' in query", cond);
+	}
 	if (cond == "="sv || cond == "=="sv || iequals(cond, "is"sv)) {
 		return CondEq;
 	} else if (cond == ">"sv) {
@@ -1743,10 +1935,11 @@ CondType SQLParser::getCondType(const Token& condToken, TokenizerRange tokenPosi
 	} else if (iequals(cond, "allset"sv)) {
 		return CondAllSet;
 	}
+	const auto range = parser.Where(condToken);
 	if (cond.empty()) {
-		throw SqlParserError(tokenPosition, "Expected condition operator, but found end of query");
+		throw SqlParserError(range, "Expected condition operator, but found end of query");
 	}
-	throw SqlParserError(tokenPosition, "Expected condition operator, but found '{}' in query", cond);
+	throw SqlParserError(range, "Expected condition operator, but found '{}' in query", cond);
 }
 
 }  // namespace reindexer

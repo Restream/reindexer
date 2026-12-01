@@ -198,6 +198,8 @@ SnapshotChunk Snapshot::Iterator::Chunk() const {
 		if (itemRef.Raw()) {
 			pwrec.resize(itemRef.Value().GetCapacity());
 			memcpy(pwrec.data(), itemRef.Value().Ptr(), pwrec.size());
+			// RAW schema and metadata must fit in the first chunk; completion records follow the documents.
+			assertrx_dbg(wal || idx == 0 || WALRecord{pwrec}.type == WalReplState || WALRecord{pwrec}.type == WalResetLocalWal);
 		} else if (shallow) {
 			assertrx(itemRef.Id().IsValid());
 			pwrec.Pack(WALRecord(WalShallowItem, itemRef.Id()));

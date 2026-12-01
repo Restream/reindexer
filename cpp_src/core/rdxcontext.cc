@@ -12,7 +12,8 @@ RdxContext::RdxContext(RdxContext&& other) noexcept
 	  shardId_(other.shardId_),
 	  holdStatus_(other.holdStatus_),
 	  shardingParallelExecution_{other.shardingParallelExecution_},
-	  noWaitSync_(other.noWaitSync_) {
+	  noWaitSync_(other.noWaitSync_),
+	  replicationSender_(other.replicationSender_) {
 	if (holdStatus_ == HoldT::kHold) {
 		new (&activityCtx_) RdxActivityContext(std::move(other.activityCtx_));
 		other.activityCtx_.~RdxActivityContext();
@@ -118,10 +119,15 @@ RdxActivityContext::Ward RdxContext::BeforeSimpleState(Activity::State st) const
 
 RdxContext InternalRdxContext::CreateRdxContext(std::string_view query, ActivityContainer& activityContainer) const {
 	if (activityTracer_.empty() || query.empty()) {
-		return {LSN(),		(deadlineCtx_.IsCancelable() ? &deadlineCtx_ : nullptr),
-				cmpl_,		emitterServerId_,
-				shardId_,	shardingParallelExecution_,
-				replToken_, needMaskingDSN_};
+		return {LSN(),
+				(deadlineCtx_.IsCancelable() ? &deadlineCtx_ : nullptr),
+				cmpl_,
+				emitterServerId_,
+				shardId_,
+				shardingParallelExecution_,
+				replToken_,
+				needMaskingDSN_,
+				replicationSender_};
 	} else {
 		return {LSN(),
 				activityTracer_,
@@ -135,23 +141,37 @@ RdxContext InternalRdxContext::CreateRdxContext(std::string_view query, Activity
 				shardId_,
 				shardingParallelExecution_,
 				replToken_,
-				needMaskingDSN_};
+				needMaskingDSN_,
+				replicationSender_};
 	}
 }
 
 RdxContext InternalRdxContext::CreateRdxContext(std::string_view query, ActivityContainer& activityContainer,
 												QueryResults& qresults) const {
 	if (activityTracer_.empty() || query.empty()) {
-		return {LSN(),		(deadlineCtx_.IsCancelable() ? &deadlineCtx_ : nullptr),
-				cmpl_,		emitterServerId_,
-				shardId_,	shardingParallelExecution_,
-				replToken_, needMaskingDSN_};
+		return {LSN(),
+				(deadlineCtx_.IsCancelable() ? &deadlineCtx_ : nullptr),
+				cmpl_,
+				emitterServerId_,
+				shardId_,
+				shardingParallelExecution_,
+				replToken_,
+				needMaskingDSN_,
+				replicationSender_};
 	}
 	assertrx(!qresults.activityCtx_);
 	qresults.activityCtx_.emplace(activityTracer_, user_, query, activityContainer, connectionId_, true);
-	return RdxContext{
-		&*(qresults.activityCtx_), LSN(), (deadlineCtx_.IsCancelable() ? &deadlineCtx_ : nullptr), cmpl_, emitterServerId_, shardId_,
-		shardingParallelExecution_};
+	return RdxContext{&*(qresults.activityCtx_),
+					  LSN(),
+					  (deadlineCtx_.IsCancelable() ? &deadlineCtx_ : nullptr),
+					  cmpl_,
+					  emitterServerId_,
+					  shardId_,
+					  shardingParallelExecution_,
+					  replToken_,
+					  false,
+					  needMaskingDSN_,
+					  replicationSender_};
 }
 
 }  // namespace reindexer

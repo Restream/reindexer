@@ -1,6 +1,7 @@
 #pragma once
 
 #include <optional>
+#include <tuple>
 #include "core/definitions/collateopts.h"
 #include "core/definitions/quantization_config.h"
 #include "core/embedding/circuitbreaker_defaults.h"
@@ -125,7 +126,7 @@ public:
 	}
 	FloatVectorIndexOpts&& SetMetric(reindexer::VectorMetric metric) && noexcept { return std::move(SetMetric(metric)); }
 	FloatVectorIndexOpts& SetEmbedding(EmbeddingOpts embedding) & noexcept {
-		embedding_ = std::move(embedding);
+		std::ignore = embedding_.emplace(std::move(embedding));
 		return *this;
 	}
 	FloatVectorIndexOpts&& SetRadius(float radius) && noexcept { return std::move(SetRadius(radius)); }

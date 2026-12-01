@@ -48,6 +48,8 @@ static MutexMark mutexMarkCast(DurationStorageIdx mark) {
 			return MutexMark::AsyncStorage;
 		case DurationStorageIdx::StorageDirOps:
 			return MutexMark::StorageDirOps;
+		case DurationStorageIdx::AsyncReplConfig:
+			return MutexMark::AsyncReplConfig;
 		case DurationStorageIdx::StorageSize:
 		case DurationStorageIdx::DataFlush:
 			break;
@@ -66,6 +68,7 @@ static std::string_view describeDurationStorageIdx(DurationStorageIdx idx) {
 		case DurationStorageIdx::CloneNs:
 		case DurationStorageIdx::AsyncStorage:
 		case DurationStorageIdx::StorageDirOps:
+		case DurationStorageIdx::AsyncReplConfig:
 			return DescribeMutexMark(mutexMarkCast(idx));
 		case DurationStorageIdx::DataFlush:
 			return "Data flush"sv;

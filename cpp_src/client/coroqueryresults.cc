@@ -457,8 +457,7 @@ Item CoroQueryResults::Iterator::GetItem() {
 				break;
 			}
 			case kResultsJson: {
-				char* endp = nullptr;
-				err = item.FromJSON(itemParams_.data, &endp);
+				err = item.FromJSON(itemParams_.data);
 				break;
 			}
 			case kResultsPure:
@@ -556,7 +555,7 @@ ResultSerializer::ItemParams CoroQueryResults::Iterator::readItemV1(ResultSerial
 		auto joinedFields{ser.GetVarUInt()};
 		for (uint64_t i = 0; i < joinedFields; ++i) {
 			auto itemsCount{ser.GetVarUInt()};
-			auto& joined{itemParams.joined.emplace_back(ResultSerializer::JoinedFieldData(itemsCount))};
+			auto& joined{itemParams.joined.emplace_back(itemsCount)};
 			for (uint64_t j = 0; j < itemsCount; ++j) {
 				joined[j] = ser.GetItemData(qr_->i_.queryParams_.flags, qr_->i_.queryParams_.shardId);
 			}
@@ -572,7 +571,7 @@ ResultSerializer::ItemParams CoroQueryResults::Iterator::readItem(ResultSerializ
 		auto joinedFields{ser.GetVarUInt()};
 		for (uint64_t i = 0; i < joinedFields; ++i) {
 			auto itemsCount{ser.GetVarUInt()};
-			auto& joined{itemParams.joined.emplace_back(ResultSerializer::JoinedFieldData(itemsCount))};
+			auto& joined{itemParams.joined.emplace_back(itemsCount)};
 			for (uint64_t j = 0; j < itemsCount; ++j) {
 				joined[j] = readItem(ser, format);
 			}

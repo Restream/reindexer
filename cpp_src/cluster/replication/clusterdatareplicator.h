@@ -30,7 +30,7 @@ public:
 	void LeadersPing(const NodeData& leader);
 	RaftInfo GetRaftInfo(bool allowTransitState, const RdxContext& ctx) const;
 	bool NamespaceIsInClusterConfig(std::string_view nsName) const;
-	ReplicationStats GetReplicationStats() const;
+	ReplicationStats GetReplicationStats(std::optional<int64_t> thisNodeSourceId) const;
 	void SetLogLevel(LogLevel level) noexcept { log_.SetLevel(level); }
 	LogLevel GetLogLevel() const noexcept { return log_.GetLevel(); }
 

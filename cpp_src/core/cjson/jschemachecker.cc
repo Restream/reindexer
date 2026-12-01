@@ -135,7 +135,7 @@ struct [[nodiscard]] PathPop {
 Error JsonSchemaChecker::checkScheme(const gason::JsonNode& node, int typeIndex, std::string& path, const std::string& elementName) {
 	PathPop popPath(path);
 	if (!path.empty()) {
-		path += ".";
+		path += '.';
 	}
 	path += elementName;
 	const TypeDescr& descr = typesTable_[typeIndex];

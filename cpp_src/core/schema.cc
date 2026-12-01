@@ -12,10 +12,10 @@ using namespace std::string_view_literals;
 
 std::string_view kvTypeToJsonSchemaType(KeyValueType type) {
 	return type.EvaluateOneOf(
-		[](concepts::OneOf<KeyValueType::Int, KeyValueType::Int64> auto) noexcept { return "integer"sv; },
-		[](concepts::OneOf<KeyValueType::Double, KeyValueType::Float> auto) noexcept { return "number"sv; },
+		[](concepts::OneOf<KeyValueType::Int, KeyValueType::Int64> auto) noexcept -> std::string_view { return "integer"sv; },
+		[](concepts::OneOf<KeyValueType::Double, KeyValueType::Float> auto) noexcept -> std::string_view { return "number"sv; },
 		[](KeyValueType::Bool) noexcept { return "boolean"sv; },
-		[](concepts::OneOf<KeyValueType::String, KeyValueType::Uuid> auto) noexcept { return "string"sv; },
+		[](concepts::OneOf<KeyValueType::String, KeyValueType::Uuid> auto) noexcept -> std::string_view { return "string"sv; },
 		[](KeyValueType::Null) noexcept { return "null"sv; }, [](KeyValueType::Tuple) noexcept { return "object"sv; },
 		[&](concepts::OneOf<KeyValueType::Composite, KeyValueType::Undefined, KeyValueType::FloatVector> auto) -> std::string_view {
 			throw Error(errParams, "Impossible to convert type [{}] to json schema type", type.Name());
@@ -128,7 +128,7 @@ std::vector<std::string> PrefixTree::GetSuggestions(std::string_view path) const
 			if (isNested) {
 				suggestions.emplace_back("." + std::string(it.first));
 			} else {
-				suggestions.emplace_back(std::string(it.first));
+				suggestions.emplace_back(it.first);
 			}
 		}
 	}
@@ -150,7 +150,7 @@ std::string PrefixTree::pathToStr(const PrefixTree::PathT& path) {
 	std::string fullPath;
 	for (auto& field : path) {
 		if (!fullPath.empty()) {
-			fullPath += ".";
+			fullPath += '.';
 		}
 		fullPath += field;
 	}
@@ -228,7 +228,7 @@ Error PrefixTree::buildProtobufSchema(ProtobufSchemaBuilder& builder, const Pref
 
 			std::string path = basePath;
 			if (path.size() > 0) {
-				path += ".";
+				path += '.';
 			}
 			path += name;
 
@@ -350,7 +350,7 @@ void Schema::parseJsonNode(const gason::JsonNode& node, PrefixTree::PathT& split
 	auto& properties = isArray ? node["items"]["properties"] : node["properties"];
 	if (!properties.isEmpty()) {
 		for (auto& subnode : properties) {
-			splittedPath.emplace_back(std::string(subnode.key));
+			splittedPath.emplace_back(subnode.key);
 			bool isSubnodeRequired = (required.find(std::string_view(subnode.key)) != required.end());
 			parseJsonNode(subnode, splittedPath, isSubnodeRequired);
 			splittedPath.pop_back();

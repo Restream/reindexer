@@ -27,6 +27,7 @@
 }
 
 %code {
+	#include <limits>
 	#include <utility>
 	namespace reindexer::expr_yy {
 	Parser::symbol_type yylex(reindexer::ExprParseContext& ctx);
@@ -35,6 +36,7 @@
 
 %token END 0 "end of expression"
 %token <reindexer::Variant> NUMBER
+%token INT64_MIN_ABS
 %token <std::string> NAME
 %token <std::string> QUOTED_NAME
 %token <std::string> FUNCTION
@@ -89,8 +91,9 @@ expr
 		$$ = std::make_unique<reindexer::ExprBinary>(reindexer::ExprBinOp::Concat, std::move($1), std::move($3));
 	}
 	| MINUS expr %prec UMINUS {
-		$$ = std::make_unique<reindexer::ExprUnaryMinus>(std::move($2));
+		$$ = ctx.MakeUnaryMinus(std::move($2));
 	}
+	| PLUS expr %prec UMINUS { $$ = std::move($2); }
 	| primary { $$ = std::move($1); }
 	;
 
@@ -98,6 +101,7 @@ primary
 	: NUMBER {
 		$$ = std::make_unique<reindexer::ExprNumber>(std::move($1));
 	}
+	| INT64_MIN_ABS { $$ = ctx.MakeInt64MinAbs(); }
 	| STRING {
 		if (ctx.WhereMode() && ctx.InternFieldNames()) {
 			ctx.ThrowError("Unsupported construct in WHERE arithmetic expression: string literal");
@@ -168,7 +172,10 @@ array_elem
 			$$ = reindexer::Variant{-$2.As<double>()};
 		}
 	}
+	| MINUS INT64_MIN_ABS { $$ = reindexer::Variant{std::numeric_limits<int64_t>::min()}; }
+	| INT64_MIN_ABS { ctx.ThrowNumberOutOfRange(reindexer::kInt64MinAbs); }
 	| PLUS NUMBER { $$ = std::move($2); }
+	| PLUS INT64_MIN_ABS { ctx.ThrowNumberOutOfRange(reindexer::kInt64MinAbs); }
 	| STRING { $$ = reindexer::Variant{std::move($1)}; }
 	| TRUE { $$ = reindexer::Variant{true}; }
 	| FALSE { $$ = reindexer::Variant{false}; }
@@ -210,6 +217,9 @@ void reindexer::expr_yy::Parser::report_syntax_error(const context& yyctx) const
 			break;
 		case symbol_kind::S_NUMBER:
 			tok = std::string{la.value.as<reindexer::Variant>().As<std::string>()};
+			break;
+		case symbol_kind::S_INT64_MIN_ABS:
+			tok = reindexer::kInt64MinAbs;
 			break;
 		default:
 			tok = la.name();

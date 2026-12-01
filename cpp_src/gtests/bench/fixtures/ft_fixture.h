@@ -32,6 +32,7 @@ private:
 	template <reindexer::FTConfig::Optimization>
 	void UpdateIndex(State&);
 	void Insert(State& state);
+	void InsertWithIndexingCondition(State& state, std::string_view condition);
 	void BuildInsertIncremental(State& state);
 
 	void BuildInsertLowDiversityNs(State& state);

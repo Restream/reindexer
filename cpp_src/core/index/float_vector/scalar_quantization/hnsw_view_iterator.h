@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstdlib>
 #include <numeric>
 #include <vector>
 #include "core/index/float_vector/hnswlib/type_consts.h"

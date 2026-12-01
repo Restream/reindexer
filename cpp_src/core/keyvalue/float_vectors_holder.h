@@ -1,6 +1,7 @@
 #pragma once
 
 #include <optional>
+#include <vector>
 #include "core/index/float_vector/float_vector_id.h"
 #include "core/keyvalue/float_vector.h"
 #include "estl/h_vector.h"

@@ -101,13 +101,13 @@ TEST_P(FTStressApi, ConcurrencyCheck) {
 				}
 			});
 		} else {
-			threads.emplace_back(std::thread([&] {
+			threads.emplace_back([&] {
 				reindexer::unique_lock lck(mtx);
 				++runningThreads;
 				cv.wait(lck, [&] { return ready; });
 				lck.unlock();
 				CheckResults("'nose long'~3", {{"Her !nose was long!", ""}, {"Her !nose was exceptionally long!", ""}}, true);
-			}));
+			});
 		}
 	}
 	while (runningThreads.load() < kTotalThreads) {

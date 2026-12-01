@@ -362,7 +362,7 @@ Error ItemImpl::FromJSON(std::string_view slice, char** endp, bool pkOnly) {
 	gason::JsonNode node;
 	gason::JsonParser parser(&largeJSONStrings_);
 	try {
-		node = parser.Parse(giftStr(data), &len);
+		node = parser.Parse(giftStr(data), endp ? &len : nullptr);
 		if (node.value.getTag() != gason::JsonTag::OBJECT) {
 			return Error(errParseJson, "Expected json object");
 		}

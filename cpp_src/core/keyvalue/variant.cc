@@ -1626,9 +1626,6 @@ ComparationResult VariantArray::Compare(const VariantArray& other, const Collate
 	auto lhsIt{cbegin()}, rhsIt{other.cbegin()};
 	const auto lhsEnd{cend()}, rhsEnd{other.cend()};
 	for (; lhsIt != lhsEnd && rhsIt != rhsEnd; ++lhsIt, ++rhsIt) {
-		if (auto res = variant_compare_helpers::handleNulls<nullsHandling>(*lhsIt, *rhsIt); res) {
-			return *res;
-		}
 		const auto res = lhsIt->Compare<notComparable, nullsHandling>(*rhsIt, collateOpts);
 		if (res != ComparationResult::Eq) {
 			return res;

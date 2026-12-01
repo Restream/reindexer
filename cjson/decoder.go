@@ -744,6 +744,16 @@ func (dec *Decoder) decodeValue(pl *payloadIface, rdser *Serializer, v reflect.V
 				initialV.Set(reflect.Zero(initialV.Type())) // Set nil to scalar pointers, intialized with empty arrays
 			}
 		case TAG_OBJECT:
+			switch k {
+			case reflect.Map:
+				if v.IsNil() {
+					v.Set(reflect.MakeMap(v.Type()))
+				}
+			case reflect.Interface:
+				if v.IsNil() {
+					v.Set(reflect.ValueOf(make(map[string]any)))
+				}
+			}
 			for dec.decodeValue(pl, rdser, v, fieldsoutcnt, cctagsPath) {
 			}
 		case TAG_STRING, TAG_UUID:

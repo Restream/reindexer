@@ -1,12 +1,20 @@
 #include "tokenizer.h"
+#include <cctype>
+#include <initializer_list>
 #include "core/formatters/tokenizer_range.h"
 #include "double-conversion/double-conversion.h"
 #include "estl/defines.h"
 #include "tools/errors.h"
+#include "tools/serilize/wrserializer.h"
 #include "tools/stringstools.h"
 
 namespace reindexer {
 namespace {
+
+RX_ALWAYS_INLINE bool IsAlphaChar(char c) noexcept { return std::isalpha(static_cast<unsigned char>(c)); }
+RX_ALWAYS_INLINE bool IsDigitChar(char c) noexcept { return std::isdigit(static_cast<unsigned char>(c)); }
+RX_ALWAYS_INLINE bool IsSpaceChar(char c) noexcept { return std::isspace(static_cast<unsigned char>(c)); }
+RX_ALWAYS_INLINE char ToLowerChar(char c) noexcept { return static_cast<char>(std::tolower(static_cast<unsigned char>(c))); }
 
 struct [[nodiscard]] NumberLiteralInfo {
 	bool valid = false;
@@ -23,19 +31,19 @@ NumberLiteralInfo AnalyzeNumberLiteral(std::string_view str, bool allowLeadingSi
 		return info;
 	}
 
-	if (!isdigit(str[0]) && (str.size() == 1 || !issign(str[0]))) {
+	if (!IsDigitChar(str[0]) && (str.size() == 1 || !issign(str[0]))) {
 		return info;
 	}
 
-	if (!allowLeadingSign && !isdigit(str[0])) {
+	if (!allowLeadingSign && !IsDigitChar(str[0])) {
 		return info;
 	}
 
 	bool isFloat = false;
 	// INT64_MAX(9'223'372'036'854'775'807) contains 19 digits + 1 for possible sign
-	const size_t maxSignsInInt = 19 + (isdigit(str[0]) ? 0 : 1);
+	const size_t maxSignsInInt = 19 + (IsDigitChar(str[0]) ? 0 : 1);
 	bool nullDecimalPart = true;
-	bool hasMantissaDigit = isdigit(str[0]);
+	bool hasMantissaDigit = IsDigitChar(str[0]);
 
 	size_t decPointPos = str.size();
 	size_t ePos = str.size();
@@ -64,7 +72,7 @@ NumberLiteralInfo AnalyzeNumberLiteral(std::string_view str, bool allowLeadingSi
 			continue;
 		}
 
-		if (!isdigit(str[i])) {
+		if (!IsDigitChar(str[i])) {
 			return info;
 		}
 
@@ -77,11 +85,11 @@ NumberLiteralInfo AnalyzeNumberLiteral(std::string_view str, bool allowLeadingSi
 		}
 	}
 
-	if (ePos + 1 == str.size() || (ePos + 2 == str.size() && !isdigit(str[ePos + 1]))) {
+	if (ePos + 1 == str.size() || (ePos + 2 == str.size() && !IsDigitChar(str[ePos + 1]))) {
 		return info;
 	}
 
-	if (ePos == 1 && !isdigit(str[0])) {
+	if (ePos == 1 && !IsDigitChar(str[0])) {
 		return info;
 	}
 
@@ -96,30 +104,60 @@ NumberLiteralInfo AnalyzeNumberLiteral(std::string_view str, bool allowLeadingSi
 	return info;
 }
 
+RX_ALWAYS_INLINE bool IsNameStartChar(char c) noexcept { return IsAlphaChar(c) || c == '_' || c == '#' || c == '@'; }
+
+RX_ALWAYS_INLINE bool IsNameChar(char c, char prev, int& openBrackets) noexcept {
+	switch (c) {
+		case '[':
+			++openBrackets;
+			return true;
+		case ']':
+			return --openBrackets >= 0;
+		case '*':
+			return prev == '[';
+		default:
+			return IsAlphaChar(c) || IsDigitChar(c) || c == '_' || c == '#' || c == '@' || c == '.';
+	}
+}
+
+bool IsUnquotedName(std::initializer_list<std::string_view> parts) noexcept {
+	int openBrackets{0};
+	char prev{'\0'};
+	bool empty{true};
+	for (const auto part : parts) {
+		for (const char c : part) {
+			if (empty ? !IsNameStartChar(c) : !IsNameChar(c, prev, openBrackets)) {
+				return false;
+			}
+			empty = false;
+			prev = c;
+		}
+	}
+	return !empty;
+}
+
 RX_ALWAYS_INLINE void ConsumeNameChars(std::string_view::const_iterator& cur, size_t& pos, std::string_view::const_iterator end,
 									   Token::StorageT& text, Tokenizer::Flags flgs, bool applyToLower) {
 	int openBrackets{0};
+	char prev;
 	do {
-		if (*cur == '*' && !text.empty() && text.back() != '[') {
-			break;
-		}
-		text.push_back(applyToLower && flgs.HasToLower() ? tolower(*cur++) : *cur++);
+		prev = *cur;
+		text.push_back(applyToLower && flgs.HasToLower() ? ToLowerChar(*cur++) : *cur++);
 		++pos;
-	} while (cur != end && (isalpha(*cur) || isdigit(*cur) || *cur == '_' || *cur == '#' || *cur == '@' || *cur == '.' || *cur == '*' ||
-							(*cur == '[' && (++openBrackets, true)) || (*cur == ']' && (--openBrackets >= 0))));
+	} while (cur != end && IsNameChar(*cur, prev, openBrackets));
 }
 
 RX_ALWAYS_INLINE void ConsumeNumberSuffixChars(std::string_view::const_iterator& cur, size_t& pos, std::string_view::const_iterator end,
 											   Token::StorageT& text) {
 	while (cur != end &&
-		   (isdigit(*cur) || *cur == '.' || IsExponentChar(*cur) || (!text.empty() && IsExponentChar(text.back()) && issign(*cur)))) {
+		   (IsDigitChar(*cur) || *cur == '.' || IsExponentChar(*cur) || (!text.empty() && IsExponentChar(text.back()) && issign(*cur)))) {
 		text.push_back(*cur++);
 		++pos;
 	}
 }
 
 RX_ALWAYS_INLINE bool IsNameContinuationChar(char c) noexcept {
-	return isalpha(c) || isdigit(c) || c == '_' || c == '#' || c == '@' || c == '.' || c == '*' || c == '[' || c == ']';
+	return IsAlphaChar(c) || IsDigitChar(c) || c == '_' || c == '#' || c == '@' || c == '.' || c == '*' || c == '[' || c == ']';
 }
 
 void ClassifyDigitStartToken(h_vector<char, 20>& text, TokenType& type, std::string_view::const_iterator& cur, size_t& pos,
@@ -144,10 +182,128 @@ void ClassifyDigitStartToken(h_vector<char, 20>& text, TokenType& type, std::str
 		type = TokenName;
 		if (flgs.HasToLower()) {
 			for (char& c : text) {
-				c = tolower(c);
+				c = ToLowerChar(c);
 			}
 		}
 	}
+}
+
+bool DecodeEscapedChar(char c, char& decoded) noexcept {
+	switch (c) {
+		case '0':
+			decoded = '\0';
+			return true;
+		case 'a':
+			decoded = '\a';
+			return true;
+		case 'b':
+			decoded = '\b';
+			return true;
+		case 't':
+			decoded = '\t';
+			return true;
+		case 'n':
+			decoded = '\n';
+			return true;
+		case 'v':
+			decoded = '\v';
+			return true;
+		case 'f':
+			decoded = '\f';
+			return true;
+		case 'r':
+			decoded = '\r';
+			return true;
+		case 'e':
+			decoded = '\x1b';
+			return true;
+		case '\'':
+		case '"':
+		case '\\':
+			decoded = c;
+			return true;
+		default:
+			return false;
+	}
+}
+
+std::string_view EscapeSequence(char c, char quote) noexcept {
+	using namespace std::string_view_literals;
+	switch (c) {
+		case '\0':
+			return "\\0"sv;
+		case '\a':
+			return "\\a"sv;
+		case '\b':
+			return "\\b"sv;
+		case '\t':
+			return "\\t"sv;
+		case '\n':
+			return "\\n"sv;
+		case '\v':
+			return "\\v"sv;
+		case '\f':
+			return "\\f"sv;
+		case '\r':
+			return "\\r"sv;
+		case '\x1b':
+			return "\\e"sv;
+		case '\\':
+			return "\\\\"sv;
+		case '\'':
+			return quote == '\'' ? "\\'"sv : std::string_view{};
+		case '"':
+			return quote == '"' ? "\\\""sv : std::string_view{};
+		default:
+			return {};
+	}
+}
+
+template <typename Append>
+void AppendQuoted(std::string_view str, char quote, Append&& append) {
+	append(std::string_view{&quote, 1});
+	size_t plainBegin = 0;
+	for (size_t i = 0; i < str.size(); ++i) {
+		if (const auto escaped = EscapeSequence(str[i], quote); !escaped.empty()) {
+			append(str.substr(plainBegin, i - plainBegin));
+			append(escaped);
+			plainBegin = i + 1;
+		}
+	}
+	append(str.substr(plainBegin));
+	append(std::string_view{&quote, 1});
+}
+
+bool ConsumeQuoted(std::string_view::const_iterator& cur, size_t& pos, std::string_view::const_iterator end, Token::StorageT& text,
+				   bool toLower) {
+	const char quote = *cur++;
+	++pos;
+	while (cur != end) {
+		char c = *cur;
+		if (c == quote) {
+			if (cur + 1 == end || *(cur + 1) != quote) {
+				++cur;
+				++pos;
+				return true;
+			}
+			cur += 2;
+			pos += 2;
+		} else if (c == '\\' && cur + 1 != end) {
+			if (char decoded; DecodeEscapedChar(*(cur + 1), decoded)) {
+				c = decoded;
+			} else {
+				text.push_back(c);
+				c = *(cur + 1);
+			}
+			cur += 2;
+			pos += 2;
+		} else {
+			++cur;
+			++pos;
+		}
+		text.push_back(toLower ? ToLowerChar(c) : c);
+	}
+	return false;
 }
 
 }  // namespace
@@ -156,7 +312,7 @@ bool Token::IsKeyword(std::string_view kw) const noexcept { return type_ == Toke
 
 void Tokenizer::SkipSpace(Flags flgs) noexcept {
 	for (;;) {
-		while (cur_ != q_.end() && std::isspace(*cur_)) {
+		while (cur_ != q_.end() && IsSpaceChar(*cur_)) {
 			cur_++;
 			pos_++;
 		}
@@ -182,43 +338,25 @@ Token Tokenizer::NextToken(Flags flgs) {
 
 	Token res(TokenSymbol, pos_);
 
-	if (isalpha(*cur_) || *cur_ == '_' || *cur_ == '#' || *cur_ == '@') {
+	if (IsNameStartChar(*cur_)) {
 		res.type_ = TokenName;
 		ConsumeNameChars(cur_, pos_, q_.end(), res.text_, flgs, true);
 	} else if (*cur_ == '"') {
 		res.type_ = TokenName;
 		res.quoted_ = true;
-		const size_t startPos = ++pos_;
-		if (flgs.HasInOrderBy()) {
-			res.text_.push_back('"');
-		}
-		while (++cur_ != q_.end() && *cur_ != '"') {
-			if (pos_ == startPos) {
-				if (*cur_ != '#' && *cur_ != '_' && !isalpha(*cur_) && !isdigit(*cur_) && *cur_ != '@') {
-					const auto range = Where();
-					throw SqlParserError{range, "Identifier should starts with alpha, digit, '_', '#' or '@', but found '{}'; {}", *cur_,
-										 range};
-				}
-			} else if (*cur_ != '+' && *cur_ != '.' && *cur_ != '_' && *cur_ != '#' && *cur_ != '[' && *cur_ != ']' && *cur_ != '*' &&
-					   !isalpha(*cur_) && !isdigit(*cur_) && *cur_ != '@') {
-				const auto range = Where();
-				throw SqlParserError{range, "Identifier should not contain '{}'; {}", *cur_, range};
-			}
-			res.text_.push_back(flgs.HasToLower() ? tolower(*cur_) : *cur_);
-			++pos_;
-		}
-		if (flgs.HasInOrderBy()) {
-			res.text_.push_back('"');
-		}
-		if (cur_ == q_.end()) {
+		if (!ConsumeQuoted(cur_, pos_, q_.end(), res.text_, flgs.HasToLower())) {
 			const auto range = Where();
 			throw SqlParserError{range, "Not found close '\"'; {}", range};
 		}
-		++cur_;
-		++pos_;
+		if (flgs.HasInOrderBy()) {
+			Token::StorageT quotedText;
+			AppendQuoted(res.Text(), '"',
+						 [&quotedText](std::string_view part) { quotedText.insert(quotedText.end(), part.begin(), part.end()); });
+			res.text_ = std::move(quotedText);
+		}
 	} else if (*cur_ == '-' || *cur_ == '+') {
 		if (flgs.HasTreatSignAsToken() || (cur_ + 1 != q_.end() && issign(*(cur_ + 1))) || cur_ + 1 == q_.end() ||
-			(!isdigit(*(cur_ + 1)) && *(cur_ + 1) != '.')) {
+			(!IsDigitChar(*(cur_ + 1)) && *(cur_ + 1) != '.')) {
 			res.type_ = TokenSign;
 			res.text_.push_back(*cur_++);
 			++pos_;
@@ -238,7 +376,7 @@ Token Tokenizer::NextToken(Flags flgs) {
 				res.type_ = TokenSign;
 			}
 		}
-	} else if (isdigit(*cur_)) {
+	} else if (IsDigitChar(*cur_)) {
 		ClassifyDigitStartToken(res.text_, res.type_, cur_, pos_, q_.end(), flgs);
 	} else if (cur_ != q_.end() && (*cur_ == '>' || *cur_ == '<' || *cur_ == '=')) {
 		res.type_ = TokenOp;
@@ -248,50 +386,18 @@ Token Tokenizer::NextToken(Flags flgs) {
 		} while (cur_ != q_.end() && (*cur_ == '=' || *cur_ == '>' || *cur_ == '<') && res.text_.size() < 2);
 	} else if (*cur_ == '\'' || *cur_ == '`') {
 		res.type_ = TokenString;
-		char quoteChr = *cur_++;
-		res.pos_ = ++pos_;
-		while (cur_ != q_.end()) {
-			if (*cur_ == quoteChr) {
-				++cur_;
-				++pos_;
-				break;
-			}
-			auto c = *cur_;
-			if (c == '\\') {
-				++pos_;
-				if (++cur_ == q_.end()) {
-					break;
-				}
-				c = *cur_;
-				switch (c) {
-					case 'n':
-						c = '\n';
-						break;
-					case 'r':
-						c = '\r';
-						break;
-					case 't':
-						c = '\t';
-						break;
-					case 'b':
-						c = '\b';
-						break;
-					case 'f':
-						c = '\f';
-						break;
-					default:
-						break;
-				}
-			}
-			res.text_.push_back(c);
-			++pos_;
-			++cur_;
+		res.pos_ = pos_ + 1;
+		const char quote = *cur_;
+		if (!ConsumeQuoted(cur_, pos_, q_.end(), res.text_, false)) {
+			const auto range = Where();
+			throw SqlParserError{range, "Not found close '{}'; {}", quote, range};
 		}
 	} else {
 		res.text_.push_back(*cur_++);
 		++pos_;
 	}
 
+	res.sourceEnd_ = pos_;
 	SkipSpace(flgs);
 	return res;
 }
@@ -305,7 +411,7 @@ size_t Tokenizer::GetPrevPos() const {
 	auto pos = pos_ - 1;
 	auto cur = cur_ - 1;
 	for (;;) {
-		while (cur != q_.begin() && std::isspace(*cur)) {
+		while (cur != q_.begin() && IsSpaceChar(*cur)) {
 			--pos;
 			--cur;
 		}
@@ -372,6 +478,42 @@ Variant GetVariantFromToken(const Token& tok) {
 	static const StringToDoubleConverter converter{StringToDoubleConverter::NO_FLAGS, NAN, NAN, nullptr, nullptr};
 	int countOfCharsParsedAsDouble = 0;
 	return Variant(converter.StringToDouble(str.data(), str.size(), &countOfCharsParsedAsDouble));
+}
+
+bool FieldNameNeedsQuotes(std::string_view name) noexcept {
+	constexpr static std::string_view kReservedNames[]{"true", "false", "null", "not", "select", "equal_position"};
+	for (const auto reserved : kReservedNames) {
+		if (iequals(name, reserved)) {
+			return true;
+		}
+	}
+	return !IsUnquotedName({name});
+}
+
+void PrintQuotedFieldName(WrSerializer& ser, std::string_view name) {
+	AppendQuoted(name, '"', [&ser](std::string_view part) { ser << part; });
+}
+
+void PrintQuotedString(WrSerializer& ser, std::string_view str) {
+	AppendQuoted(str, '\'', [&ser](std::string_view part) { ser << part; });
+}
+
+void PrintFieldName(WrSerializer& ser, std::string_view name) {
+	if (FieldNameNeedsQuotes(name)) {
+		PrintQuotedFieldName(ser, name);
+	} else {
+		ser << name;
+	}
+}
+
+void PrintFieldName(WrSerializer& ser, std::string_view ns, std::string_view field) {
+	if (IsUnquotedName({ns, ".", field})) {
+		ser << ns << '.' << field;
+	} else {
+		WrSerializer fullName;
+		fullName << ns << '.' << field;
+		PrintQuotedFieldName(ser, fullName.Slice());
+	}
 }
 
 }  // namespace reindexer

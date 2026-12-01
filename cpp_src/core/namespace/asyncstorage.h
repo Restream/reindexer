@@ -1,9 +1,15 @@
 #pragma once
 
 #include <deque>
+#include <map>
 #include <numeric>
 #include <optional>
+#include <span>
+#include <tuple>
+#include <type_traits>
+#include <utility>
 #include "core/storage/idatastorage.h"
+#include "core/storage/sys_record_update.h"
 #include "estl/fast_hash_map.h"
 #include "estl/h_vector.h"
 #include "estl/lock.h"
@@ -16,6 +22,10 @@
 #include "tools/clock.h"
 #include "tools/flagguard.h"
 #include "tools/stringstools.h"
+
+namespace reindexer_tests {
+class NamespaceStorageTestAccess;
+}
 
 namespace reindexer {
 
@@ -38,14 +48,14 @@ private:
 		kOptTypeIgnoreFlushError = 0x2,
 	};
 
-	uint8_t opts_;
+	uint8_t opts_ = 0;
 };
 
 class [[nodiscard]] AsyncStorage {
 	using Mutex = MarkedMutex<mutex, MutexMark::AsyncStorage>;
 	using FlushMutex = TaggedMutex<Mutex, 0>;
 	using StorageMutex = TaggedMutex<Mutex, 1>;
-	friend class Namespace;
+	friend class reindexer_tests::NamespaceStorageTestAccess;
 
 public:
 	static constexpr uint32_t kLimitToAdviceBatching = 1000;
@@ -94,14 +104,26 @@ public:
 	};
 
 	AsyncStorage() : proxy_(*this) {}
+	/** @brief Adopts an already opened backend. */
+	explicit AsyncStorage(shared_ptr<datastorage::IDataStorage> storage);
 	AsyncStorage(const AsyncStorage& o, AsyncStorage::FullLock& storageLock);
+
+	/** @brief Locks a source storage for an unpublished namespace copy; Lock may wrap FullLock to measure acquisition time. */
+	template <typename Lock = FullLock, typename... Args>
+	Lock LockForCopy(Args&&... args) RX_ACQUIRE(flushMtx_, storageMtx_) {
+		static_assert(std::is_base_of_v<FullLock, Lock>);
+		return Lock{flushMtx_, storageMtx_, std::forward<Args>(args)...};
+	}
 
 	Error Open(datastorage::StorageType storageType, std::string_view nsName, const std::string& path, const StorageOpts& opts)
 		RX_REQUIRES(!flushMtx_, !storageMtx_);
 	void Destroy() RX_REQUIRES(!flushMtx_, !storageMtx_);
 	Cursor GetCursor(StorageOpts& opts);
 	ConstCursor GetCursor(StorageOpts& opts) const;
-	// Tries to write synchronously, hovewer will perform an async write for copied namespace and in case of storage errors
+	/**
+	 * @brief Attempts an immediate write of a regular key; queues it for namespace copies or on storage errors.
+	 * @note Namespace system metadata must use WriteSysRecords to preserve write ordering and propagate durability errors.
+	 */
 	void WriteSync(const StorageOpts& opts, std::string_view key, std::string_view value) {
 		lock_guard lck(storageMtx_);
 		modifySync<ModifyOp::Write>(opts, key, value);
@@ -121,6 +143,24 @@ public:
 		lock_guard lck(storageMtx_);
 		modifyAsync<ModifyOp::Write>(key, data);
 	}
+
+	/**
+	 * @brief Writes namespace system metadata atomically with Sync.
+	 * System keys (indexes, schema, tags matcher, replication state and migration status) must only be modified through this API.
+	 * Failed updates remain pending; known storage errors are propagated without retrying or reopening here. Flush reopens storage
+	 * and persists pending system records before further item batches. Metadata writes may run alongside item-batch writes.
+	 * In an unpublished copy, system records are staged until InheritUpdatesFrom durably commits them, before transferring ownership.
+	 */
+	void WriteSysRecords(std::span<const SysRecordUpdate>) RX_REQUIRES(!storageMtx_);
+	/**
+	 * @brief Performs the same Sync write, recording its first failure so an applied namespace mutation can finish replication.
+	 * Queueing failures still throw. Once queued, failed metadata remains ahead of dependent item batches until Flush succeeds.
+	 * The caller must report deferredError after completing the mutation.
+	 */
+	void WriteSysRecords(std::span<const SysRecordUpdate>, Error& deferredError) RX_REQUIRES(!storageMtx_);
+
+	/** @brief Reads persisted system metadata in live storage, staged metadata in a copy; failed durable writes remain errors. */
+	Error ReadSysRecord(std::string_view key, std::string& value) const noexcept RX_REQUIRES(!storageMtx_);
 
 	Error Read(const StorageOpts& opts, std::string_view key, std::string& value) const {
 		auto [proxyValue, err] = proxy_.Find(key);
@@ -158,7 +198,7 @@ public:
 	std::string GetPathCached() const noexcept { return statusCache_.GetPath(); }
 	std::string GetPath() const noexcept;
 	datastorage::StorageType GetType() const noexcept;
-	void InheritUpdatesFrom(AsyncStorage& src, AsyncStorage::FullLock& storageLock);
+	void InheritUpdatesFrom(AsyncStorage& src, AsyncStorage::FullLock& storageLock) RX_REQUIRES(src.flushMtx_, src.storageMtx_);
 	AdviceGuardT AdviceBatching() noexcept { return AdviceGuardT(batchingAdvices_); }
 	void SetForceFlushLimit(uint32_t limit) noexcept { forceFlushLimit_.store(limit, std::memory_order_relaxed); }
 
@@ -179,7 +219,7 @@ private:
 		using BaseT = datastorage::UpdatesCollection::Ptr;
 
 		UpdatesPtrT() = default;
-		UpdatesPtrT(UpdatesPtrT&& p, uint32_t cnt) : BaseT(std::move(p)), updatesCount(cnt) {}
+		UpdatesPtrT(BaseT&& p, uint32_t cnt) noexcept : BaseT(std::move(p)), updatesCount(cnt) {}
 		UpdatesPtrT(const UpdatesPtrT&) = delete;
 		// NOLINTNEXTLINE (bugprone-use-after-move)
 		UpdatesPtrT(UpdatesPtrT&& o) noexcept : BaseT(std::move(o)), updatesCount(o.updatesCount) { o.updatesCount = 0; }
@@ -207,6 +247,10 @@ private:
 		uint32_t updatesCount = 0;
 	};
 
+	using SysRecordUpdates = std::map<std::string, std::optional<std::string>, std::less<>>;
+	void stageSysRecords(std::span<const SysRecordUpdate>) RX_REQUIRES(storageMtx_);
+	void writeSysRecords(const SysRecordUpdates&) RX_REQUIRES(storageMtx_);
+	void flushPendingSysRecords() RX_REQUIRES(storageMtx_);
 	void clearUpdates();
 	void flush(const StorageFlushOpts& opts) RX_REQUIRES(flushMtx_, !storageMtx_);
 	void beginNewUpdatesChunk();
@@ -291,7 +335,7 @@ private:
 		reopenTs_ = TimepointT();
 		updateStatusCache();
 	}
-	void tryReopenStorage();
+	void tryReopenStorage() RX_REQUIRES(flushMtx_, storageMtx_);
 	void updateStatusCache() noexcept { statusCache_.Update(Status{bool(storage_.get()), lastFlushError_}, path_); }
 	void setLastFlushError(Error&& e) {
 		lastFlushError_ = std::move(e);
@@ -305,10 +349,9 @@ private:
 			status_ = std::move(st);
 			path_ = std::move(path);
 		}
-		void UpdatePart(bool isEnabled, std::string path) noexcept {
+		void SetEnabled(bool enabled) noexcept {
 			lock_guard lck(mtx_);
-			status_.isEnabled = isEnabled;
-			path_ = std::move(path);
+			status_.isEnabled = enabled;
 		}
 		Status GetStatus() const noexcept {
 			lock_guard lck(mtx_);
@@ -325,6 +368,8 @@ private:
 		std::string path_;
 	};
 
+	// Kept out of item batches: an old batch must never overwrite already committed system metadata.
+	SysRecordUpdates pendingSysRecords_;
 	StatusCache statusCache_;  // Status cache to avoid any long locks
 	std::deque<UpdatesPtrT> finishedUpdateChuncks_;
 	UpdatesPtrT curUpdatesChunck_;
@@ -352,7 +397,10 @@ private:
 			}
 
 			auto key = std::string(k);
-			auto value = v ? std::optional<std::string>{*v} : std::nullopt;
+			std::optional<std::string> value;
+			if (v) {
+				value.emplace(*v);
+			}
 
 			lock_guard lck(mtx_);
 			map_[storage_.curUpdatesChunck_->Id()].insert(std::move(key), std::move(value));
@@ -430,7 +478,7 @@ private:
 					proxyValue = std::move(value);
 					allocated_ += valCapacity - oldValCapacity;
 				} else {
-					ProxyBatchBase::operator[](std::move(key)) = std::move(value);
+					std::ignore = ProxyBatchBase::try_emplace(std::move(key), std::move(value));
 					allocated_ += keyCapacity + valCapacity;
 				}
 			}

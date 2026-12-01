@@ -3,6 +3,7 @@
 #include <limits>
 #include "args.h"
 #include "core/keyvalue/p_string.h"
+#include "core/replicationsender.h"
 #include "coroutine/channel.h"
 #include "coroutine/waitgroup.h"
 #include "cproto.h"
@@ -91,7 +92,7 @@ public:
 			  requestDedicatedThread(false) {}
 		Options(milliseconds _loginTimeout, milliseconds _keepAliveTimeout, bool _createDB, bool _hasExpectedClusterID,
 				int _expectedClusterID, int _reconnectAttempts, bool _enableCompression, bool _requestDedicatedThread, std::string _appName,
-				std::string _replToken) noexcept
+				std::string _replToken, ReplicationSender _replicationSender) noexcept
 			: loginTimeout(_loginTimeout),
 			  keepAliveTimeout(_keepAliveTimeout),
 			  createDB(_createDB),
@@ -101,7 +102,8 @@ public:
 			  enableCompression(_enableCompression),
 			  requestDedicatedThread(_requestDedicatedThread),
 			  appName(std::move(_appName)),
-			  replToken(std::move(_replToken)) {}
+			  replToken(std::move(_replToken)),
+			  replicationSender(_replicationSender) {}
 
 		milliseconds loginTimeout;
 		milliseconds keepAliveTimeout;
@@ -113,6 +115,7 @@ public:
 		bool requestDedicatedThread;
 		std::string appName;
 		std::string replToken;
+		ReplicationSender replicationSender;
 	};
 	struct [[nodiscard]] ConnectData {
 		httpparser::UrlParser uri;
@@ -125,7 +128,7 @@ public:
 	void Start(ev::dynamic_loop& loop, ConnectData&& connectData);
 	void Stop();
 	bool IsRunning() const noexcept { return isRunning_; }
-	Error Status(bool forceCheck, milliseconds netTimeout, milliseconds execTimeout, const IRdxCancelContext* ctx);
+	Error Status(bool forceCheck, milliseconds netTimeout, milliseconds execTimeout, const IRdxCancelContext* ctx) noexcept;
 	bool RequiresStatusCheck() const noexcept { return !loggedIn_; }
 	TimePointT Now() const noexcept { return now_; }
 	std::optional<TimePointT> LoginTs() const noexcept {
@@ -141,6 +144,7 @@ public:
 	}
 
 	std::optional<std::string> RxServerVersion() const noexcept { return rxVersion_; }
+	BindingCapabilities RemoteCapabilities() const noexcept { return remoteCaps_; }
 
 	BindingCapabilities GetBindingCapabilities() const noexcept {
 		static const BindingCapabilities capsV1{kBindingCapabilityQrIdleTimeouts | kBindingCapabilityResultsWithShardIDs |
@@ -187,7 +191,7 @@ private:
 		return call(opts, args, argss...);
 	}
 
-	CoroRPCAnswer call(const CommandParams& opts, const Args& args);
+	CoroRPCAnswer call(const CommandParams& opts, const Args& args) noexcept;
 	Error callNoReply(const CommandParams& opts, uint32_t seq, const Args& args);
 
 	MarkedChunk packRPC(CmdCode cmd, uint32_t seq, bool noReply, const Args& args, const Args& ctxArgs,
@@ -238,6 +242,7 @@ private:
 	std::string compressedBuffer_;
 	std::optional<std::string> rxVersion_;
 	uint32_t cprotoVersion_ = kCprotoMinCompatVersion;
+	BindingCapabilities remoteCaps_;
 	QueryFormat queryFormat_ = QueryFormatV1;
 };
 

@@ -21,7 +21,7 @@ std::string HumanReadableNumber(size_t number, bool si, const std::string& unitL
 		pre = siPrefix[exp - 1];
 	} else {
 		pre = prefix[exp - 1];
-		pre += "i";
+		pre += 'i';
 	}
 
 	double result = number / std::pow(unit, exp);

@@ -207,7 +207,7 @@ std::vector<std::pair<lsn_t, std::string>> WALTracker::readFromStorage(int64_t& 
 			assertrx(lsn.Counter() >= 0);
 			maxLSN = std::max(maxLSN, lsn.Counter());
 			dataSlice = dataSlice.substr(ser.Pos());
-			data.push_back({lsn_t(lsn), std::string(dataSlice)});
+			data.emplace_back(lsn, dataSlice);
 		}
 	}
 

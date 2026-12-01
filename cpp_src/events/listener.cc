@@ -209,7 +209,7 @@ uint32_t EventsListener::buildStreamsMask(const ObserverInfo& observer, const Ev
 	if (rec.IsResyncOnUpdatesDropRecord()) [[unlikely]] {
 		// Updates drop affects the whole subscription, so it is not filtered
 		for (const auto& s : streams) {
-			mask |= (1 << s.id);
+			mask |= (uint32_t(1) << s.id);
 		}
 		return mask;
 	}
@@ -218,7 +218,7 @@ uint32_t EventsListener::buildStreamsMask(const ObserverInfo& observer, const Ev
 	}
 	for (const auto& s : streams) {
 		if (s.Check(rec)) {
-			mask |= (1 << s.id);
+			mask |= (uint32_t(1) << s.id);
 		}
 	}
 	return mask;

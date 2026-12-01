@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cctype>
+#include <cstdint>
 #include <fstream>
 #include <iostream>
 
@@ -36,17 +38,17 @@ class [[nodiscard]] LineParser {
 public:
 	LineParser(std::string_view line) : line_(line), cur_(line.data()) {}
 	std::string_view NextToken() {
-		while (*cur_ == ' ' || *cur_ == '\t') {
+		while (std::isspace(uint8_t(*cur_))) {
 			cur_++;
 		}
 
 		const char* next = cur_;
-		while (*next != ' ' && *next != '\t' && *next) {
+		while (*next && !std::isspace(uint8_t(*next))) {
 			next++;
 		}
 		std::string_view ret(cur_, next - cur_);
 		cur_ = next;
-		while (*cur_ == ' ' || *cur_ == '\t') {
+		while (std::isspace(uint8_t(*cur_))) {
 			cur_++;
 		}
 		return ret;

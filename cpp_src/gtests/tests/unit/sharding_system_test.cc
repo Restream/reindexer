@@ -122,7 +122,7 @@ TEST_F(ShardingSystemApi, MultithreadedReconnect) {
 		std::vector<std::thread> anyResultThreads;
 		std::atomic<bool> stop = {false};
 		for (size_t i = 0; i < 3; ++i) {
-			anyResultThreads.emplace_back(std::thread([&, index = i]() {
+			anyResultThreads.emplace_back([&, index = i]() {
 				client::Reindexer rx;
 				auto err = rx.Connect(kDSN);
 				ASSERT_TRUE(err.ok()) << err.what();
@@ -131,8 +131,8 @@ TEST_F(ShardingSystemApi, MultithreadedReconnect) {
 					(void)err;	// ignore; Errors are expected
 					std::this_thread::sleep_for(std::chrono::milliseconds(10));
 				}
-			}));
-			anyResultThreads.emplace_back(std::thread([&]() {
+			});
+			anyResultThreads.emplace_back([&]() {
 				client::Reindexer rx;
 				auto err = rx.Connect(kDSN);
 				ASSERT_TRUE(err.ok()) << err.what();
@@ -149,7 +149,7 @@ TEST_F(ShardingSystemApi, MultithreadedReconnect) {
 					}
 					std::this_thread::sleep_for(std::chrono::milliseconds(10));
 				}
-			}));
+			});
 		}
 
 		for (size_t clusterNodeId = 0; clusterNodeId < kNodesInCluster; ++clusterNodeId) {
@@ -163,7 +163,7 @@ TEST_F(ShardingSystemApi, MultithreadedReconnect) {
 			// std::atomic<int> errorsCount = {0};
 			constexpr size_t kMaxErrors = 5;  // FIXME: Max errors should be 1
 			for (size_t i = 0; i < kValidThreadsCount; ++i) {
-				alwaysValidThreads.emplace_back(std::thread([&, currShard = shard, index = i, idx = i]() {
+				alwaysValidThreads.emplace_back([&, currShard = shard, index = i, idx = i]() {
 					auto& rx = rxClients[idx];
 					bool succeed = false;
 					Error err;
@@ -176,8 +176,8 @@ TEST_F(ShardingSystemApi, MultithreadedReconnect) {
 						// ASSERT_LE(++errorsCount, kMaxErrors) << err.what() << "; shard = " << currShard << "; location = " << key;
 					}
 					ASSERT_TRUE(succeed) << err.what() << "; shard = " << currShard << "; location = " << key;
-				}));
-				alwaysValidThreads.emplace_back(std::thread([&, currShard = shard, idx = i]() {
+				});
+				alwaysValidThreads.emplace_back([&, currShard = shard, idx = i]() {
 					auto& rx = rxClients[idx];
 					bool succeed = false;
 					Error err;
@@ -193,7 +193,7 @@ TEST_F(ShardingSystemApi, MultithreadedReconnect) {
 						// ASSERT_LE(++errorsCount, kMaxErrors) << err.what() << "; shard = " << currShard << "; location = " << key;
 					}
 					ASSERT_TRUE(succeed) << err.what() << "; shard = " << currShard;
-				}));
+				});
 			}
 			for (auto& th : alwaysValidThreads) {
 				th.join();

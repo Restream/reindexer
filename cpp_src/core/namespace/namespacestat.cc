@@ -116,6 +116,7 @@ void TextIndexMemoryStats::GetJSON(JsonBuilder& builder) const {
 }
 
 void TextIndexStats::GetJSON(JsonBuilder& builder) const {
+	builder.Put("indexed_items_count", indexedItemsCount);
 	builder.Put("total_vdocs", totalVdocs);
 	builder.Put("removed_vdocs", removedVdocs);
 	builder.Put("dead_vdocs", deadVdocs);
@@ -479,6 +480,7 @@ void ClusterOperationStatus::GetJSON(WrSerializer& ser) const {
 void ClusterOperationStatus::GetJSON(JsonBuilder& builder) const {
 	builder.Put("leader_id", leaderId);
 	builder.Put("role", nsClusterOperationRoleToStr(role));
+	builder.Put("is_primary", isPrimary);
 }
 
 Error ClusterOperationStatus::FromJSON(std::span<char> json) {
@@ -496,6 +498,7 @@ Error ClusterOperationStatus::FromJSON(std::span<char> json) {
 void ClusterOperationStatus::FromJSON(const gason::JsonNode& root) {
 	leaderId = root["leader_id"].As<int>();
 	role = strToNsClusterOperationRole(root["role"].As<std::string_view>());
+	isPrimary = root["is_primary"].As<bool>(true);
 }
 
 void ReplicationStateV2::GetJSON(JsonBuilder& builder) const {

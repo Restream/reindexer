@@ -1,20 +1,58 @@
 #include "validator.h"
 
+#include <algorithm>
 #include <tuple>
 #include "composite_fields.h"
 #include "core/definitions/indexdef.h"
 #include "core/index/float_vector/float_vector_index.h"
 #include "core/index/index.h"
+#include "core/index/indexing_condition.h"
 #include "core/key_value_type.h"
 #include "core/keyvalue/uuid.h"
 #include "core/keyvalue/variant.h"
 #include "core/namespace/namespacename.h"
 #include "core/payload/payloadfieldtype.h"
 #include "registry.h"
+#include "target_state.h"
 #include "tools/errors.h"
 #include "tools/logger.h"
 
 namespace reindexer::ns_indexes {
+
+void Validator::validateIndexingConditionForIndexDef(std::string_view action, const IndexDef& indexDef) const {
+	if (indexDef.IndexingCondition().empty()) {
+		return;
+	}
+	if (!IsFullText(indexDef.IndexType())) {
+		throw Error(errParams, "Cannot {} index '{}' in namespace '{}': indexing_condition is supported only for fulltext indexes", action,
+					indexDef.Name(), nsName());
+	}
+	auto parsed = IndexingCondition::Parse(indexDef.IndexingCondition(), registry_);
+	if (!parsed.has_value()) {
+		throw parsed.error();
+	}
+}
+
+void Validator::VerifyIndexingConditionIndexRemoval(const IndexDef& indexDef) const {
+	for (const auto& idx : registry_.Indexes()) {
+		if (idx->Name() == indexDef.Name()) {
+			continue;
+		}
+		const auto* condition = idx->GetIndexingCondition();
+		if (!condition || condition->Empty()) {
+			continue;
+		}
+		// Dropping a composite index leaves its component fields intact.
+		if (condition->UsesField(indexDef.Name()) ||
+			(!IsComposite(indexDef.IndexType()) &&
+			 std::any_of(indexDef.JsonPaths().begin(), indexDef.JsonPaths().end(), [this, condition](const std::string& path) {
+				 return condition->IsAffectedBy(IndexedTagsPath{registry_.GetTagsMatcher().path2tag(path)});
+			 }))) {
+			throw Error(errLogic, "Cannot drop index '{}': it is referenced by indexing_condition of fulltext index '{}' in namespace '{}'",
+						indexDef.Name(), idx->Name(), nsName());
+		}
+	}
+}
 
 static void verifyConvertType(KeyValueType from, KeyValueType to, const PayloadType& payloadType, const FieldsSet& fields) {
 	if (!from.IsSame(to) && (((from.Is<KeyValueType::String>() || from.Is<KeyValueType::Uuid>()) &&
@@ -70,8 +108,8 @@ static void verifyConvertSparseType(KeyValueType from, KeyValueType to) {
 
 std::string_view Validator::nsName() const noexcept { return registry_.GetPayloadType().Name(); }
 
-bool Validator::CheckIfSameIndexExists(const IndexDef& indexDef, RequireTtlUpdate& requireTtlUpdate) const {
-	if (int idxPos = 0; registry_.TryGetIndexPos(indexDef.Name(), idxPos)) {
+bool Validator::CheckIfSameIndexExists(const IndexDef& indexDef, RequireTtlUpdate& requireTtlUpdate, Compatibility compatibility) const {
+	if (registry_.TryGetIndexPos(indexDef.Name())) {
 		IndexDef oldIndexDef = registry_.GetIndexDefinition(indexDef.Name());
 		if (oldIndexDef.IndexType() == IndexTtl && indexDef.IndexType() == IndexTtl) {
 			if (oldIndexDef.ExpireAfter() != indexDef.ExpireAfter()) {
@@ -79,7 +117,8 @@ bool Validator::CheckIfSameIndexExists(const IndexDef& indexDef, RequireTtlUpdat
 			}
 			oldIndexDef.SetExpireAfter(indexDef.ExpireAfter());
 		}
-		if (IndexDef::IsBasicCompatibility(indexDef.Compare(oldIndexDef))) {
+		if (compatibility == Compatibility::ClientAdd ? indexDef.IsAddIndexCompatible(oldIndexDef)
+													  : IndexDef::IsBasicCompatibility(indexDef.Compare(oldIndexDef))) {
 			return true;
 		}
 		throw Error(errConflict, "Index '{}.{}' already exists with different settings", nsName(), indexDef.Name());
@@ -91,13 +130,13 @@ bool Validator::IsPkAffectingIndexChange(const IndexDef& indexDef) const noexcep
 	if (indexDef.Opts().IsPK()) {
 		return true;
 	}
-	int pos = 0;
-	return registry_.TryGetIndexPos(indexDef.Name(), pos) && registry_.Indexes()[pos]->Opts().IsPK();
+	const auto pos = registry_.TryGetIndexPos(indexDef.Name());
+	return pos && registry_.Indexes()[*pos]->Opts().IsPK();
 }
 
 int Validator::VerifyDropIndex(const IndexDef& index, size_t itemsCount) const {
-	int pos = 0;
-	if (!registry_.TryGetIndexPos(index.Name(), pos)) [[unlikely]] {
+	const auto pos = registry_.TryGetIndexPos(index.Name());
+	if (!pos) [[unlikely]] {
 		constexpr auto errMsg = "Cannot remove index '{}': doesn't exist";
 		logFmt(LogError, errMsg, index.Name());
 		throw Error(errParams, errMsg, index.Name());
@@ -112,7 +151,7 @@ int Validator::VerifyDropIndex(const IndexDef& index, size_t itemsCount) const {
 		throw Error(errLogic, "Cannot remove index '{}': it's a part of a auto embedding logic in index '{}'", index.Name(),
 					embeddedIndexName);
 	}
-	if (registry_.Indexes()[pos]->Opts().IsPK() && itemsCount > 0) {
+	if (registry_.Indexes()[*pos]->Opts().IsPK() && itemsCount > 0) {
 		for (const auto& idx : registry_.Indexes()) {
 			if (idx->IsFloatVector()) [[unlikely]] {
 				// TODO remove this after #2220
@@ -121,7 +160,7 @@ int Validator::VerifyDropIndex(const IndexDef& index, size_t itemsCount) const {
 			}
 		}
 	}
-	return pos;
+	return *pos;
 }
 
 void Validator::VerifyCompositeIndex(const IndexDef& indexDef) const {
@@ -129,13 +168,12 @@ void Validator::VerifyCompositeIndex(const IndexDef& indexDef) const {
 	if (indexDef.Opts().IsSparse()) [[unlikely]] {
 		throw Error(errParams, "Composite index cannot be sparse. Use non-sparse composite instead");
 	}
-	int replacedIdx = -1;
-	const bool replacing = registry_.TryGetIndexPos(indexDef.Name(), replacedIdx);
+	const auto replacedIdx = registry_.TryGetIndexPos(indexDef.Name());
 	for (const auto& jp : indexDef.JsonPaths()) {
-		int idx;
+		const auto idx = registry_.TryGetIndexPos(jp);
 		// Update keeps the old index in the live registry until commit. That index is being replaced, so it cannot
 		// back a json-path of the new composite — after the update it will no longer be a non-composite index.
-		if (!registry_.TryGetIndexPos(jp, idx) || (replacing && idx == replacedIdx)) {
+		if (!idx || idx == replacedIdx) {
 			if (!IsFullText(indexDef.IndexType())) [[unlikely]] {
 				throw Error(errParams,
 							"Composite indexes over non-indexed field ('{}') are not supported yet (except for full-text indexes). Create "
@@ -143,7 +181,7 @@ void Validator::VerifyCompositeIndex(const IndexDef& indexDef) const {
 							jp);
 			}
 		} else {
-			const auto& index = *registry_.Indexes()[idx];
+			const auto& index = *registry_.Indexes()[*idx];
 			if (index.Opts().IsFloatVector()) [[unlikely]] {
 				throw Error(errParams, "Composite indexes over float vector indexed field ('{}') are not supported yet", jp);
 			}
@@ -163,20 +201,59 @@ void Validator::VerifyCompositeIndex(const IndexDef& indexDef) const {
 	}
 }
 
+void Validator::VerifyCompositeIndexConditions(const TargetState& st) const {
+	for (int field = 1; field < st.FirstCompositePos(); ++field) {
+		const auto& index = st.At(field);
+		if (!index.HasIndexingCondition()) {
+			continue;
+		}
+		for (int pos = st.FirstCompositePos(); pos < st.TotalSize(); ++pos) {
+			const auto& fields = st.FieldsAt(pos);
+			const auto usesPath = [&fields](const TagsPath& path) {
+				for (size_t i = 0; i < fields.getTagsPathsLength(); ++i) {
+					const auto& componentPath = fields.getTagsPath(i);
+					// A composite FT can read an entire object, including its indexed descendants.
+					if (componentPath.size() <= path.size() && std::equal(componentPath.begin(), componentPath.end(), path.begin())) {
+						return true;
+					}
+				}
+				return false;
+			};
+			bool referenced = fields.contains(field);
+			if (!referenced && fields.getTagsPathsLength() != 0) {
+				if (index.Opts().IsSparse()) {
+					const auto& indexFields = st.FieldsAt(field);
+					for (size_t i = 0; !referenced && i < indexFields.getTagsPathsLength(); ++i) {
+						referenced = usesPath(indexFields.getTagsPath(i));
+					}
+				} else {
+					const auto& paths = st.GetPayloadType().Field(field).JsonPaths();
+					referenced = std::any_of(paths.begin(), paths.end(),
+											 [&st, &usesPath](const auto& path) { return usesPath(st.GetTagsMatcher().path2tag(path)); });
+				}
+			}
+			if (referenced) {
+				throw Error(errLogic, "Composite index '{}' cannot include index '{}' with indexing_condition in namespace '{}'",
+							st.At(pos).Name(), index.Name(), nsName());
+			}
+		}
+	}
+}
+
 void Validator::VerifyEmbeddingFields(const h_vector<std::string, 1>& fields, std::string_view fieldName, std::string_view action) const {
 	for (const auto& field : fields) {
-		int idx = 0;
-		if (!registry_.TryGetIndexPos(field, idx)) [[unlikely]] {
+		const auto idx = registry_.TryGetIndexPos(field);
+		if (!idx) [[unlikely]] {
 			throw Error(errLogic, "Cannot {} index field named '{}' in namespace '{}'. Auxiliary field '{}' not found", action, fieldName,
 						nsName(), field);
 		}
-		if (idx >= registry_.Indexes().firstCompositePos()) [[unlikely]] {
+		if (*idx >= registry_.Indexes().firstCompositePos()) [[unlikely]] {
 			throw Error(errParams,
 						"Cannot {} index field named '{}' in namespace '{}'. Support for embedding only for "
 						"scalar index fields. Using composite field '{}' for embedding is invalid",
 						action, fieldName, nsName(), field);
 		}
-		if (registry_.Indexes()[idx]->Opts().IsSparse()) [[unlikely]] {
+		if (registry_.Indexes()[*idx]->Opts().IsSparse()) [[unlikely]] {
 			throw Error(errParams,
 						"Cannot {} index field named '{}' in namespace '{}'. Support for embedding only for "
 						"scalar index fields. Using field '{}' is sparse, so embedding is not supported",
@@ -320,7 +397,7 @@ void Validator::VerifyUpsertIndex(std::string_view action, const IndexDef& index
 	}
 	if (indexDefOpts.IsFloatVector()) {
 		VerifyUpsertEmbedder(action, indexDef);
-		if (int pkPos = 0; !registry_.TryGetIndexPos(kPKIndexName, pkPos) && itemsCount > 0) [[unlikely]] {
+		if (!registry_.TryGetIndexPos(kPKIndexName) && itemsCount > 0) [[unlikely]] {
 			// TODO remove this after #2220
 			throw Error(errParams, "Cannot {} index '{}' in namespace '{}'. The namespace does not have PK index", action, indexDef.Name(),
 						nsName());
@@ -328,18 +405,21 @@ void Validator::VerifyUpsertIndex(std::string_view action, const IndexDef& index
 
 		VerifyUpsertQuantizationConfigHNSWIndex(action, indexDef);
 	}
+	validateIndexingConditionForIndexDef(action, indexDef);
 }
 
 void Validator::VerifyUpdateIndex(const IndexDef& indexDef, TagsMatcher& tm, const UpdateContext& ctx) const {
-	int idxPos = 0;
-	if (!registry_.TryGetIndexPos(indexDef.Name(), idxPos)) [[unlikely]] {
+	const auto idxPos = registry_.TryGetIndexPos(indexDef.Name());
+	if (!idxPos) [[unlikely]] {
 		throw Error(errParams, "Cannot update index '{}': doesn't exist", indexDef.Name());
 	}
-	const auto& oldIndex = registry_.Indexes()[idxPos];
+	const auto& oldIndex = registry_.Indexes()[*idxPos];
 	const auto& indexDefOpts = indexDef.Opts();
-	if (int pkPos = 0; indexDefOpts.IsPK() && !oldIndex->Opts().IsPK() && registry_.TryGetIndexPos(kPKIndexName, pkPos)) [[unlikely]] {
-		throw Error(errConflict, "Cannot add PK index '{}.{}'. Already exists another PK index - '{}'", nsName(), indexDef.Name(),
-					registry_.Indexes()[pkPos]->Name());
+	if (indexDefOpts.IsPK() && !oldIndex->Opts().IsPK()) {
+		if (const auto pkPos = registry_.TryGetIndexPos(kPKIndexName)) [[unlikely]] {
+			throw Error(errConflict, "Cannot add PK index '{}.{}'. Already exists another PK index - '{}'", nsName(), indexDef.Name(),
+						registry_.Indexes()[*pkPos]->Name());
+		}
 	}
 	if (indexDefOpts.IsArray() != oldIndex->Opts().IsArray() && ctx.itemsCount > 0) [[unlikely]] {
 		// Array may be converted to scalar and scalar to array only if there are no items in namespace
@@ -355,7 +435,7 @@ void Validator::VerifyUpdateIndex(const IndexDef& indexDef, TagsMatcher& tm, con
 		VerifyCompositeIndex(indexDef);
 		// Composite text indexes require fair fields set to validate config
 		auto fields = CreateFieldsSetFromJsonPaths(
-			indexDef, tm, [this](std::string_view name, int& idx) noexcept { return registry_.TryGetNonCompositeIndexPos(name, idx); });
+			indexDef, tm, [this](std::string_view name) noexcept { return registry_.TryGetNonCompositeIndexPos(name); });
 		const auto newIndex = std::unique_ptr<Index>(
 			Index::New(indexDef, PayloadType{registry_.GetPayloadType()}, std::move(fields), ctx.cacheConfig, ctx.itemsCount));
 	} else if (indexDefOpts.IsSparse()) {
@@ -377,11 +457,11 @@ void Validator::VerifyUpdateIndex(const IndexDef& indexDef, TagsMatcher& tm, con
 		newPlType.Add(PayloadFieldType(ctx.nsName.ToLower(), *newIndex, indexDef, ctx.embeddersCache, ctx.enablePerfCounters));
 
 		if (ctx.itemsCount > 0) {
-			FieldsSet changedFields{idxPos};
+			FieldsSet changedFields{*idxPos};
 			verifyConvertType(oldIndex->KeyType(), newIndex->KeyType(), newPlType, changedFields);
 		}
 	}
-	if (int pkPos = 0; indexDefOpts.IsFloatVector() && !registry_.TryGetIndexPos(kPKIndexName, pkPos) && ctx.itemsCount > 0) [[unlikely]] {
+	if (indexDefOpts.IsFloatVector() && !registry_.TryGetIndexPos(kPKIndexName) && ctx.itemsCount > 0) [[unlikely]] {
 		// TODO remove this after #2220
 		throw Error(errParams, "Cannot update index '{}' in namespace '{}'. The namespace does not have PK index", indexDef.Name(),
 					nsName());

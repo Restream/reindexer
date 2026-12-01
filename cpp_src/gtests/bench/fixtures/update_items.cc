@@ -41,6 +41,16 @@ void UpdateItems::RegisterAllCases() {
 	Register("ThreeFieldLimit1000", &UpdateItems::ThreeFieldLimit1000, this);
 	Register("NineFieldLimit1", &UpdateItems::NineFieldLimit1, this);
 	Register("NineFieldLimit1000", &UpdateItems::NineFieldLimit1000, this);
+	Register("SetExprIndexLimit1", &UpdateItems::SetExprIndexLimit1, this);
+	Register("SetExprIndexLimit1000", &UpdateItems::SetExprIndexLimit1000, this);
+	Register("SetExprNotIndexLimit1", &UpdateItems::SetExprNotIndexLimit1, this);
+	Register("SetExprNotIndexLimit1000", &UpdateItems::SetExprNotIndexLimit1000, this);
+	Register("SetExprNestedLimit1", &UpdateItems::SetExprNestedLimit1, this);
+	Register("SetExprNestedLimit1000", &UpdateItems::SetExprNestedLimit1000, this);
+	Register("SetExprNowLimit1", &UpdateItems::SetExprNowLimit1, this);
+	Register("SetExprNowLimit1000", &UpdateItems::SetExprNowLimit1000, this);
+	Register("SetExprConcatLimit1", &UpdateItems::SetExprConcatLimit1, this);
+	Register("SetExprConcatLimit1000", &UpdateItems::SetExprConcatLimit1000, this);
 	// NOLINTEND(*cplusplus.NewDeleteLeaks)
 }
 static std::vector<std::string> RandStrLocal(unsigned stringCount, unsigned stringMaxLen) {
@@ -48,6 +58,15 @@ static std::vector<std::string> RandStrLocal(unsigned stringCount, unsigned stri
 	ret.reserve(stringCount);
 	for (size_t i = 0; i < stringCount; ++i) {
 		ret.emplace_back(randString(rand() % stringMaxLen + 2));
+	}
+	return ret;
+}
+
+static std::vector<int> RandIntLocal(unsigned count, unsigned maxValue) {
+	std::vector<int> ret;
+	ret.reserve(count);
+	for (size_t i = 0; i < count; ++i) {
+		ret.emplace_back(static_cast<int>(rand() % maxValue));
 	}
 	return ret;
 }
@@ -89,6 +108,15 @@ reindexer::Item UpdateItems::MakeItem(benchmark::State& state) {
 				obj.Array<std::string>(kFieldArraySubNotIndex[1], RandStrLocal(rand() % kSecondArrayMaxLen + 2, kStringLen));
 			}
 		}
+		json.Put(kFieldIntIndex, static_cast<int>(rand() % kMaxScalarValue));
+		json.Put(kFieldIntNotindex, static_cast<int>(rand() % kMaxScalarValue));
+		json.Put(kFieldTimeNotindex, int64_t(0));
+		{
+			auto nested = json.Object(kFieldNestedIntNotindex[0]);
+			nested.Put(kFieldNestedIntNotindex[1], static_cast<int>(rand() % kMaxScalarValue));
+		}
+		json.Array<int>(kFieldIntArrayNotindex, RandIntLocal(kIntArrayLen, kMaxScalarValue));
+		json.Array<int>(kFieldIntArrayConcat, std::span<const int>{});
 	}
 	const auto err = item.FromJSON(wrSer_.Slice());
 	if (!err.ok()) {
@@ -261,5 +289,45 @@ void UpdateItems::nineField(State& state, unsigned int limit) {
 }
 void UpdateItems::NineFieldLimit1(State& state) { nineField(state, 1); }
 void UpdateItems::NineFieldLimit1000(State& state) { nineField(state, kCount1000); }
+
+void UpdateItems::setExpression(State& state, std::string_view field, std::string_view expression, unsigned int limit) {
+	auto qGen = [&]() {
+		return reindexer::Query(nsdef_.name)
+			.Set(field, reindexer::Variant{std::string{expression}}, reindexer::HasExpression_True)
+			.Limit(limit);
+	};
+	benchUpdate(qGen, state);
+}
+
+void UpdateItems::SetExprIndexLimit1(State& state) { setExpression(state, kFieldIntIndex, std::string(kFieldIntIndex) + " + 1", 1); }
+void UpdateItems::SetExprIndexLimit1000(State& state) {
+	setExpression(state, kFieldIntIndex, std::string(kFieldIntIndex) + " + 1", kCount1000);
+}
+
+void UpdateItems::SetExprNotIndexLimit1(State& state) {
+	setExpression(state, kFieldIntNotindex, std::string(kFieldIntNotindex) + " + 1", 1);
+}
+void UpdateItems::SetExprNotIndexLimit1000(State& state) {
+	setExpression(state, kFieldIntNotindex, std::string(kFieldIntNotindex) + " + 1", kCount1000);
+}
+
+void UpdateItems::SetExprNestedLimit1(State& state) {
+	const auto path = getPath(kFieldNestedIntNotindex);
+	setExpression(state, path, path + " + 1", 1);
+}
+void UpdateItems::SetExprNestedLimit1000(State& state) {
+	const auto path = getPath(kFieldNestedIntNotindex);
+	setExpression(state, path, path + " + 1", kCount1000);
+}
+
+void UpdateItems::SetExprNowLimit1(State& state) { setExpression(state, kFieldTimeNotindex, "now(msec)", 1); }
+void UpdateItems::SetExprNowLimit1000(State& state) { setExpression(state, kFieldTimeNotindex, "now(msec)", kCount1000); }
+
+void UpdateItems::SetExprConcatLimit1(State& state) {
+	setExpression(state, kFieldIntArrayConcat, std::string(kFieldIntArrayNotindex) + " || [1, 2]", 1);
+}
+void UpdateItems::SetExprConcatLimit1000(State& state) {
+	setExpression(state, kFieldIntArrayConcat, std::string(kFieldIntArrayNotindex) + " || [1, 2]", kCount1000);
+}
 
 }  // namespace reindexer_benchmarks

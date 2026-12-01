@@ -4,20 +4,82 @@
 
 namespace reindexer {
 namespace cluster {
-
 AsyncDataReplicator::AsyncDataReplicator(AsyncDataReplicator::UpdatesQueueT& q, SharedSyncState& syncState, ReindexerImpl& thisNode,
 										 ClusterManager& clusterManager)
 	: statsCollector_(std::string(kAsyncReplStatsType)),
 	  updatesQueue_(q),
 	  syncState_(syncState),
 	  thisNode_(thisNode),
-	  clusterManager_(clusterManager) {}
+	  clusterManager_(clusterManager),
+	  roleSynchronizer_{loop_, *this} {
+	taskExecutionThread_ = std::thread([this] { taskExecutionLoop(); });
+}
+
+AsyncDataReplicator::~AsyncDataReplicator() {
+	{
+		lock_guard lck(tasksMutex_);
+		terminate_ = true;
+	}
+	taskReady_.notify_one();
+	assertrx_dbg(taskExecutionThread_.joinable());
+	if (taskExecutionThread_.joinable()) {
+		taskExecutionThread_.join();
+	}
+}
+
+void AsyncDataReplicator::taskExecutionLoop() {
+	for (;;) {
+		LoopTask task;
+		{
+			unique_lock lck(tasksMutex_);
+			taskReady_.wait(lck, [this]() RX_REQUIRES(tasksMutex_) { return terminate_ || !tasksQueue_.empty(); });
+			if (tasksQueue_.empty()) {
+				return;
+			}
+			task = std::move(tasksQueue_.front());
+			tasksQueue_.pop_front();
+		}
+		try {
+			if (task.invoke()) {
+				loop_.run();
+			}
+		} catch (const std::exception& err) {
+			logError("Unable to execute async replication event loop task: {}", err.what());
+		} catch (...) {
+			logErrorSimple("Unable to execute async replication event loop task: unexpected exception");
+		}
+		task.complete();
+	}
+}
 
 void AsyncDataReplicator::Configure(AsyncReplConfigData config) {
-	lock_guard lck(mtx_);
-	if ((config_.has_value() && config_.value() != config) || !config_.has_value()) {
+	bool resetRolesNeeded{false};
+	ReplicationConfigData baseConfig;
+	AsyncReplConfigData oldConfig, newConfig;
+	{
+		lock_guard lck(mtx_);
+		if (!clusterManager_.Enabled()) {
+			return;
+		}
+		if (config_.has_value() && config_.value() == config) {
+			return;
+		}
+		if (config_.has_value() && config_->role == AsyncReplConfigData::Role::Leader && baseConfig_.has_value() &&
+			baseConfig_->serverID >= 0) {
+			baseConfig = *baseConfig_;
+			oldConfig = *config_;
+			resetRolesNeeded = true;
+		}
 		stop();
 		config_ = std::move(config);
+		newConfig = *config_;
+	}
+	if (resetRolesNeeded) {
+		try {
+			roleSynchronizer_.ResetRemovedRoles(baseConfig, oldConfig, newConfig, getLocalNamespaces());
+		} catch (const std::exception& err) {
+			logError("Unable to prepare removed async replication role resets: {}", err.what());
+		}
 	}
 }
 
@@ -27,6 +89,21 @@ void AsyncDataReplicator::Configure(ReplicationConfigData config) {
 		stop();
 		baseConfig_ = std::move(config);
 	}
+}
+
+RolesSyncResult AsyncDataReplicator::SynchronizeReplicationRoles() {
+	ReplicationConfigData baseConfig;
+	AsyncReplConfigData config;
+	{
+		lock_guard lck{mtx_};
+		if (!clusterManager_.Enabled() || !config_ || !baseConfig_ || baseConfig_->serverID < 0 ||
+			config_->role != AsyncReplConfigData::Role::Leader) {
+			throw Error{errLogic, "Replication roles can only be synchronized on async replication leader"};
+		}
+		baseConfig = *baseConfig_;
+		config = *config_;
+	}
+	return roleSynchronizer_.SynchronizeRoles(baseConfig, config, getLocalNamespaces());
 }
 
 bool AsyncDataReplicator::IsExpectingStartup() const noexcept {
@@ -61,7 +138,7 @@ void AsyncDataReplicator::Run(const std::shared_ptr<NamespacesSyncScheduler>& ns
 			}
 			if (nodesShard.size()) {
 				replThreads_.emplace_back(baseConfig_->serverID, thisNode_, updatesQueue_.GetAsyncQueue(), nssSyncScheduler, config_->nodes,
-										  config_->mode, syncState_, statsCollector_, log_);
+										  syncState_, statsCollector_, log_);
 				replThreads_.back().Run(threadsConfig, std::move(nodesShard), config_->nodes.size());
 			}
 		}
@@ -70,8 +147,7 @@ void AsyncDataReplicator::Run(const std::shared_ptr<NamespacesSyncScheduler>& ns
 		for (auto& ns : localNamespaces) {
 			if (!clusterManager_.NamespaceIsInClusterConfig(ns)) {
 				auto err = thisNode_.SetClusterOperationStatus(
-					ns, ClusterOperationStatus{baseConfig_->serverID, ClusterOperationStatus::Role::None},
-					RdxContext().WithLeaderReplicationToken(key_string{baseConfig_->GeReplicationToken(ns)}));
+					ns, ClusterOperationStatus{}, RdxContext().WithLeaderReplicationToken(key_string{baseConfig_->GeReplicationToken(ns)}));
 				if (!err.ok()) {
 					logWarn("SetClusterOperationStatus for the local '{}' namespace error: {}", ns, err.what());
 				}
@@ -112,8 +188,7 @@ bool AsyncDataReplicator::NamespaceIsInAsyncConfig(std::string_view nsName) cons
 }
 
 bool AsyncDataReplicator::isExpectingStartup() const noexcept {
-	return config_.has_value() && baseConfig_.has_value() && config_->nodes.size() && baseConfig_->serverID >= 0 && !isRunning() &&
-		   config_->role != AsyncReplConfigData::Role::None;
+	return config_.has_value() && baseConfig_.has_value() && config_->nodes.size() && baseConfig_->serverID >= 0 && !isRunning();
 }
 
 size_t AsyncDataReplicator::threadsCount() const noexcept {
@@ -133,6 +208,15 @@ void AsyncDataReplicator::stop() {
 		updatesQueue_.GetAsyncQueue()->SetWritable(false, Error());
 		updatesQueue_.ReinitAsyncQueue(statsCollector_, std::optional<NsNamesHashSetT>(), log_);
 	}
+}
+
+void AsyncDataReplicator::addTask(LoopTask&& task) {
+	assertrx(std::this_thread::get_id() != taskExecutionThread_.get_id());
+	{
+		lock_guard lck(tasksMutex_);
+		tasksQueue_.emplace_back(std::move(task));
+	}
+	taskReady_.notify_one();
 }
 
 NsNamesHashSetT AsyncDataReplicator::getLocalNamespaces() {

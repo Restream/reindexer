@@ -10,7 +10,7 @@ constexpr static std::string_view kOpNames[] = {"-", "OR ", "AND ", "AND NOT "};
 namespace reindexer {
 
 SqlFormatterBase::~SqlFormatterBase() {
-	if (std::uncaught_exceptions() == 0) {
+	if (!stackUnwinding_()) {
 		assertrx_dbg(indents_.empty());
 		if (ser_.Len() == lastPositionInSerializer_) {
 			ser_.Reset(prevPositionInSerializer_);
@@ -204,9 +204,10 @@ void PrettySqlFormatter::ConditionsFormatter::AddCondition(OpType op, bool isNex
 	first_ = false;
 }
 
+// NOLINTNEXTLINE(bugprone-unsafe-to-allow-exceptions) Finalization is skipped during stack unwinding.
 PrettySqlFormatter::ConditionsFormatter::~ConditionsFormatter() noexcept(false) {
-	assertrx_dbg(!first_);
-	if (orStarted_ && std::uncaught_exceptions() == 0) {
+	assertrx_dbg(!first_ || stackUnwinding_());
+	if (orStarted_ && !stackUnwinding_()) {
 		baseFormatter_.closeParenthesis();
 	}
 }

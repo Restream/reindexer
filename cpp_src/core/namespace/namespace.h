@@ -34,7 +34,8 @@ class [[nodiscard]] Namespace {
 
 	template <void (NamespaceImpl::*fn)(Item&, ItemModifyMode, UpdatesContainer&, const NsContext&), ItemModifyMode mode>
 	void nsFuncWrapper(Item& v, LocalQueryResults& qr, const RdxContext& ctx) const {
-		NsContext nsCtx(ctx);
+		Error storageError;
+		NsContext nsCtx{ctx, storageError};
 		while (true) {
 			NamespaceImpl::Ptr ns;
 			bool added = false;
@@ -198,9 +199,13 @@ public:
 		nsFuncWrapper<&NamespaceImpl::OnConfigUpdated>(configProvider, ctx);
 	}
 	void Refill(std::vector<Item>& items, const RdxContext& ctx) { nsFuncWrapper<&NamespaceImpl::Refill>(items, ctx); }
-	void SetClusterOperationStatus(ClusterOperationStatus&& status, const RdxContext& ctx) {
+	void SetClusterOperationStatus(ClusterRoleStatus&& status, const RdxContext& ctx) {
 		nsFuncWrapper<&NamespaceImpl::SetClusterOperationStatus>(std::move(status), ctx);
 	}
+	void ResetClusterOperationStatus(int expectedLeaderId, const RdxContext& ctx) {
+		nsFuncWrapper<&NamespaceImpl::ResetClusterOperationStatus>(expectedLeaderId, ctx);
+	}
+	void SetIsPrimary(IsPrimary isPrimary, const RdxContext& ctx) { nsFuncWrapper<&NamespaceImpl::SetIsPrimary>(isPrimary, ctx); }
 	void GetSnapshot(Snapshot& snapshot, const SnapshotOpts& opts, const RdxContext& ctx) {
 		nsFuncWrapper<&NamespaceImpl::GetSnapshot>(snapshot, opts, ctx);
 	}

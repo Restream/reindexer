@@ -1,4 +1,5 @@
 #include "core/embedding/connectorpool.h"
+#include <tuple>
 #include "core/embedding/httpconnector.h"
 #include "core/rdxcontext.h"
 #include "estl/lock.h"
@@ -42,6 +43,8 @@ bool CheckConnect(HttpConnector& connector, const PoolConfig& config) noexcept {
 }  // namespace
 
 ConnectorPool::ConnectorPool(PoolConfig&& config) : config_{std::move(config)} {
+	// Checkouts transfer existing nodes and can fill busy_ to the pool capacity.
+	busy_.reserve(config_.connections);
 	for (auto k = config_.connections; k > 0; --k) {
 		// std::make_unique can't be used because constructor is hidden
 		auto connection = std::unique_ptr<HttpConnector>(new HttpConnector{config_.endpointUrl});
@@ -56,7 +59,7 @@ std::pair<Error, ConnectorPool::ConnectorProxy> ConnectorPool::GetConnector(cons
 	try {
 		unique_lock lock(mtx_);
 		if (idle_.empty()) {
-			cond_.wait(lock, [this]() noexcept { return !idle_.empty(); }, ctx);
+			cond_.wait(lock, [this]() RX_REQUIRES(mtx_) noexcept { return !idle_.empty(); }, ctx);
 		}
 
 		// NOTE: check only one - first
@@ -69,9 +72,7 @@ std::pair<Error, ConnectorPool::ConnectorProxy> ConnectorPool::GetConnector(cons
 		if (CheckConnect(*key, config_)) {
 			return std::make_pair(Error(), ConnectorProxy{this, key});
 		}
-		lock.lock();
-		idle_.insert(busy_.extract(key));
-		busySize_.fetch_sub(1, std::memory_order_relaxed);
+		returnConnector(key, RecheckConnection::No);
 	} catch (Error& err) {
 		if (err.code() == errTimeout || err.code() == errCanceled) {
 			return std::make_pair(Error(err.code(), "Some of the connectors are not available (request was canceled/timed out)"),
@@ -86,25 +87,27 @@ std::pair<Error, ConnectorPool::ConnectorProxy> ConnectorPool::GetConnector(cons
 }
 
 void ConnectorPool::ReleaseConnection(const ConnectorProxy& proxy) {
-	if (proxy.connector_ == nullptr) {
-		return;
+	if (proxy.connector_ != nullptr) {
+		returnConnector(proxy.connector_, RecheckConnection::Yes);
 	}
+}
 
-	bool notify = false;
+void ConnectorPool::returnConnector(HttpConnector* connector, RecheckConnection recheck) {
 	{
 		unique_lock lock{mtx_};
-		notify = idle_.empty();
-
-		if (auto it = busy_.find(proxy.connector_); it != busy_.end()) {
-			std::ignore = CheckConnect(*it->second, config_);
-			idle_.insert(busy_.extract(it));
-			busySize_.fetch_sub(1, std::memory_order_relaxed);
+		const auto it = busy_.find(connector);
+		if (it == busy_.end()) {
+			return;
 		}
+
+		if (recheck == RecheckConnection::Yes) {
+			std::ignore = CheckConnect(*it->second, config_);
+		}
+		idle_.insert(busy_.extract(it));
+		busySize_.fetch_sub(1, std::memory_order_relaxed);
 	}
 
-	if (notify) {
-		cond_.notify_all();
-	}
+	cond_.notify_one();
 }
 
 size_t ConnectorPool::ConnectionInUse() const noexcept { return busySize_.load(std::memory_order_relaxed); }

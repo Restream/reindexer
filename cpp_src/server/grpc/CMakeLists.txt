@@ -28,6 +28,8 @@ if (ENABLE_GRPC)
     message(STATUS "Using gRPC ${gRPC_VERSION}")
 
     file(GLOB PROTOBUF_SOURCE_FILES ${REINDEXER_SOURCE_PATH}/server/proto/*.proto)
+    # Protobuf sources are generated at configure time; rerun it when the schema changes.
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${PROTOBUF_SOURCE_FILES})
     file(MAKE_DIRECTORY ${GENERATED_PROTO_DIR})
     file(MAKE_DIRECTORY ${GENERATED_TESTS_DIR})
 

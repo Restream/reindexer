@@ -160,7 +160,7 @@ public:
 			if (!groupQueryPositions.empty()) {
 				for (const auto& alt : group.alternatives) {
 					if ((groupQueryPositions.size() > 1 || alt.size() > 1) && atLeastOneNewWord(uniqueQueryWords, alt)) {
-						substitutionsFound.emplace_back(Substitution{alt, groupQueryPositions, groupQueryProc});
+						substitutionsFound.emplace_back(alt, groupQueryPositions, groupQueryProc);
 					}
 				}
 			}

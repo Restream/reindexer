@@ -40,6 +40,7 @@ ProtobufSchemaBuilder::ProtobufSchemaBuilder(ProtobufSchemaBuilder&& obj) noexce
 	: ser_(obj.ser_), fieldsTypes_(obj.fieldsTypes_), pt_(obj.pt_), tm_(obj.tm_), type_(obj.type_) {
 	obj.type_ = ObjType::TypePlain;
 }
+// NOLINTNEXTLINE(bugprone-unsafe-to-allow-exceptions) tryAppendEnd suppresses exceptions during stack unwinding.
 ProtobufSchemaBuilder::~ProtobufSchemaBuilder() noexcept(false) { serialize_helpers::tryAppendEnd(*this); }
 
 std::pair<std::string_view, KeyValueType> ProtobufSchemaBuilder::jsonSchemaTypeToProtobufType(const FieldProps& props) const {

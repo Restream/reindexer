@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <unordered_map>
 #include <unordered_set>
 #include "cluster/stats/replicationstats.h"
@@ -412,7 +413,8 @@ TEST_F(ReplicationLoadApi, WALResizeDynamicData) {
 }
 
 TEST_F(ReplicationLoadApi, ConfigReadingOnStartup) {
-	// Check if server reads config on startup
+	// Check if server reads config on startup. Replication mode of the older versions is ignored
+	using ReplNode = AsyncReplicationConfigTest::Node;
 	const size_t kTestServerID = 0;
 
 	auto srv = GetSrv(kTestServerID);
@@ -422,7 +424,7 @@ TEST_F(ReplicationLoadApi, ConfigReadingOnStartup) {
 	StopServer(kTestServerID);
 	WriteConfigFile(kAsyncReplFilePath,
 					"role: none\n"
-					"mode: default\n"
+					"replication_mode: default\n"
 					"retry_sync_interval_msec: 3000\n"
 					"syncs_per_thread: 2\n"
 					"app_name: node_XXX\n"
@@ -430,12 +432,20 @@ TEST_F(ReplicationLoadApi, ConfigReadingOnStartup) {
 					"force_sync_on_wrong_data_hash: false\n"
 					"online_updates_delay_msec: 200\n"
 					"namespaces: []\n"
-					"nodes: []");
+					"nodes:\n"
+					"  -\n"
+					"    dsn: cproto://127.0.0.1:53001/db1\n"
+					"    replication_mode: default\n"
+					"  -\n"
+					"    dsn: cproto://127.0.0.1:53002/db1\n"
+					"    replication_mode: from_sync_leader\n");
 	WriteConfigFile(kReplFilePath,
 					"server_id: 4\n"
 					"cluster_id: 2\n");
 	StartServer(kTestServerID);
-	AsyncReplicationConfigTest config("none", {}, true, false, 4, "node_XXX", {}, "default", 200, 3000);
+	AsyncReplicationConfigTest config("none",
+									  {ReplNode{DSN("cproto://127.0.0.1:53001/db1")}, ReplNode{DSN("cproto://127.0.0.1:53002/db1")}}, true,
+									  false, 4, "node_XXX", {}, 200, 3000);
 	CheckReplicationConfigNamespace(kTestServerID, config);
 }
 
@@ -461,6 +471,7 @@ TEST_F(ReplicationLoadApi, DuplicatePKFollowerTest) {
 		isFirst = false;
 	}
 
+	constexpr auto kIdOffset = size_t(kItemCount) * 2;
 	std::unordered_map<int, std::pair<std::string, std::string>> items;
 	Error err;
 	for (size_t i = 0; i < kItemCount; ++i) {
@@ -473,16 +484,16 @@ TEST_F(ReplicationLoadApi, DuplicatePKFollowerTest) {
 		jsonChange = json;
 		int idNew = i;
 		if (ids.find(i) != ids.end()) {
-			jsonChange = fmt::format(R"json({{"id":{},"int":{},"string":"{}","uuid":"{}"}})json", kItemCount * 2 + i, i + 100,
-									 std::to_string(1 + 1000), reindexer_tests_tools::nilUuid());
-			idNew = kItemCount * 2 + i;
+			idNew = kIdOffset + i;
+			jsonChange = fmt::format(R"json({{"id":{},"int":{},"string":"{}","uuid":"{}"}})json", idNew, i + 100, std::to_string(1 + 1000),
+									 reindexer_tests_tools::nilUuid());
 		}
 		items.emplace(idNew, std::make_pair(json, jsonChange));
 	}
 
 	WaitSync("some");
 	{
-		std::ignore = api.ExecSQL("Update some set id=id+" + std::to_string(kItemCount * 2) + " where id in(" + changedIds + ")");
+		std::ignore = api.ExecSQL("Update some set id=id+" + std::to_string(kIdOffset) + " where id in(" + changedIds + ")");
 		WaitSync("some");
 	}
 
@@ -509,7 +520,7 @@ TEST_F(ReplicationLoadApi, DuplicatePKFollowerTest) {
 		}
 		{
 			for (auto id : ids) {
-				auto qr = server->api.ExecSQL("select * from some where id=" + std::to_string(id + kItemCount * 2));
+				auto qr = server->api.ExecSQL("select * from some where id=" + std::to_string(id + kIdOffset));
 				ASSERT_EQ(qr.Count(), 1);
 			}
 		}
@@ -534,26 +545,25 @@ TEST_F(ReplicationLoadApi, ConfigSync) {
 									  "server_id: 3\n"
 									  "cluster_id: 2\n");
 	// Validate config file
-	AsyncReplicationConfigTest config("none", {}, true, false, 3, "node_1", {}, "default", 100, 3000);
+	AsyncReplicationConfigTest config("none", {}, true, false, 3, "node_1", {}, 100, 3000);
 	CheckReplicationConfigNamespace(kTestServerID, config);
 
 	config =
 		AsyncReplicationConfigTest("leader", {ReplNode{DSN("cproto://127.0.0.1:53019/db")}, ReplNode{DSN("cproto://127.0.0.1:53020/db")}},
-								   false, true, 3, "node_1", {"ns1", "ns2"}, "default");
+								   false, true, 3, "node_1", {"ns1", "ns2"});
 	SCOPED_TRACE("Set replication config(two nodes) via namespace");
 	SetServerConfig(kTestServerID, config);
 	// Validate #config namespace
 	CheckReplicationConfigFile(kTestServerID, config);
 
-	config =
-		AsyncReplicationConfigTest("leader", {ReplNode{DSN("cproto://127.0.0.1:45000/db")}}, false, true, 3, "node_xxx", {}, "default");
+	config = AsyncReplicationConfigTest("leader", {ReplNode{DSN("cproto://127.0.0.1:45000/db")}}, false, true, 3, "node_xxx", {});
 	SCOPED_TRACE("Set replication config(one node) via namespace");
 	SetServerConfig(kTestServerID, config);
 	// Validate replication.conf file
 	CheckReplicationConfigFile(kTestServerID, config);
 
 	config = AsyncReplicationConfigTest("leader", {ReplNode{DSN("cproto://127.0.0.1:45000/db"), {{"ns1", "ns2"}}}}, false, true, 3,
-										"node_xxx", {}, "default", 150);
+										"node_xxx", {}, 150);
 	SCOPED_TRACE("Set replication config with custom ns list for existing node via namespace");
 	SetServerConfig(kTestServerID, config);
 	// Validate replication.conf file
@@ -582,7 +592,7 @@ TEST_F(ReplicationLoadApi, ConfigSync) {
 			"    dsn: cproto://127.0.0.1:53002/db2\n");
 	config = AsyncReplicationConfigTest(
 		"leader", {ReplNode{DSN("cproto://127.0.0.1:53001/db1"), {{"ns4"}}}, ReplNode{DSN("cproto://127.0.0.1:53002/db2")}}, false, true, 3,
-		"node_1", {"ns1", "ns3"}, "default", 50, 3000);
+		"node_1", {"ns1", "ns3"}, 50, 3000);
 	// Validate #config namespace
 	CheckReplicationConfigNamespace(kTestServerID, config, std::chrono::seconds(3));
 
@@ -592,6 +602,42 @@ TEST_F(ReplicationLoadApi, ConfigSync) {
 			"server_id: 2\n"
 			"cluster_id: 2\n");
 	config.serverId = 2;
+	// Validate #config namespace
+	CheckReplicationConfigNamespace(kTestServerID, config, std::chrono::seconds(3));
+
+	SCOPED_TRACE("Set replication config with RAFT cluster target via namespace");
+	config = AsyncReplicationConfigTest("leader",
+										{ReplNode{std::vector<DSN>{DSN("cproto://127.0.0.1:53001/db1"), DSN("cproto://127.0.0.1:53002/db1"),
+																   DSN("cproto://127.0.0.1:53004/db1")},
+												  {{"ns4"}}},
+										 ReplNode{DSN("cproto://127.0.0.1:53003/db2")}},
+										false, true, 2, "node_1", {"ns1", "ns3"}, 50, 3000);
+	SetServerConfig(kTestServerID, config);
+	// Validate replication.conf file
+	CheckReplicationConfigFile(kTestServerID, config);
+	std::this_thread::sleep_for(std::chrono::seconds(2));  // In case if OS doesn't have nanosecods in stat result
+
+	SCOPED_TRACE("Set replication config with RAFT cluster target via file");
+	GetSrv(kTestServerID)
+		->WriteAsyncReplicationConfig(
+			"role: leader\n"
+			"retry_sync_interval_msec: 3000\n"
+			"syncs_per_thread: 2\n"
+			"app_name: node_1\n"
+			"force_sync_on_logic_error: false\n"
+			"force_sync_on_wrong_data_hash: true\n"
+			"online_updates_delay_msec: 50\n"
+			"namespaces: []\n"
+			"nodes:\n"
+			"  -\n"
+			"    dsns:\n"
+			"      - cproto://127.0.0.1:53004/db1\n"
+			"      - cproto://127.0.0.1:53005/db1\n"
+			"      - cproto://127.0.0.1:53006/db1\n");
+	config = AsyncReplicationConfigTest("leader",
+										{ReplNode{std::vector<DSN>{DSN("cproto://127.0.0.1:53004/db1"), DSN("cproto://127.0.0.1:53005/db1"),
+																   DSN("cproto://127.0.0.1:53006/db1")}}},
+										false, true, 2, "node_1", {}, 50, 3000);
 	// Validate #config namespace
 	CheckReplicationConfigNamespace(kTestServerID, config, std::chrono::seconds(3));
 }
@@ -624,7 +670,7 @@ TEST_F(ReplicationLoadApi, DynamicRoleSwitch) {
 		expectedLsnCounter += kPortionSize;
 		WaitSync("some", reindexer::lsn_t(expectedLsnCounter, masterId_));
 		WaitSync("some1", reindexer::lsn_t(expectedLsnCounter, masterId_));
-		SwitchMaster(i % kDefaultServerCount, {"some", "some1"}, (i % 2 == 0) ? "default" : "from_sync_leader");
+		SwitchMaster(i % kDefaultServerCount, {"some", "some1"});
 	}
 
 	stop = true;
@@ -685,6 +731,52 @@ TEST_F(ReplicationLoadApi, LogLevel) {
 
 	stop = true;
 	th.join();
+}
+
+TEST_F(ReplicationLoadApi, RejectedUpdateWithNewField) {
+	// Check, that update, rejected before any document was modified, does not break online replication
+	const std::string kNs = "some";
+	InitNs();
+	FillData(10);
+	auto leader = GetSrv(masterId_);
+	leader->api.DefineNamespaceDataset(kNs, {IndexDeclaration{"id+int=comp_idx", "hash", "composite", IndexOpts(), 0}});
+	WaitSync(kNs);
+	WaitSync("some1");
+
+	// Initial syncs must be finished before counting
+	const auto isOnline = [this] {
+		using reindexer::cluster::NodeStats;
+		const auto stats = GetReplicationStats(masterId_);
+		return stats.nodeStats.size() == GetServersCount() - 1 && std::ranges::all_of(stats.nodeStats, [](const NodeStats& node) {
+				   return node.syncState == NodeStats::SyncState::OnlineReplication && node.nssSyncQueue == 0;
+			   });
+	};
+	for (int i = 0; i < 500 && !isOnline(); ++i) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	}
+	ASSERT_TRUE(isOnline());
+	const auto getSyncsCount = [this] {
+		const auto stats = GetReplicationStats(masterId_);
+		return stats.forceSyncs.count + stats.walSyncs.count;
+	};
+	const auto syncsCount = getSyncsCount();
+
+	int fieldNo = 0;
+	for (const std::string_view expression : {"skip_embedding()", "comp_idx + 1"}) {
+		const auto field = fmt::format("brand_new_{}", fieldNo++);
+		SCOPED_TRACE(field);
+		BaseApi::QueryResultsType qr;
+		const auto err = leader->api.reindexer->ExecSQL(fmt::format("UPDATE {} SET {} = {} WHERE id = -1", kNs, field, expression), qr);
+		ASSERT_EQ(err.code(), errParams) << err.what();
+		ASSERT_EQ(leader->api.ExecSQL(fmt::format("UPDATE {} SET {} = 1 WHERE id = 0", kNs, field)).Count(), 1);
+
+		WaitSync(kNs);
+		ValidateTagsmatchersVersions(kNs);
+		for (size_t i = 0; i < GetServersCount(); ++i) {
+			EXPECT_EQ(GetSrv(i)->api.Select(Query(kNs).Where("id", CondEq, 0).Where(field, CondEq, 1)).Count(), 1) << i;
+		}
+	}
+	EXPECT_EQ(getSyncsCount(), syncsCount) << "Followers were resynchronized";
 }
 
 #ifndef REINDEX_WITH_TSAN

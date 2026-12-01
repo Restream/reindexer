@@ -11,7 +11,7 @@
 
 namespace reindexer {
 
-constexpr uint64_t GetKnownFlagsBitMask(int maxFlagValue) {
+constexpr uint64_t GetKnownFlagsBitMask(unsigned maxFlagValue) {
 	unsigned n = 1;
 	while (maxFlagValue >>= 1) {
 		++n;

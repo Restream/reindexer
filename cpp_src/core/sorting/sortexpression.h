@@ -1,17 +1,16 @@
 #pragma once
 
 #include <cstdint>
+#include <span>
 #include "core/expressiontree.h"
 #include "core/id_type.h"
 #include "core/keyvalue/geometry.h"
-#include "core/nsselecter/joins/items_processor.h"
 #include "core/payload/payloadiface.h"
 #include "core/rank_t.h"
 
 namespace reindexer {
 
-class ItemImpl;
-class NamespaceImpl;
+class NamespaceMetadataView;
 class Reranker;
 
 namespace joins {
@@ -295,14 +294,14 @@ public:
 	bool ByJoinedField() const noexcept;
 	bool ByMergedQueryId() const noexcept;
 	SortExprFuncs::JoinedIndex& GetJoinedIndex();
-	void PrepareIndexes(const NamespaceImpl&);
-	static void PrepareSortIndex(std::string& column, int& index, const NamespaceImpl&, IsRanked);
+	void PrepareIndexes(const NamespaceMetadataView&);
+	static void PrepareSortIndex(std::string& column, int& index, const NamespaceMetadataView&, IsRanked);
 
 	std::string Dump() const;
 	static VariantArray GetJoinedFieldValues(IdType rowId, const joins::NamespaceResults& joinResults,
 											 std::span<const joins::ItemsProcessor>, size_t nsIdx, std::string_view column, int index);
 
-	Reranker ToReranker(const NamespaceImpl&, Desc) const;
+	Reranker ToReranker(const NamespaceMetadataView&, Desc) const;
 	[[noreturn]] static void ThrowNonReranker();
 
 private:
@@ -348,15 +347,15 @@ class [[nodiscard]] ProxiedSortExpression
 							SortExprFuncs::Rank, SortExprFuncs::RankNamed, SortExprFuncs::SortHash, SortExprFuncs::ProxiedDistanceFromPoint,
 							SortExprFuncs::ProxiedDistanceBetweenFields, SortExprFuncs::MergedQueryId> {
 public:
-	ProxiedSortExpression(const SortExpression& se, const NamespaceImpl& ns) { fill(se.cbegin(), se.cend(), ns); }
+	ProxiedSortExpression(const SortExpression& se, const PayloadType& pt) { fill(se.cbegin(), se.cend(), pt); }
 	double Calculate(IdType rowId, ConstPayload pv, RankT rank, const TagsMatcher& tagsMatcher, uint32_t shardIdHash) const {
 		return calculate(cbegin(), cend(), rowId, pv, rank, tagsMatcher, shardIdHash);
 	}
 	std::string Dump() const;
 
 private:
-	void fill(SortExpression::const_iterator begin, SortExpression::const_iterator end, const NamespaceImpl&);
-	static std::string getJsonPath(std::string_view columnName, int idxNo, const NamespaceImpl&);
+	void fill(SortExpression::const_iterator begin, SortExpression::const_iterator end, const PayloadType&);
+	static std::string getJsonPath(std::string_view columnName, int idxNo, const PayloadType&);
 	static double calculate(const_iterator begin, const_iterator end, IdType rowId, ConstPayload, RankT, const TagsMatcher&, uint32_t);
 	static void dump(const_iterator begin, const_iterator end, WrSerializer&);
 };

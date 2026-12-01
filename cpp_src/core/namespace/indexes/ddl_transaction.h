@@ -73,15 +73,21 @@ private:
 	};
 
 	void apply(const Operation& op);
-	int prepareDrop(TargetState& st, const IndexDef& indexDef, PayloadFieldsChange& change);
+	void updateIndexingCondition(const IndexDef& indexDef);
+	void updateIndexWithConditions(const IndexDef& indexDef);
+	std::vector<int> verifyIndexingConditions(TargetState& st, const IndexDef& indexDef, const IndexDef* previous) const;
+	int prepareDrop(TargetState& st, const Operation& op, PayloadFieldsChange& change);
 	AddedIndex prepareAdd(TargetState& st, const IndexDef& indexDef, PayloadFieldsChange& change);
 	void prepareComposites(TargetState& st, const PayloadFieldsChange& change);
+	void prepareIndexingConditions(TargetState& st, const std::vector<int>& affected);
+	void commitIndexingConditions(TargetState& st) noexcept;
 	void prepareItems(TargetState& st, const PayloadFieldsChange& change, const PayloadType& afterDropPlType, const AddedIndex& added);
 	void fillAddedIndex(TargetState& st, const AddedIndex& added);
 	std::unique_ptr<Recoder> makeRecoder(const TargetState& st, const PayloadFieldsChange& change) const;
 	uint64_t itemChecksum(const TargetState& st, const PayloadType& pt, const PayloadValue& pv, IdType rowId) const noexcept;
 	void rewriteStorage() const;
 
+	void prepareCommit(TargetState& st);
 	void commit(TargetState& st, int droppedSrcPos) noexcept;
 
 	NamespaceImpl& ns_;
@@ -95,6 +101,7 @@ private:
 	bool rewriteStorage_{false};
 	std::unique_ptr<Index> droppedIndex_;
 	std::vector<std::unique_ptr<Index>> replacedIndexes_;
+	std::vector<std::pair<int, int>> updatedConditions_;  // Target and source positions of prepared FT snapshots.
 };
 
 }  // namespace reindexer::ns_indexes

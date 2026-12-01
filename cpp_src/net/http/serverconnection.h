@@ -12,6 +12,7 @@ const ssize_t kHttpMaxHeaders = 128;
 class [[nodiscard]] ServerConnection final : public IServerConnection, public ConnectionST {
 public:
 	ServerConnection(socket&& s, ev::dynamic_loop& loop, Router& router, size_t maxRequestSize);
+	~ServerConnection() override;
 
 	static ConnectionFactory NewFactory(Router& router, size_t maxRequestSize) {
 		return [&router, maxRequestSize](ev::dynamic_loop& loop, socket&& s, bool allowCustomBalancing) {
@@ -65,13 +66,27 @@ private:
 		ServerConnection* conn_{nullptr};
 	};
 
+	// State of the request with a streamed body. Owns the request head and the stream handler
+	struct StreamState;
+
 	void handleRequest(Request& req);
+	// Logs the request, ends the response and calls the response callback of the router
+	void finishResponse(Context& ctx);
 	void badRequest(int code, const char* msg);
 	ReadResT onRead() override;
 	void onClose() override;
 	void handleException(Context& ctx, const Error& err);
 
-	void parseParams(std::string_view str);
+	bool startStream(const Router::StreamRoute& route, std::string_view head);
+	bool readStreamBody();
+	bool finishStream();
+	void abortStream(StreamAbortReason reason, const HttpStatus& status);
+	void endStreamRequest(const HttpStatus& status);
+	// Starts the timer again for the end of the idle timeout, if the connection waits for a streamed body
+	void restartStreamTimer();
+	void onStreamTimer(ev::timer& watcher, int time);
+
+	static void parseParams(std::string_view str, Params& params);
 	void writeHttpResponse(int code);
 	void setMsgpackStatus(Context& ctx, bool success, int responseCode, const std::string& status);
 	void setProtobufStatus(Context& ctx, bool success, int responseCode, const std::string& status);
@@ -80,6 +95,11 @@ private:
 
 	Router& router_;
 	Request request_;
+	std::unique_ptr<StreamState> stream_;
+	// Idle timeout of the streamed body
+	ev::timer streamTimer_;
+	// Streamed body bytes, which were passed to the handler since the last ReadResT::Yield
+	uint64_t streamReadBytes_ = 0;
 	ssize_t bodyLeft_ = 0;
 	bool formData_ = false;
 	bool enableHttp11_ = false;

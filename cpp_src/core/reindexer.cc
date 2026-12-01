@@ -341,10 +341,10 @@ Error Reindexer::GetSqlSuggestions(std::string_view sqlQuery, int pos, SQLSugges
 		return impl_->GetSqlSuggestions(sqlQuery, pos, suggestions, rdxCtx);
 	});
 }
-Error Reindexer::ClusterControlRequest(const ClusterControlRequestData& request) noexcept {
+Error Reindexer::ClusterControlRequest(const ClusterControlRequestData& request, ClusterControlResponseData& response) noexcept {
 	return callWithConnectCheck([&] {
 		const auto rdxCtx = impl_->CreateRdxContext(ctx_, [&](WrSerializer& s) { s << "CLUSTER CONTROL REQUEST"; });
-		return impl_->ClusterControlRequest(request);
+		return impl_->ClusterControlRequest(request, response);
 	});
 }
 Error Reindexer::SetTagsMatcher(std::string_view nsName, TagsMatcher&& tm) noexcept {
@@ -353,6 +353,7 @@ Error Reindexer::SetTagsMatcher(std::string_view nsName, TagsMatcher&& tm) noexc
 		return impl_->SetTagsMatcher(nsName, std::move(tm), rdxCtx);
 	});
 }
+
 Error Reindexer::ShutdownCluster() noexcept {
 	// No connection check required
 	try {

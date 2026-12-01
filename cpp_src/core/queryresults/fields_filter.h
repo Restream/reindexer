@@ -8,15 +8,15 @@
 namespace reindexer {
 
 class FieldsNamesFilter;
-class NamespaceImpl;
+class NamespaceMetadataView;
 class PayloadType;
 class [[nodiscard]] FieldsFilter {
 public:
 	FieldsFilter() noexcept = default;
-	FieldsFilter(const FieldsNamesFilter&, const NamespaceImpl&);
+	FieldsFilter(const FieldsNamesFilter&, const NamespaceMetadataView&);
 	template <concepts::ConvertibleToString Str>
-	FieldsFilter(const Str& field, const NamespaceImpl&);
-	FieldsFilter(std::span<const std::string> fields, const NamespaceImpl&);
+	FieldsFilter(const Str& field, const NamespaceMetadataView&);
+	FieldsFilter(std::span<const std::string> fields, const NamespaceMetadataView&);
 
 	template <unsigned hvSize>
 	bool Match(const IndexedTagsPathImpl<hvSize>& tagsPath) const noexcept {
@@ -48,8 +48,8 @@ public:
 
 	static const FieldsFilter& AllFields();
 	static std::shared_ptr<const FieldsFilter> AllFieldsPtr();
-	static std::shared_ptr<const FieldsFilter> Create(const FieldsNamesFilter&, const NamespaceImpl&);
-	static FieldsFilter FromFieldsSet(const FieldsSet&, const PayloadType&, const NamespaceImpl&);
+	static std::shared_ptr<const FieldsFilter> Create(const FieldsNamesFilter&, const NamespaceMetadataView&);
+	static FieldsFilter FromFieldsSet(const FieldsSet&, const PayloadType&, const NamespaceMetadataView&);
 	static const FieldsFilter& Empty() noexcept;
 	static const std::shared_ptr<const FieldsFilter>& EmptyPtr() noexcept;
 
@@ -79,9 +79,9 @@ private:
 	FieldsFilter(P&& path) : regularFields_{{std::forward<P>(path)}}, allRegularFields_{false} {}
 
 	template <concepts::ConvertibleToString Str>
-	void add(const Str& field, const NamespaceImpl&);
+	void add(const Str& field, const NamespaceMetadataView&);
 
-	void fill(std::span<const std::string> fields, const NamespaceImpl&);
+	void fill(std::span<const std::string> fields, const NamespaceMetadataView&);
 
 	FieldsSet regularFields_;
 	FieldsSet vectorFields_;

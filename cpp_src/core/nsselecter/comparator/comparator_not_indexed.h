@@ -3,11 +3,12 @@
 #include "comparator_not_indexed_distinct.h"
 #include "const.h"
 #include "core/id_type.h"
+#include "core/keyvalue/condition_comparison.h"
 #include "core/keyvalue/geometry.h"
+#include "core/keyvalue/relaxed_allset.h"
 #include "core/keyvalue/relaxed_variant_hash.h"
 #include "core/payload/payloadiface.h"
 #include "core/payload/payloadtype.h"
-#include "estl/multihash_map.h"
 #include "estl/multihash_set.h"
 #include "tools/string_regexp_functions.h"
 
@@ -23,15 +24,20 @@ protected:
 	std::string ConditionStr() const;
 	RX_ALWAYS_INLINE bool Compare(const Variant& v) const {
 		if constexpr (Cond == CondEq) {
-			return v.RelaxCompare<WithString::Yes, NotComparable::Return, kWhereCompareNullHandling>(value_) == ComparationResult::Eq;
+			return CompareForCondition<WithString::Yes, NotComparable::Return, kWhereCompareNullHandling>(v, value_) ==
+				   ComparationResult::Eq;
 		} else if constexpr (Cond == CondLt) {
-			return v.RelaxCompare<WithString::Yes, NotComparable::Return, kWhereCompareNullHandling>(value_) == ComparationResult::Lt;
+			return CompareForCondition<WithString::Yes, NotComparable::Return, kWhereCompareNullHandling>(v, value_) ==
+				   ComparationResult::Lt;
 		} else if constexpr (Cond == CondLe) {
-			return v.RelaxCompare<WithString::Yes, NotComparable::Return, kWhereCompareNullHandling>(value_) & ComparationResult::Le;
+			return CompareForCondition<WithString::Yes, NotComparable::Return, kWhereCompareNullHandling>(v, value_) &
+				   ComparationResult::Le;
 		} else if constexpr (Cond == CondGt) {
-			return v.RelaxCompare<WithString::Yes, NotComparable::Return, kWhereCompareNullHandling>(value_) == ComparationResult::Gt;
+			return CompareForCondition<WithString::Yes, NotComparable::Return, kWhereCompareNullHandling>(v, value_) ==
+				   ComparationResult::Gt;
 		} else if constexpr (Cond == CondGe) {
-			return v.RelaxCompare<WithString::Yes, NotComparable::Return, kWhereCompareNullHandling>(value_) & ComparationResult::Ge;
+			return CompareForCondition<WithString::Yes, NotComparable::Return, kWhereCompareNullHandling>(v, value_) &
+				   ComparationResult::Ge;
 		} else {
 			static_assert(Cond == CondEq || Cond == CondLt || Cond == CondLe || Cond == CondGt || Cond == CondGe);
 		}
@@ -48,8 +54,9 @@ protected:
 
 	std::string ConditionStr() const;
 	RX_ALWAYS_INLINE bool Compare(const Variant& v) const {
-		return (v.RelaxCompare<WithString::Yes, NotComparable::Return, kWhereCompareNullHandling>(value1_) & ComparationResult::Ge) &&
-			   (v.RelaxCompare<WithString::Yes, NotComparable::Return, kWhereCompareNullHandling>(value2_) & ComparationResult::Le);
+		return (CompareForCondition<WithString::Yes, NotComparable::Return, kWhereCompareNullHandling>(v, value1_) &
+				ComparationResult::Ge) &&
+			   (CompareForCondition<WithString::Yes, NotComparable::Return, kWhereCompareNullHandling>(v, value2_) & ComparationResult::Le);
 	}
 
 private:
@@ -62,11 +69,11 @@ protected:
 	ComparatorNotIndexedImplBase(const VariantArray& values);
 
 	std::string ConditionStr() const;
-	RX_ALWAYS_INLINE bool Compare(const Variant& v) const { return values_.find(v) != values_.cend(); }
+	RX_ALWAYS_INLINE bool Compare(const Variant& v) const { return !IsNaN(v) && values_.find(v) != values_.cend(); }
 
 private:
 	MultiHashSet<Variant, RelaxedHasher<NotComparable::Return>::indexesCount, RelaxedHasher<NotComparable::Return>,
-				 RelaxedComparator<NotComparable::Return>>
+				 ConditionComparator<NotComparable::Return>>
 		values_;
 };
 
@@ -233,18 +240,8 @@ public:
 
 	std::string ConditionStr() const;
 	RX_ALWAYS_INLINE bool Compare(const PayloadValue& item, IdType /*rowId*/) {
-		allSetValues_.clear();
 		ConstPayload{payloadType_, item}.GetByJsonPath(fieldPath_, buffer_, KeyValueType::Undefined{});
-		for (const Variant& v : buffer_) {
-			const auto it = values_.find(v);
-			if (it != values_.cend()) {
-				allSetValues_.emplace(it->second);
-				if (allSetValues_.size() == values_.size()) {
-					return true;
-				}
-			}
-		}
-		return false;
+		return values_.Check(buffer_);
 	}
 	reindexer::IsDistinct IsDistinct() const noexcept { return IsDistinct_False; }
 	void ExcludeDistinctValues(const PayloadValue&, IdType /*rowId*/) const noexcept {}
@@ -253,10 +250,7 @@ protected:
 	PayloadType payloadType_;
 	TagsPath fieldPath_;
 	VariantArray buffer_;
-	MultiHashMap<Variant, int, RelaxedHasher<NotComparable::Return>::indexesCount, RelaxedHasher<NotComparable::Return>,
-				 RelaxedComparator<NotComparable::Return>>
-		values_;
-	fast_hash_set<int> allSetValues_;
+	RelaxedAllSet values_;
 };
 
 using ComparatorNotIndexedVariant =

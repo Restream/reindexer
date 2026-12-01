@@ -83,14 +83,16 @@ public:
 		return p;
 	}
 	bool IsNestedOrEqualTo(const TagsPath& other) const noexcept {
-		const size_t ourSize = this->size();
-		if (ourSize > other.size()) {
-			return false;
-		}
-		for (size_t i = 0; i < ourSize; ++i) {
-			if ((*this)[i] != other[i]) {
+		size_t otherIdx = 0;
+		const size_t otherSize = other.size();
+		for (const auto& node : *this) {
+			if (node.IsTagIndex()) {
+				continue;
+			}
+			if (otherIdx >= otherSize || node.GetTagName() != other[otherIdx]) {
 				return false;
 			}
+			++otherIdx;
 		}
 		return true;
 	}

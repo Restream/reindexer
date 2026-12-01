@@ -1,10 +1,12 @@
 #include "arithmetic_comparator.h"
 
 #include <algorithm>
+#include <cmath>
 
 #include "core/item_tree/data_extractor.h"
-#include "core/namespace/namespaceimpl.h"
-#include "core/nsselecter/querypreprocessor.h"
+#include "core/keyvalue/condition_comparison.h"
+#include "core/nsselecter/query_field_resolver.h"
+#include "core/query/condition_inversion.h"
 #include "helpers.h"
 #include "tools/compare.h"
 #include "tools/timetools.h"
@@ -13,24 +15,94 @@ namespace reindexer {
 
 namespace {
 std::vector<ExprFieldBinding> resolveExpressionFields(const expressions::ArithmeticExpression& expression, const PayloadType& pt,
-													  const NamespaceImpl& ns) {
+													  const QueryFieldResolver& fieldResolver) {
 	std::vector<ExprFieldBinding> bindings;
 	bindings.reserve(expression.Ast().FieldNames().size());
 	for (const auto& fieldName : expression.Ast().FieldNames()) {
 		int fieldIdx = 0;
 		if (pt.FieldByName(fieldName, fieldIdx)) {
-			bindings.emplace_back(fieldIdx);
+			bindings.emplace_back(fieldIdx, pt.Field(fieldIdx));
 			continue;
 		}
 		QueryField field{fieldName};
-		QueryPreprocessor::SetQueryField(field, ns);
+		fieldResolver.Resolve(field);
 		bindings.emplace_back(field.Fields(), field.FieldType(), field.CompositeFieldsTypes());
 	}
 	return bindings;
 }
 
+FieldsSet resolveFlatArrayLenField(std::string_view name, const QueryFieldResolver& fieldResolver) {
+	QueryField field{name};
+	fieldResolver.Resolve(field);
+	if (field.Fields().size() != 1) {
+		throw Error(errQueryExec,
+					"Conditions with user-defined functions are not allowed for composite indexes with more than one jsonpath.");
+	}
+	return field.Fields();
+}
+
+void collectFunctionFieldBindings(const ExprNode* node, const QueryFieldResolver& fieldResolver,
+								  std::vector<ExprFunctionFieldBinding>& bindings) {
+	if (!node) {
+		return;
+	}
+	switch (node->Type()) {
+		case ExprNodeType::Binary: {
+			const auto& binary = static_cast<const ExprBinary&>(*node);
+			collectFunctionFieldBindings(binary.left.get(), fieldResolver, bindings);
+			collectFunctionFieldBindings(binary.right.get(), fieldResolver, bindings);
+			return;
+		}
+		case ExprNodeType::UnaryMinus:
+			collectFunctionFieldBindings(static_cast<const ExprUnaryMinus&>(*node).child.get(), fieldResolver, bindings);
+			return;
+		case ExprNodeType::Function: {
+			const auto& function = static_cast<const ExprFunction&>(*node);
+			if (function.kind == ExprFunction::Kind::FlatArrayLen && function.stringArgs.size() == 1) {
+				bindings.push_back(
+					{.function = &function, .fields = resolveFlatArrayLenField(function.stringArgs.front().value, fieldResolver)});
+			}
+			for (const auto& arg : function.exprArgs) {
+				collectFunctionFieldBindings(arg.get(), fieldResolver, bindings);
+			}
+			return;
+		}
+		case ExprNodeType::Number:
+		case ExprNodeType::Field:
+		case ExprNodeType::ArrayLiteral:
+			return;
+	}
+}
+
+std::optional<size_t> collectSideBindings(const expressions::ArithmeticExpression& expr, const QueryFieldResolver& fieldResolver,
+										  std::vector<ExprFunctionFieldBinding>& bindings) {
+	const size_t first = bindings.size();
+	const ExprNode* root = expr.Ast().Root();
+	collectFunctionFieldBindings(root, fieldResolver, bindings);
+	if (root && bindings.size() > first && bindings[first].function == root) {
+		return first;
+	}
+	return std::nullopt;
+}
+
+QueryArithmeticEntry makeFlatArrayLenEntry(const QueryFunctionEntry& entry) {
+	const auto* flatArrayLen = std::get_if<functions::FlatArrayLen>(&entry.FunctionVariant());
+	if (!flatArrayLen) {
+		throw Error{errQueryExec, "Function '{}' is not supported yet.",
+					std::visit([](const auto& function) { return function.Name(); }, entry.FunctionVariant())};
+	}
+	if (entry.Fields() != 1) {
+		throw Error(errQueryExec, "flat_array_len() expects values only for 1 field, but {} were provided", entry.Fields());
+	}
+	functions::FlatArrayLen::VerifyCondition(entry.Condition());
+	return {expressions::ArithmeticExpression{*flatArrayLen}, entry.Condition(), VariantArray{entry.Values()}};
+}
+
+constexpr size_t kSortedInValuesThreshold = 16;
+
 ComparationResult compareScalars(const ExprScalar& lhs, const ExprScalar& rhs) noexcept {
-	if (lhs.empty() || rhs.empty()) [[unlikely]] {
+	if (lhs.empty() || rhs.empty() || (lhs.kind == ExprScalar::Kind::Double && std::isnan(lhs.d)) ||
+		(rhs.kind == ExprScalar::Kind::Double && std::isnan(rhs.d))) [[unlikely]] {
 		return ComparationResult::NotComparable;
 	}
 	if (lhs.kind == ExprScalar::Kind::Int && rhs.kind == ExprScalar::Kind::Int) {
@@ -73,8 +145,8 @@ bool matchCondition(ComparationResult res, CondType cond) {
 
 ComparationResult compareVariants(const Variant& lhs, const Variant& rhs) {
 	return (rhs.IsNullValue() || lhs.IsNullValue())
-			   ? lhs.RelaxCompare<WithString::Yes, NotComparable::Return, kWhereCompareNullHandling>(rhs)
-			   : lhs.RelaxCompare<WithString::Yes, NotComparable::Throw, kWhereCompareNullHandling>(rhs);
+			   ? CompareForCondition<WithString::Yes, NotComparable::Return, kWhereCompareNullHandling>(lhs, rhs)
+			   : CompareForCondition<WithString::Yes, NotComparable::Throw, kWhereCompareNullHandling>(lhs, rhs);
 }
 
 ComparationResult compareScalarAndVariant(const ExprScalar& lhs, const Variant& rhs) {
@@ -100,7 +172,8 @@ bool satisfyScalarVsRange(const ExprScalar& left, CondType cond, const Range& ri
 		case CondSet:
 			return std::ranges::any_of(right, [&](const auto& rhs) { return compare(left, rhs) == ComparationResult::Eq; });
 		case CondAllSet:
-			return right.size() <= 1 && (right.empty() || compare(left, right.front()) == ComparationResult::Eq);
+			return !right.empty() &&
+				   std::ranges::all_of(right, [&](const auto& rhs) { return compare(left, rhs) == ComparationResult::Eq; });
 		case CondLt:
 		case CondLe:
 		case CondGt:
@@ -145,38 +218,67 @@ bool satisfyRangeVsScalar(const Range& left, CondType cond, const ExprScalar& ri
 }
 }  // namespace
 
-ArithmeticComparator::ArithmeticComparator(QueryArithmeticEntry&& entry, PayloadType pt, const NamespaceImpl& ns, const TagsMatcher& tm,
-										   std::optional<int64_t> nowNsec)
-	: entry_{std::move(entry)}, pt_{std::move(pt)}, ns_{&ns}, tm_{&tm} {
+ArithmeticComparator::ArithmeticComparator(QueryArithmeticEntry&& entry, PayloadType pt, const NamespaceImpl& ns,
+										   NamespaceMetadataView metadata, const TagsMatcher& tm, std::optional<int64_t> nowNsec)
+	: entry_{std::move(entry)}, pt_{std::move(pt)}, metadata_{metadata}, ns_{&ns}, tm_{&tm} {
+	const QueryFieldResolver fieldResolver{metadata_};
 	if (entry_.GetLeftKind() == QueryArithmeticEntry::LeftKind::Arithmetic) {
-		leftExprFieldBindings_ = resolveExpressionFields(entry_.LeftExpr(), pt_, ns);
+		leftExprFieldBindings_ = resolveExpressionFields(entry_.LeftExpr(), pt_, fieldResolver);
+		leftFlatArrayLenBinding_ = collectSideBindings(entry_.LeftExpr(), fieldResolver, functionFieldBindings_);
 	}
 	if (entry_.GetRightKind() == QueryArithmeticEntry::RightKind::Arithmetic) {
-		rightExprFieldBindings_ = resolveExpressionFields(entry_.RightExpr(), pt_, ns);
+		rightExprFieldBindings_ = resolveExpressionFields(entry_.RightExpr(), pt_, fieldResolver);
+		rightFlatArrayLenBinding_ = collectSideBindings(entry_.RightExpr(), fieldResolver, functionFieldBindings_);
 	}
 	if (entry_.UsesNow()) {
 		if (!nowNsec.has_value()) [[unlikely]] {
 			throw Error(errLogic, "now() snapshot is not provided for arithmetic condition '{}'", entry_.Dump());
 		}
-		auto& nowTimes = nowTimes_.emplace();
-		nowTimes[static_cast<size_t>(TimeUnit::sec)] = ConvertTime(*nowNsec, TimeUnit::nsec, TimeUnit::sec);
-		nowTimes[static_cast<size_t>(TimeUnit::msec)] = ConvertTime(*nowNsec, TimeUnit::nsec, TimeUnit::msec);
-		nowTimes[static_cast<size_t>(TimeUnit::usec)] = ConvertTime(*nowNsec, TimeUnit::nsec, TimeUnit::usec);
-		nowTimes[static_cast<size_t>(TimeUnit::nsec)] = *nowNsec;
+		nowTimes_ = MakeNowTimes(*nowNsec);
 	}
-	if (entry_.GetRightKind() == QueryArithmeticEntry::RightKind::Values) {
-		rightValueScalars_.reserve(entry_.Values().size());
-		const bool allScalar = std::ranges::all_of(entry_.Values(), [&](const Variant& value) {
-			auto scalar = ExprScalar::TryFromVariant(value);
-			if (scalar) {
-				rightValueScalars_.emplace_back(*scalar);
-			}
-			return scalar.has_value();
-		});
-		if (!allScalar) {
-			rightValueScalars_.clear();
-		}
+	if (entry_.GetLeftKind() == QueryArithmeticEntry::LeftKind::Arithmetic &&
+		entry_.GetRightKind() == QueryArithmeticEntry::RightKind::Values) {
+		numericValues_ = NumericValues::Prepare(entry_.Values(), entry_.Condition(), leftFlatArrayLenBinding_);
+	} else if (entry_.GetLeftKind() == QueryArithmeticEntry::LeftKind::Values &&
+			   entry_.GetRightKind() == QueryArithmeticEntry::RightKind::Arithmetic) {
+		numericValues_ =
+			NumericValues::Prepare(entry_.LeftValues(), InvertConditionWithScalarRhs(entry_.Condition()), rightFlatArrayLenBinding_);
 	}
+}
+
+ArithmeticComparator::ArithmeticComparator(const QueryFunctionEntry& entry, PayloadType pt, const NamespaceImpl& ns,
+										   NamespaceMetadataView metadata, const TagsMatcher& tm)
+	: entry_{makeFlatArrayLenEntry(entry)}, pt_{std::move(pt)}, metadata_{metadata}, ns_{&ns}, tm_{&tm} {
+	functionFieldBindings_.push_back(
+		{.function = static_cast<const ExprFunction*>(entry_.LeftExpr().Ast().Root()), .fields = entry.FieldData(0).Fields()});
+	leftFlatArrayLenBinding_ = 0;
+	numericValues_ = NumericValues::Prepare(entry_.Values(), entry_.Condition(), leftFlatArrayLenBinding_);
+}
+
+bool ArithmeticComparator::IsRowIndependent(const QueryArithmeticEntry& entry) noexcept {
+	const auto independentOfRow = [](const expressions::ArithmeticExpression& expr) noexcept {
+		return expr.Ast().FieldNames().empty() && expr.Ast().ReferencedFields().empty();
+	};
+	if (entry.GetLeftKind() != QueryArithmeticEntry::LeftKind::Arithmetic || !independentOfRow(entry.LeftExpr())) {
+		return false;
+	}
+	switch (entry.GetRightKind()) {
+		case QueryArithmeticEntry::RightKind::Values:
+			return true;
+		case QueryArithmeticEntry::RightKind::Arithmetic:
+			return independentOfRow(entry.RightExpr());
+		case QueryArithmeticEntry::RightKind::Field:
+			break;
+	}
+	return false;
+}
+
+bool ArithmeticComparator::EvaluateRowIndependent(QueryArithmeticEntry&& entry, const NamespaceImpl& ns, NamespaceMetadataView metadata,
+												  const TagsMatcher& tm, std::optional<int64_t> nowNsec) {
+	assertrx_dbg(IsRowIndependent(entry));
+	const ArithmeticComparator comparator{std::move(entry), metadata.GetPayloadType(), ns, metadata, tm, nowNsec};
+	const PayloadValue noRow;
+	return comparator.compare(ConstPayload{comparator.pt_, noRow});
 }
 
 std::string ArithmeticComparator::ConditionStr() const {
@@ -226,39 +328,96 @@ ExprScalar ArithmeticComparator::evalExpr(const expressions::ArithmeticExpressio
 	assertrx_throw(ns_);
 	assertrx_throw(tm_);
 	assertrx_throw(item.Value());
-	PayloadDataExtractor dataExtractor{*item.Value(), pt_, *ns_, *tm_};
+	PayloadDataExtractor dataExtractor{*item.Value(), pt_, metadata_, *tm_};
 	ExprEvalContext ctx{.ns = *ns_,
 						.functionInvoker = nullptr,
 						.ctx = nullptr,
 						.forField = {},
 						.whereMode = true,
 						.fieldBindings = fieldBindings,
+						.functionFieldBindings = functionFieldBindings_,
 						.updateIndexBindings = {},
 						.nowTimes = nowTimes_ ? &*nowTimes_ : nullptr,
 						.fieldScratch = exprScratch_,
-						.dataExtractor = dataExtractor};
+						.dataExtractor = dataExtractor,
+						.payloadData = item.Value()->IsFree() ? nullptr : item.Value()->Ptr()};
 	return expr.Ast().EvaluateScalar(ctx);
 }
 
-bool ArithmeticComparator::compare(ConstPayload item) const {
+ExprScalar ArithmeticComparator::evalLeft(const ConstPayload& item) const {
+	return leftFlatArrayLenBinding_
+			   ? ExprScalar::FromInt(functions::FlatArrayLen::Evaluate(item, functionFieldBindings_[*leftFlatArrayLenBinding_].fields))
+			   : evalExpr(entry_.LeftExpr(), item, leftExprFieldBindings_);
+}
+
+ExprScalar ArithmeticComparator::evalRight(const ConstPayload& item) const {
+	return rightFlatArrayLenBinding_
+			   ? ExprScalar::FromInt(functions::FlatArrayLen::Evaluate(item, functionFieldBindings_[*rightFlatArrayLenBinding_].fields))
+			   : evalExpr(entry_.RightExpr(), item, rightExprFieldBindings_);
+}
+
+std::optional<ArithmeticComparator::NumericValues> ArithmeticComparator::NumericValues::Prepare(const VariantArray& values, CondType cond,
+																								std::optional<size_t> flatArrayLenBinding) {
+	NumericValues result{.condition = cond, .flatArrayLenBinding = flatArrayLenBinding, .scalars = {}, .sortedInts = {}};
+	result.scalars.reserve(values.size());
+	for (const Variant& value : values) {
+		const auto scalar = ExprScalar::TryFromVariant(value);
+		if (!scalar) {
+			return std::nullopt;
+		}
+		result.scalars.emplace_back(*scalar);
+		result.allIntegers &= scalar->kind == ExprScalar::Kind::Int;
+	}
+	if (cond == CondSet && result.allIntegers && values.size() > kSortedInValuesThreshold) {
+		result.sortedInts.reserve(values.size());
+		for (const auto& scalar : result.scalars) {
+			result.sortedInts.push_back(scalar.i);
+		}
+		std::ranges::sort(result.sortedInts);
+		const auto duplicates = std::ranges::unique(result.sortedInts);
+		result.sortedInts.erase(duplicates.begin(), duplicates.end());
+	}
+	return result;
+}
+
+bool ArithmeticComparator::NumericValues::Compare(ExprScalar value) const {
+	if (value.empty()) {
+		return false;
+	}
+	if (allIntegers && value.kind == ExprScalar::Kind::Int) {
+		return CompareInt(value.i);
+	}
+	return satisfyScalarVsRange(value, condition, scalars, compareScalars);
+}
+
+bool ArithmeticComparator::compareOperands(const ConstPayload& item) const {
 	if (entry_.GetLeftKind() == QueryArithmeticEntry::LeftKind::Field) {
 		const auto& left = fieldValues(item, entry_.LeftField());
-		const auto right = evalExpr(entry_.RightExpr(), item, rightExprFieldBindings_);
+		const auto right = evalRight(item);
 		if (left.empty() || right.empty()) {
 			return false;
 		}
 		return satisfyRangeVsScalar(left, entry_.Condition(), right, compareVariantAndScalar);
 	}
+	if (entry_.GetLeftKind() == QueryArithmeticEntry::LeftKind::Values) {
+		switch (entry_.GetRightKind()) {
+			case QueryArithmeticEntry::RightKind::Values:
+				return QueryEntries::CheckIfSatisfyCondition(entry_.LeftValues(), entry_.Condition(), entry_.Values());
+			case QueryArithmeticEntry::RightKind::Field: {
+				const auto& right = fieldValues(item, entry_.RightField());
+				return !right.empty() && QueryEntries::CheckIfSatisfyCondition(entry_.LeftValues(), entry_.Condition(), right);
+			}
+			case QueryArithmeticEntry::RightKind::Arithmetic: {
+				const auto right = evalRight(item);
+				return !right.empty() && satisfyRangeVsScalar(entry_.LeftValues(), entry_.Condition(), right, compareVariantAndScalar);
+			}
+		}
+	}
 
-	const auto left = evalExpr(entry_.LeftExpr(), item, leftExprFieldBindings_);
+	const auto left = evalLeft(item);
 	switch (entry_.GetRightKind()) {
 		case QueryArithmeticEntry::RightKind::Values:
-			if (left.empty()) {
-				return false;
-			}
-			return rightValueScalars_.size() == entry_.Values().size()
-					   ? satisfyScalarVsRange(left, entry_.Condition(), rightValueScalars_, compareScalars)
-					   : satisfyScalarVsRange(left, entry_.Condition(), entry_.Values(), compareScalarAndVariant);
+			return !left.empty() && satisfyScalarVsRange(left, entry_.Condition(), entry_.Values(), compareScalarAndVariant);
 		case QueryArithmeticEntry::RightKind::Field: {
 			const auto& right = fieldValues(item, entry_.RightField());
 			if (left.empty() || right.empty()) {
@@ -267,7 +426,7 @@ bool ArithmeticComparator::compare(ConstPayload item) const {
 			return satisfyScalarVsRange(left, entry_.Condition(), right, compareScalarAndVariant);
 		}
 		case QueryArithmeticEntry::RightKind::Arithmetic: {
-			const auto right = evalExpr(entry_.RightExpr(), item, rightExprFieldBindings_);
+			const auto right = evalRight(item);
 			if (left.empty() || right.empty()) {
 				return false;
 			}

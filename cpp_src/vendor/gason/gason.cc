@@ -426,9 +426,18 @@ JsonNode JsonParser::Parse(std::span<char> str, size_t* length) & {
 	JsonNode val{{}, nullptr, {}};
 	const char* begin = str.data();
 	int status = jsonParse(str, &endp, &val.value, alloc_, *largeStrings_);
+	if (status == JSON_OK && !length) {
+		const char* end = str.data() + str.size();
+		while (endp < end && (isspace(*endp) || *endp == '\0')) {
+			++endp;
+		}
+		if (endp < end) {
+			status = JSON_UNEXPECTED_CHARACTER;
+		}
+	}
 	if (status != JSON_OK) {
 		size_t pos = endp - str.data();
-		throw Exception(std::string("Error parsing json: ") + jsonStrError(status) + ", pos " + std::to_string(pos));
+		throw ParseException(std::string("Error parsing json: ") + jsonStrError(status) + ", pos " + std::to_string(pos), JsonErrno(status));
 	}
 	if (length) {
 		*length = endp - begin;

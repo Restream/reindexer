@@ -5,6 +5,29 @@ namespace reindexer_tests {
 
 using reindexer::IndexOpts;
 
+TEST_F(ReindexerApi, ItemRejectsNullIndexedArrayElement) {
+	rt.OpenNamespace(default_namespace);
+	rt.AddIndex(default_namespace, {"id", "hash", "int", IndexOpts().PK()});
+	rt.AddIndex(default_namespace, {"arr", "hash", "int", IndexOpts().Array()});
+	constexpr std::string_view kOriginal = R"({"id":0,"arr":[1,2]})";
+	auto original = rt.NewItem(default_namespace);
+	ASSERT_TRUE(original.FromJSON(kOriginal).ok());
+	rt.Upsert(default_namespace, original);
+	for (const auto path : {"arr[0]", "arr[1]", "arr[*]"}) {
+		SCOPED_TRACE(path);
+		auto item = rt.NewItem(default_namespace);
+		ASSERT_TRUE(item.FromJSON(kOriginal).ok());
+		EXPECT_THROW((item[path] = reindexer::Variant{}), reindexer::Error);
+
+		QueryResults updated;
+		const auto err = rt.reindexer->ExecSQL("UPDATE " + default_namespace + " SET " + path + " = null", updated);
+		ASSERT_EQ(err.code(), errParams) << err.what();
+		auto stored = rt.Select(Query(default_namespace));
+		ASSERT_EQ(stored.Count(), 1u);
+		EXPECT_EQ(stored.begin().GetItem().GetJSON(), kOriginal);
+	}
+}
+
 TEST_F(ItemMoveSemanticsApi, MoveSemanticsOperator) {
 	prepareItems();
 	verifyAndUpsertItems();

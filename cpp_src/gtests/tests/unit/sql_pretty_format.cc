@@ -1,6 +1,11 @@
 #include <gtest/gtest.h>
+#include <stdexcept>
+#include <string>
 #include <string_view>
 #include "core/query/query_impl.h"
+#include "core/query/sql/sql_formatters.h"
+#include "tools/scope_guard.h"
+#include "tools/serilize/wrserializer.h"
 
 namespace reindexer_tests {
 
@@ -116,6 +121,52 @@ ORDER BY
 		query = reindexer::Query::FromSQL(testCase.prettySql);
 		EXPECT_EQ(Impl(query).GetSQL(QueryType::QuerySelect, reindexer::Pretty_True), testCase.prettySql);
 	}
+}
+
+TEST(Sql, FormatDuringStackUnwinding) {
+	constexpr std::string_view kQueries[]{
+		"SELECT * FROM ns",
+		"SELECT max(id) FROM ns WHERE id IN (1, 2)",
+		"SELECT * FROM ns WHERE (id IN (1, 2) OR n = 1) AND id = (SELECT id FROM ns2 WHERE n > 1 LIMIT 1)",
+		"SELECT * FROM ns WHERE id = 1 OR n = 2 AND n < 5",
+		"SELECT * FROM ns ORDER BY FIELD(id, 1, 2)",
+		"SELECT * FROM ns INNER JOIN (SELECT * FROM ns2 WHERE n IN (1, 2)) ON ns2.id = ns.id",
+		"SELECT * FROM ns MERGE (SELECT * FROM ns2 WHERE id = 5)",
+		"SELECT * FROM ns WHERE KNN(vec, [1, 2], k=1)",
+		"UPDATE ns SET arr = [1, 2] WHERE id IN (1, 2)",
+		"DELETE FROM ns WHERE (id = 1 OR id = 2) AND n = 1",
+	};
+
+	for (const auto sql : kQueries) {
+		const auto query = reindexer::Query::FromSQL(sql);
+		for (const auto pretty : {reindexer::Pretty_False, reindexer::Pretty_True}) {
+			const auto getSQL = [&query, pretty] { return Impl(query).GetSQL(Impl(query).Type(), pretty); };
+			std::string sqlDuringUnwinding;
+			EXPECT_THROW(
+				{
+					const auto guard = reindexer::MakeScopeGuard([&] { sqlDuringUnwinding = getSQL(); });
+					throw std::runtime_error("Unwind the stack");
+				},
+				std::runtime_error);
+			EXPECT_EQ(sqlDuringUnwinding, getSQL()) << sql;
+		}
+	}
+}
+
+TEST(Sql, PrettyFormatSerializerErrorDuringFirstCondition) {
+	constexpr size_t kMaxCapacity = 256;
+	constexpr bool kEncloseOr = false;
+	constexpr bool kNextIsOr = false;
+	reindexer::WrSerializer ser{reindexer::WrSerializer::GrowthPolicy{kMaxCapacity}};
+	ser.Write(std::string(ser.Cap(), 'x'));
+
+	EXPECT_THROW(
+		{
+			reindexer::PrettySqlFormatter formatter{ser};
+			auto conditions = formatter.StartConditions(kEncloseOr);
+			conditions.AddCondition(OpNot, kNextIsOr);
+		},
+		reindexer::Error);
 }
 
 }  // namespace reindexer_tests

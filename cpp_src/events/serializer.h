@@ -43,6 +43,7 @@ public:
 			default:;
 				// TODO: #1713
 				// Pack data somehow. Will be used in the later versions
+				// #config items may contain DSNs with credentials: they have to be masked for the users below DBAdmin, as in Select
 				// if (rec.data) {
 				// 	std::visit(overloaded{[&data, &tmpSlice](const cluster::ItemReplicationRecord& r) {
 				// 							  tmpSlice = r.cjson.Slice();

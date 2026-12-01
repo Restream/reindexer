@@ -1,5 +1,7 @@
 #include "queryresults.h"
 #include "core/namespace/indexes/index_names.h"
+#include "core/namespace/namespace_metadata_view.h"
+#include "core/namespace/namespaceimpl.h"
 #include "core/nsselecter/joins/item_context.h"
 #include "core/nsselecter/joins/items_processor.h"
 #include "core/nsselecter/joins/iterators.h"
@@ -771,8 +773,8 @@ QueryResults::ItemDataStorage<ItemRefCache>& QueryResults::QrMetaData<client::Qu
 
 class [[nodiscard]] SortExpressionComparator {
 public:
-	SortExpressionComparator(SortExpression&& se, const NamespaceImpl& ns)
-		: localExpression_{std::move(se)}, proxiedExpression_{localExpression_, ns} {}
+	SortExpressionComparator(SortExpression&& se, const PayloadType& pt)
+		: localExpression_{std::move(se)}, proxiedExpression_{localExpression_, pt} {}
 	ComparationResult Compare(const ItemRefVariant& litem, const ItemRefVariant& ritem, const PayloadType& lpt, const PayloadType& rpt,
 							  TagsMatcher& ltm, TagsMatcher& rtm, bool lLocal, bool rLocal, int lShardId, int rShardId) const {
 		assertrx_throw(litem.AsVariant().index() == ritem.AsVariant().index());
@@ -812,14 +814,14 @@ class [[nodiscard]] FieldComparator {
 	};
 
 public:
-	FieldComparator(std::string fName, int idx, const NamespaceImpl& ns, const VariantArray& forcedValues)
+	FieldComparator(std::string fName, int idx, const NamespaceMetadataView& metadata, const VariantArray& forcedValues)
 		: fieldName_{std::move(fName)}, fieldIdx_{idx} {
 		if (fieldIdx_ != IndexValueType::SetByJsonPath) {
-			const auto& jsonPaths = ns.payloadType().Field(fieldIdx_).JsonPaths();
+			const auto& jsonPaths = metadata.GetPayloadType().Field(fieldIdx_).JsonPaths();
 			assertrx(jsonPaths.size() == 1);
 			fieldName_ = jsonPaths[0];
-			collateOpts_ = ns.indexes()[fieldIdx_]->Opts().collateOpts_;
-			if (ns.indexes()[fieldIdx_]->Opts().IsSparse()) {
+			collateOpts_ = metadata.GetIndexCollateOpts(fieldIdx_);
+			if (metadata.IsSparseIndex(fieldIdx_)) {
 				fieldIdx_ = IndexValueType::SetByJsonPath;
 			}
 		}
@@ -885,17 +887,18 @@ class [[nodiscard]] QueryResults::CompositeFieldForceComparator {
 	};
 
 public:
-	CompositeFieldForceComparator(int index, const VariantArray& forcedSortOrder, const NamespaceImpl& ns) {
-		fields_.reserve(ns.indexes()[index]->Fields().size());
-		const FieldsSet& fields = ns.indexes()[index]->Fields();
+	CompositeFieldForceComparator(int index, const VariantArray& forcedSortOrder, const NamespaceMetadataView& metadata) {
+		const FieldsSet& fields = metadata.GetIndexFields(index);
+		fields_.reserve(fields.size());
 		size_t jsonPathsIndex = 0;
 		for (size_t j = 0, s = fields.size(); j < s; ++j) {
 			const auto f = fields[j];
 			if (f == IndexValueType::SetByJsonPath) {
 				fields_.emplace_back(ValuesByField{fields.getJsonPath(jsonPathsIndex++), f, {}});
 			} else {
-				assertrx(f < ns.indexes().firstCompositePos());
-				fields_.emplace_back(ValuesByField{ns.indexes()[f]->Name(), f, {}});
+				assertrx(f < metadata.GetCompositeIndexesRange().begin);
+				const auto field = metadata.GetIndexMetadata(f);
+				fields_.emplace_back(ValuesByField{field.Name(), f, {}});
 			}
 		}
 		assertrx(fields_.size() > 1);
@@ -1031,49 +1034,50 @@ private:
 
 class [[nodiscard]] QueryResults::Comparator {
 public:
-	Comparator(QueryResults& qr, ConstQueryImpl q, const NamespaceImpl& ns) : qr_{qr} {
+	Comparator(QueryResults& qr, ConstQueryImpl q, const NamespaceMetadataView& metadata) : qr_{qr} {
 		assertrx(q.GetSortingEntries().size() > 0);
 		comparators_.reserve(q.GetSortingEntries().size());
 		for (size_t i = 0; i < q.GetSortingEntries().size(); ++i) {
 			const auto& se = q.GetSortingEntries()[i];
 			auto expr = SortExpression::Parse<joins::ItemsProcessor>(se.expression, {});
 			if (expr.ByField()) {
-				int index = IndexValueType::SetByJsonPath;
+				int index = metadata.TryGetIndexPosByName(se.expression).value_or(IndexValueType::SetByJsonPath);
 				std::string field;
-				if (ns.tryGetIndexByName(se.expression, index) && index < ns.indexes().firstCompositePos() &&
-					ns.indexes()[index]->Opts().IsSparse()) {
-					const auto& fields = ns.indexes()[index]->Fields();
+				if (index != IndexValueType::SetByJsonPath && index < metadata.GetCompositeIndexesRange().begin &&
+					metadata.IsSparseIndex(index)) {
+					const auto& fields = metadata.GetIndexFields(index);
 					assertrx(fields.getJsonPathsLength() == 1);
 					field = fields.getJsonPath(0);
 					index = IndexValueType::SetByJsonPath;
 				} else {
 					field = se.expression;
 				}
-				if (index == IndexValueType::SetByJsonPath || index < ns.indexes().firstCompositePos()) {
+				if (index == IndexValueType::SetByJsonPath || index < metadata.GetCompositeIndexesRange().begin) {
 					if (i == 0 && !q.ForcedSortOrder().empty()) {
-						comparators_.emplace_back(FieldComparator{std::move(field), index, ns, q.ForcedSortOrder()}, se.desc);
+						comparators_.emplace_back(FieldComparator{std::move(field), index, metadata, q.ForcedSortOrder()}, se.desc);
 					} else {
-						comparators_.emplace_back(FieldComparator{std::move(field), index, ns, {}}, se.desc);
+						comparators_.emplace_back(FieldComparator{std::move(field), index, metadata, {}}, se.desc);
 					}
 				} else {
 					if (i == 0 && !q.ForcedSortOrder().empty()) {
-						comparators_.emplace_back(CompositeFieldForceComparator{index, q.ForcedSortOrder(), ns}, se.desc);
+						comparators_.emplace_back(CompositeFieldForceComparator{index, q.ForcedSortOrder(), metadata}, se.desc);
 					}
-					const auto& fields = ns.indexes()[index]->Fields();
+					const auto& fields = metadata.GetIndexFields(index);
 					size_t jsonPathsIndex = 0;
 					for (size_t j = 0, s = fields.size(); j < s; ++j) {
 						const auto f = fields[j];
 						if (f == IndexValueType::SetByJsonPath) {
-							comparators_.emplace_back(FieldComparator{fields.getJsonPath(jsonPathsIndex++), f, ns, {}}, se.desc);
+							comparators_.emplace_back(FieldComparator{fields.getJsonPath(jsonPathsIndex++), f, metadata, {}}, se.desc);
 						} else {
-							assertrx(f < ns.indexes().firstCompositePos());
-							comparators_.emplace_back(FieldComparator{ns.indexes()[f]->Name(), f, ns, {}}, se.desc);
+							assertrx(f < metadata.GetCompositeIndexesRange().begin);
+							const auto fieldMetadata = metadata.GetIndexMetadata(f);
+							comparators_.emplace_back(FieldComparator{fieldMetadata.Name(), f, metadata, {}}, se.desc);
 						}
 					}
 				}
 			} else {
-				expr.PrepareIndexes(ns);
-				comparators_.emplace_back(SortExpressionComparator{std::move(expr), ns}, se.desc);
+				expr.PrepareIndexes(metadata);
+				comparators_.emplace_back(SortExpressionComparator{std::move(expr), metadata.GetPayloadType()}, se.desc);
 			}
 		}
 	}
@@ -1144,7 +1148,7 @@ void QueryResults::SetOrdering(const Query& query, const NamespaceImpl& ns, cons
 	assertrx(!orderedQrs_);
 	if (!q.GetSortingEntries().empty()) {
 		auto lock = ns.rLock(ctx);
-		Comparator comparator{*this, q, ns};
+		Comparator comparator{*this, q, ns.metadataView()};
 		lock.unlock();
 		orderedQrs_ = std::make_unique<std::set<int, Comparator>>(std::move(comparator));
 		limit = q.Limit();

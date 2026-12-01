@@ -611,8 +611,8 @@ TEST_F(EmbeddingAbi, BatchOfSeveralInputs) {
 		EXPECT_EQ(slice, single) << "vector " << i << " of the batch differs from the same text encoded alone";
 	}
 	// Different texts must not collapse onto the same vector.
-	EXPECT_NE(std::vector<float>(out.begin(), out.begin() + kFixtureDimension),
-			  std::vector<float>(out.begin() + kFixtureDimension, out.begin() + 2 * kFixtureDimension));
+	const auto second = out.begin() + kFixtureDimension;
+	EXPECT_NE(std::vector<float>(out.begin(), second), std::vector<float>(second, second + kFixtureDimension));
 }
 
 TEST_F(EmbeddingAbi, WrongDimensionIsObservable) {

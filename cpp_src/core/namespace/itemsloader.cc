@@ -2,6 +2,7 @@
 #include "core/id_type.h"
 #include "core/index/float_vector/float_vector_index.h"
 #include "core/keyvalue/float_vector.h"
+#include "core/payload/payloadiface.h"
 #include "core/storage/storage_prefixes.h"
 #include "tools/logger.h"
 #include "tools/unaligned.h"
@@ -56,10 +57,7 @@ void ItemsLoader::prepareANNData() {
 	if (pkIdx && !annIndexes.empty()) {
 		annCacheReader_ = std::make_unique<ann_storage_cache::Reader>(
 			ns_.name_, std::chrono::nanoseconds(ns_.lastUpdateTimeNano()), pkField, ns_.storage_,
-			[this](std::string_view name) noexcept {
-				int pos = -1;
-				return ns_.tryGetIndexByName(name, pos) ? pos : -1;
-			},
+			[this](std::string_view name) noexcept { return ns_.tryGetIndexByName(name).value_or(-1); },
 			[this](size_t field) { return ns_.getIndexDefinition(field); });
 	}
 }
@@ -133,6 +131,7 @@ void ItemsLoader::reading() {
 				lck.unlock();
 				continue;
 			}
+			item.verdicts.emplace(ns_.indexes(), item.impl.GetConstPayload());
 			item.impl.Value().SetLSN(l);
 			// Preallocate payload here, because reading|parsing thread is faster than index insertion thread
 			item.preallocPl = PayloadValue(item.impl.GetConstPayload().RealSize());
@@ -229,7 +228,7 @@ void ItemsLoader::insertion() {
 				Payload pl(ns_.payloadType(), plData);
 				Payload plNew(items[i].impl.GetPayload());
 				// Index [0] must be inserted after all other simple indexes
-				doInsertField(ns_.indexes(), 0, rowId, pl, plNew, krefs, skrefs, dummyMtx, annCacheReader_.get());
+				doInsertField(ns_.indexes(), 0, rowId, MatchesCondition_True, pl, plNew, krefs, skrefs, dummyMtx, annCacheReader_.get());
 			}
 
 			if (compositeIndexesSize) {
@@ -364,8 +363,9 @@ void ItemsLoader::clearIndexCache() {
 }
 
 template <typename MutexT>
-void ItemsLoader::doInsertField(const NamespaceImpl::IndexesStorage& indexes, unsigned field, IdType id, Payload& pl, Payload& plNew,
-								VariantArray& krefs, VariantArray& skrefs, MutexT& mtx, const ann_storage_cache::Reader* annCache) {
+void ItemsLoader::doInsertField(const NamespaceImpl::IndexesStorage& indexes, unsigned field, IdType id, MatchesCondition matches,
+								Payload& pl, Payload& plNew, VariantArray& krefs, VariantArray& skrefs, MutexT& mtx,
+								const ann_storage_cache::Reader* annCache) {
 	Index& index = *indexes[field];
 	const IsSparse isIndexSparse = index.Opts().IsSparse();
 	if (isIndexSparse) {
@@ -388,7 +388,7 @@ void ItemsLoader::doInsertField(const NamespaceImpl::IndexesStorage& indexes, un
 	if (!annCache || !annCache->HasCacheFor(field)) {
 		// Put value to index
 		bool needClearCache{false};
-		index.Upsert(krefs, skrefs, id, needClearCache);
+		index.Upsert(krefs, skrefs, id, matches, needClearCache);
 	} else {
 		// Just make vector view's copy
 		krefs = std::move(skrefs);
@@ -488,13 +488,17 @@ void IndexInserters::insertionLoop(unsigned threadId) noexcept {
 			const unsigned startId = shared_.startId;
 			const unsigned threadsCnt = threads_.size();
 			assertrx(shared_.newItems.size() == shared_.nsItems.size());
+			// The reader initializes verdicts before publishing items to the insertion threads.
 			if (shared_.composite) {
 				for (unsigned i = 0; i < shared_.newItems.size(); ++i) {
 					const auto id = startId + i;
 					const auto& plData = shared_.nsItems[i];
+					assertrx_dbg(shared_.newItems[i].verdicts.has_value());
+					// NOLINTNEXTLINE(bugprone-unchecked-optional-access)
+					const auto& verdicts = *shared_.newItems[i].verdicts;
 					for (unsigned field = firstCompositeIndex + threadId - kTIDOffset; field < totalIndexes; field += threadsCnt) {
 						bool needClearCache{false};
-						std::ignore = indexes_[field]->Upsert(Variant{plData}, IdType::FromNumber(id), needClearCache);
+						std::ignore = indexes_[field]->Upsert(Variant{plData}, IdType::FromNumber(id), verdicts[field], needClearCache);
 					}
 				}
 			} else {
@@ -505,8 +509,11 @@ void IndexInserters::insertionLoop(unsigned threadId) noexcept {
 						auto& plData = shared_.nsItems[i];
 						Payload pl(pt_, plData);
 						Payload plNew = item.GetPayload();
+						assertrx_dbg(shared_.newItems[i].verdicts.has_value());
+						// NOLINTNEXTLINE(bugprone-unchecked-optional-access)
+						const auto& verdicts = *shared_.newItems[i].verdicts;
 						for (unsigned field = threadId - kTIDOffset + 1; field < firstCompositeIndex; field += threadsCnt) {
-							ItemsLoader::doInsertField(indexes_, field, IdType::FromNumber(id), pl, plNew, krefs, skrefs,
+							ItemsLoader::doInsertField(indexes_, field, IdType::FromNumber(id), verdicts[field], pl, plNew, krefs, skrefs,
 													   plArrayMtxs_[id % plArrayMtxs_.size()], annCache_);
 						}
 					}
@@ -518,9 +525,12 @@ void IndexInserters::insertionLoop(unsigned threadId) noexcept {
 						auto& plData = shared_.nsItems[i];
 						Payload pl(pt_, plData);
 						Payload plNew = item.GetPayload();
+						assertrx_dbg(shared_.newItems[i].verdicts.has_value());
+						// NOLINTNEXTLINE(bugprone-unchecked-optional-access)
+						const auto& verdicts = *shared_.newItems[i].verdicts;
 						for (unsigned field = threadId - kTIDOffset + 1; field < firstCompositeIndex; field += threadsCnt) {
-							ItemsLoader::doInsertField(indexes_, field, IdType::FromNumber(id), pl, plNew, krefs, skrefs, dummyMtx,
-													   annCache_);
+							ItemsLoader::doInsertField(indexes_, field, IdType::FromNumber(id), verdicts[field], pl, plNew, krefs, skrefs,
+													   dummyMtx, annCache_);
 						}
 					}
 				}

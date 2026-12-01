@@ -161,7 +161,7 @@ FAISS_PRAGMA_IMPRECISE_FUNCTION_END
 #pragma GCC diagnostic ignored "-Wuninitialized"
 #endif
 RX_AVX512_TARGET_ATTR static float InnerProductAVX512(const uint8_t* pVect1, const uint8_t* pVect2, size_t qty) noexcept {
-	size_t simdEnd = qty & ~63;
+	size_t simdEnd = qty & ~size_t(63);
 	__m512i sum = _mm512_setzero_si512();
 
 	for (size_t i = 0; i < simdEnd; i += 64) {
@@ -197,7 +197,7 @@ RX_AVX512_TARGET_ATTR static float InnerProductAVX512(const uint8_t* pVect1, con
 #endif
 
 RX_AVX_TARGET_ATTR static float InnerProductAVX(const uint8_t* pVect1, const uint8_t* pVect2, size_t qty) noexcept {
-	size_t simdEnd = qty & ~15;
+	size_t simdEnd = qty & ~size_t(15);
 	__m128i sum = _mm_setzero_si128();
 
 	for (size_t i = 0; i < simdEnd; i += 16) {

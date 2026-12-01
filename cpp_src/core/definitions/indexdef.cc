@@ -1,4 +1,7 @@
 #include "core/definitions/indexdef.h"
+
+#include <algorithm>
+#include <cctype>
 #include "core/cjson/jsonbuilder.h"
 #include "core/type_consts_helpers.h"
 #include "tools/errors.h"
@@ -155,18 +158,24 @@ bool IndexDef::isSortable() const noexcept {
 }
 
 IndexDef::IndexDef(std::string name, reindexer::JsonPaths jsonPaths, std::string indexType, std::string fieldType, IndexOpts opts,
-				   int64_t expireAfter)
+				   int64_t expireAfter, std::string indexingCondition)
 	: name_(std::move(name)),
 	  jsonPaths_(std::move(jsonPaths)),
 	  indexType_(std::move(indexType)),
 	  fieldType_(std::move(fieldType)),
 	  opts_(std::move(opts)),
-	  expireAfter_(expireAfter) {
+	  expireAfter_(expireAfter),
+	  indexingCondition_(std::move(indexingCondition)) {
 	Validate();
 }
 
-IndexDef::IndexDef(std::string name, reindexer::JsonPaths jsonPaths, ::IndexType indexType, IndexOpts opts, int64_t expireAfter)
-	: name_(std::move(name)), jsonPaths_(std::move(jsonPaths)), opts_(std::move(opts)), expireAfter_(expireAfter) {
+IndexDef::IndexDef(std::string name, reindexer::JsonPaths jsonPaths, ::IndexType indexType, IndexOpts opts, int64_t expireAfter,
+				   std::string indexingCondition)
+	: name_(std::move(name)),
+	  jsonPaths_(std::move(jsonPaths)),
+	  opts_(std::move(opts)),
+	  expireAfter_(expireAfter),
+	  indexingCondition_(std::move(indexingCondition)) {
 	initFromIndexType(indexType);
 	Validate();
 }
@@ -222,6 +231,7 @@ IndexDef::DiffResult IndexDef::Compare(const IndexDef& o) const noexcept {
 		.Set<Diff::IndexType>(lit == rit)
 		.Set<Diff::FieldType>(fieldType_ == o.fieldType_)
 		.Set<Diff::ExpireAfter>(expireAfter_ == o.expireAfter_)
+		.Set<Diff::IndexingCondition>(indexingCondition_ == o.indexingCondition_)
 		.Set(opts_.Compare(o.opts_));
 }
 
@@ -233,6 +243,7 @@ bool IndexDef::IsBasicCompatibility(const DiffResult& diff) noexcept {
 		IndexDef::Diff::FieldType,
 		IndexDef::Diff::JsonPaths,
 		IndexDef::Diff::ExpireAfter,
+		IndexDef::Diff::IndexingCondition,
 
 		IndexOpts::OptsDiff::kIndexOptPK,
 		IndexOpts::OptsDiff::kIndexOptSparse,
@@ -244,6 +255,14 @@ bool IndexDef::IsBasicCompatibility(const DiffResult& diff) noexcept {
 		FloatVectorIndexOpts::Diff::Base
 	);
 	// clang-format on
+}
+
+bool IndexDef::IsAddIndexCompatible(const IndexDef& existing) const noexcept {
+	auto diff = Compare(existing);
+	if (indexingCondition_.empty()) {
+		diff.Skip(Diff::IndexingCondition);
+	}
+	return IsBasicCompatibility(diff);
 }
 
 ::IndexType IndexDef::DetermineIndexType(std::string_view indexName, std::string_view indexType, std::string_view fieldType) {
@@ -307,6 +326,16 @@ IndexDef IndexDef::FromJSON(const gason::JsonNode& root) {
 	auto fieldType = root["field_type"sv].As<std::string>();
 	auto indexType = root["index_type"sv].As<std::string>();
 	auto expireAfter = root["expire_after"sv].As<int64_t>();
+	std::string indexingCondition;
+	if (const auto& node = root["indexing_condition"sv]; !node.isEmpty() && !node.isNull()) {
+		if (node.value.getTag() != gason::JsonTag::STRING) {
+			throw Error(errParams, "indexing_condition must be a string");
+		}
+		indexingCondition = node.As<std::string>();
+		if (std::all_of(indexingCondition.begin(), indexingCondition.end(), [](unsigned char ch) { return std::isspace(ch); })) {
+			throw Error(errParams, "indexing_condition must not be empty");
+		}
+	}
 	const auto indexTypeEnum = DetermineIndexType(name, indexType, fieldType);
 	IndexOpts opts = IndexOpts()
 						 .PK(root["is_pk"sv].As<bool>())
@@ -356,7 +385,8 @@ IndexDef IndexDef::FromJSON(const gason::JsonNode& root) {
 			opts.collateOpts_ = CollateOpts(root["sort_order_letters"sv].As<std::string>());
 		}
 	}
-	return {std::move(name), std::move(jsonPaths), std::move(indexType), std::move(fieldType), std::move(opts), expireAfter};
+	return IndexDef{std::move(name), std::move(jsonPaths), std::move(indexType),		std::move(fieldType),
+					std::move(opts), expireAfter,		   std::move(indexingCondition)};
 }
 
 void IndexDef::GetJSON(WrSerializer& ser, ExtraIndexDescription withExtras) const {
@@ -395,6 +425,9 @@ void IndexDef::GetJSON(WrSerializer& ser, ExtraIndexDescription withExtras) cons
 	builder.Put("collate_mode"sv, kAvailableCollates.at(opts_.GetCollateMode()));
 	builder.Put("sort_order_letters"sv, opts_.collateOpts_.sortOrderTable.GetSortOrderCharacters());
 	builder.Put("expire_after"sv, expireAfter_);
+	if (!indexingCondition_.empty()) {
+		builder.Put("indexing_condition"sv, indexingCondition_);
+	}
 
 	if (opts_.IsFloatVector()) {
 		auto config = builder.Object("config"sv);

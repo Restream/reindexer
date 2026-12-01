@@ -1,7 +1,10 @@
 #pragma once
 
+#include <memory>
+#include <span>
 #include <string>
 #include <vector>
+#include "core/definitions/collateopts.h"
 #include "core/enums.h"
 #include "core/expressiontree.h"
 #include "core/function/function.h"
@@ -24,10 +27,6 @@ namespace builders {
 class JsonBuilder;
 }  // namespace builders
 using builders::JsonBuilder;
-
-template <typename T>
-class PayloadIface;
-using ConstPayload = PayloadIface<const PayloadValue>;
 
 struct [[nodiscard]] JoinQueryEntry {
 	explicit JoinQueryEntry(size_t joinIdx) noexcept : joinIndex{joinIdx} {}
@@ -295,13 +294,19 @@ public:
 
 	template <concepts::Function Function, concepts::ConvertibleToVariantArray Values>
 	QueryFunctionEntry(Function&& function, CondType condition, Values&& values)
-		: FunctionEntry(std::forward<Function>(function), condition), values_(std::forward<Values>(values)) {}
+		: FunctionEntry(std::forward<Function>(function), condition), values_(std::forward<Values>(values)) {
+		verifyValues(condition, values_);
+	}
 	template <concepts::ConvertibleToVariantArray Values>
 	QueryFunctionEntry(functions::FunctionVariant&& function, CondType condition, Values&& values)
-		: FunctionEntry(std::move(function), condition), values_(std::forward<Values>(values)) {}
+		: FunctionEntry(std::move(function), condition), values_(std::forward<Values>(values)) {
+		verifyValues(condition, values_);
+	}
 	template <concepts::ConvertibleToVariantArray Values>
 	QueryFunctionEntry(const functions::FunctionVariant& function, CondType condition, Values&& values)
-		: FunctionEntry(function, condition), values_(std::forward<Values>(values)) {}
+		: FunctionEntry(function, condition), values_(std::forward<Values>(values)) {
+		verifyValues(condition, values_);
+	}
 	template <concepts::ConvertibleToString Str, concepts::Function Function>
 	QueryFunctionEntry(Str&& comparisonField, CondType cond, Function&& function)
 		: FunctionEntry(std::forward<Str>(comparisonField), cond, std::forward<Function>(function)) {}
@@ -323,13 +328,15 @@ public:
 	std::string DumpBrief() const;
 
 private:
+	static void verifyValues(CondType, const VariantArray&);
+
 	VariantArray values_;
 };
 
 /// WHERE condition with at least one arithmetic operand (fields, constants, +*-/, (), flat_array_len, now).
 class [[nodiscard]] QueryArithmeticEntry {
 public:
-	enum class [[nodiscard]] LeftKind : uint8_t { Field, Arithmetic };
+	enum class [[nodiscard]] LeftKind : uint8_t { Field, Arithmetic, Values };
 	enum class [[nodiscard]] RightKind : uint8_t { Values, Field, Arithmetic };
 
 	QueryArithmeticEntry(expressions::ArithmeticExpression&& left, CondType cond, VariantArray&& values)
@@ -376,10 +383,45 @@ public:
 		checkCondition(cond);
 	}
 
+	QueryArithmeticEntry(VariantArray&& left, CondType cond, VariantArray&& values)
+		: leftKind_{LeftKind::Values},
+		  rightKind_{RightKind::Values},
+		  leftField_{""},
+		  rightField_{""},
+		  leftValues_{std::move(left)},
+		  condition_{cond},
+		  values_{std::move(values)} {
+		checkCondition(cond);
+	}
+
+	template <concepts::ConvertibleToString Str>
+	QueryArithmeticEntry(VariantArray&& left, CondType cond, Str&& field)
+		: leftKind_{LeftKind::Values},
+		  rightKind_{RightKind::Field},
+		  leftField_{""},
+		  rightField_{std::forward<Str>(field)},
+		  leftValues_{std::move(left)},
+		  condition_{cond} {
+		checkCondition(cond);
+	}
+
+	QueryArithmeticEntry(VariantArray&& left, CondType cond, expressions::ArithmeticExpression&& right)
+		: leftKind_{LeftKind::Values},
+		  rightKind_{RightKind::Arithmetic},
+		  leftField_{""},
+		  rightField_{""},
+		  leftValues_{std::move(left)},
+		  rightExpr_{std::move(right)},
+		  condition_{cond} {
+		checkCondition(cond);
+	}
+
 	bool operator==(const QueryArithmeticEntry& other) const noexcept {
 		return leftKind_ == other.leftKind_ && rightKind_ == other.rightKind_ && condition_ == other.condition_ &&
 			   leftField_ == other.leftField_ && rightField_ == other.rightField_ && leftExpr_ == other.leftExpr_ &&
 			   rightExpr_ == other.rightExpr_ &&
+			   leftValues_.RelaxCompare<WithString::Yes, NotComparable::Return, kDefaultNullsHandling>(other.leftValues_) ==
+				   ComparationResult::Eq &&
 			   values_.RelaxCompare<WithString::Yes, NotComparable::Return, kDefaultNullsHandling>(other.values_) == ComparationResult::Eq;
 	}
 
@@ -397,6 +439,7 @@ public:
 	const expressions::ArithmeticExpression& RightExpr() const& noexcept { return rightExpr_; }
 	expressions::ArithmeticExpression& RightExpr() & noexcept { return rightExpr_; }
 
+	const VariantArray& LeftValues() const& noexcept { return leftValues_; }
 	const VariantArray& Values() const& noexcept { return values_; }
 
 	bool UsesNow() const noexcept {
@@ -409,6 +452,7 @@ public:
 	auto RightField() const&& = delete;
 	auto LeftExpr() const&& = delete;
 	auto RightExpr() const&& = delete;
+	auto LeftValues() const&& = delete;
 	auto Values() const&& = delete;
 
 private:
@@ -418,6 +462,7 @@ private:
 	RightKind rightKind_{RightKind::Values};
 	QueryField leftField_;
 	QueryField rightField_;
+	VariantArray leftValues_;
 	expressions::ArithmeticExpression leftExpr_;
 	expressions::ArithmeticExpression rightExpr_;
 	CondType condition_{CondAny};
@@ -455,17 +500,50 @@ public:
 	}
 
 	bool operator==(const SubQueryFunctionEntry& other) const {
-		return FunctionEntry::operator==(other) && queryIndex_ == other.queryIndex_;
+		return FunctionEntry::operator==(other) && subqueryType_ == other.subqueryType_ && queryIndex_ == other.queryIndex_;
 	}
 
 	size_t QueryIndex() const noexcept { return queryIndex_; }
 	SubQueryType GetSubqueryType() const noexcept { return subqueryType_; }
+	void ValidateSubqueryValues(const VariantArray& values) const;
 	std::string Dump(const std::vector<Query>& subQueries) const;
 
 private:
 	void verify() const;
 
-	// index of Query in Query::subQueries_
+	size_t queryIndex_{std::numeric_limits<size_t>::max()};
+	SubQueryType subqueryType_;
+};
+
+class [[nodiscard]] SubQueryArithmeticEntry {
+public:
+	enum [[nodiscard]] SubQueryType { Left, Right };
+
+	SubQueryArithmeticEntry(expressions::ArithmeticExpression&& expression, CondType condition, size_t queryIndex)
+		: expression_{std::move(expression)}, condition_{condition}, queryIndex_{queryIndex}, subqueryType_{Right} {
+		VerifyCondition(condition_, subqueryType_);
+	}
+	SubQueryArithmeticEntry(size_t queryIndex, CondType condition, expressions::ArithmeticExpression&& expression)
+		: expression_{std::move(expression)}, condition_{condition}, queryIndex_{queryIndex}, subqueryType_{Left} {
+		VerifyCondition(condition_, subqueryType_);
+	}
+
+	bool operator==(const SubQueryArithmeticEntry& other) const noexcept = default;
+
+	SubQueryType GetSubqueryType() const noexcept { return subqueryType_; }
+	CondType Condition() const noexcept { return condition_; }
+	size_t QueryIndex() const noexcept { return queryIndex_; }
+	const expressions::ArithmeticExpression& Expression() const& noexcept { return expression_; }
+	static void VerifyCondition(CondType, SubQueryType);
+	QueryArithmeticEntry ApplySubqueryValues(VariantArray&& values) const;
+	bool UsesNow() const noexcept { return expression_.UsesNow(); }
+	std::string Dump(const std::vector<Query>& subQueries) const;
+
+	auto Expression() const&& = delete;
+
+private:
+	expressions::ArithmeticExpression expression_;
+	CondType condition_{CondAny};
 	size_t queryIndex_{std::numeric_limits<size_t>::max()};
 	SubQueryType subqueryType_;
 };
@@ -536,14 +614,23 @@ struct [[nodiscard]] QueryEntriesBracket : public Bracket {
 
 class [[nodiscard]] SubQueryEntry {
 public:
-	SubQueryEntry(CondType cond, size_t qIdx, VariantArray&& values) : condition_{cond}, queryIndex_{qIdx}, values_{std::move(values)} {
-		VerifyQueryEntryValues(condition_, values_);
+	enum [[nodiscard]] SubQueryType { Left, Right };
+
+	SubQueryEntry(CondType cond, size_t qIdx, VariantArray&& values)
+		: condition_{cond}, queryIndex_{qIdx}, values_{std::move(values)}, subqueryType_{Left} {
+		verify();
+	}
+	SubQueryEntry(VariantArray&& values, CondType cond, size_t qIdx)
+		: condition_{cond}, queryIndex_{qIdx}, values_{std::move(values)}, subqueryType_{Right} {
+		verify();
 	}
 	CondType Condition() const noexcept { return condition_; }
 	size_t QueryIndex() const noexcept { return queryIndex_; }
+	SubQueryType GetSubqueryType() const noexcept { return subqueryType_; }
 	const VariantArray& Values() const& noexcept { return values_; }
+	bool ApplySubqueryValues(const VariantArray& subqueryValues) const;
 	bool operator==(const SubQueryEntry& other) const noexcept {
-		return condition_ == other.condition_ && queryIndex_ == other.queryIndex_ &&
+		return subqueryType_ == other.subqueryType_ && condition_ == other.condition_ && queryIndex_ == other.queryIndex_ &&
 			   values_.RelaxCompare<WithString::Yes, NotComparable::Return, kDefaultNullsHandling>(other.values_) == ComparationResult::Eq;
 	}
 	std::string Dump(const std::vector<Query>& subQueries) const;
@@ -551,22 +638,34 @@ public:
 	auto Values() const&& = delete;
 
 private:
+	void verify() const;
+
 	CondType condition_{CondAny};
 	// index of Query in Query::subQueries_
 	size_t queryIndex_{std::numeric_limits<size_t>::max()};
 	VariantArray values_;
+	SubQueryType subqueryType_;
 };
 
 class [[nodiscard]] SubQueryFieldEntry {
 public:
+	enum [[nodiscard]] SubQueryType { Left, Right };
+
 	template <concepts::ConvertibleToString Str>
-	SubQueryFieldEntry(Str&& field, CondType cond, size_t qIdx) : field_{std::forward<Str>(field)}, condition_{cond}, queryIndex_{qIdx} {
+	SubQueryFieldEntry(Str&& field, CondType cond, size_t qIdx)
+		: field_{std::forward<Str>(field)}, condition_{cond}, queryIndex_{qIdx}, subqueryType_{Right} {
+		verify();
+	}
+	template <concepts::ConvertibleToString Str>
+	SubQueryFieldEntry(size_t qIdx, CondType cond, Str&& field)
+		: field_{std::forward<Str>(field)}, condition_{cond}, queryIndex_{qIdx}, subqueryType_{Left} {
 		verify();
 	}
 	const std::string& FieldName() const& noexcept { return field_; }
 	std::string&& FieldName() && noexcept { return std::move(field_); }
 	CondType Condition() const noexcept { return condition_; }
 	size_t QueryIndex() const noexcept { return queryIndex_; }
+	SubQueryType GetSubqueryType() const noexcept { return subqueryType_; }
 	bool operator==(const SubQueryFieldEntry& other) const noexcept = default;
 	std::string Dump(const std::vector<Query>& subQueries) const;
 
@@ -579,6 +678,7 @@ private:
 	CondType condition_{CondAny};
 	// index of Query in Query::subQueries_
 	size_t queryIndex_{std::numeric_limits<size_t>::max()};
+	SubQueryType subqueryType_;
 };
 
 class [[nodiscard]] MultiDistinctQueryEntry {
@@ -605,22 +705,30 @@ public:
 		if (column_.empty()) [[unlikely]] {
 			throw Error{errParams, "Empty update column name"};
 		}
+		if (isExpression_) {
+			parseExpression();
+		}
 	}
-	bool operator==(const UpdateEntry& other) const noexcept = default;
+	bool operator==(const UpdateEntry& other) const noexcept {
+		return column_ == other.column_ && values_ == other.values_ && mode_ == other.mode_ && isExpression_ == other.isExpression_;
+	}
 	bool operator!=(const UpdateEntry& obj) const noexcept { return !operator==(obj); }
 	std::string_view Column() const noexcept { return column_; }
 	const VariantArray& Values() const noexcept { return values_; }
-	VariantArray& Values() noexcept { return values_; }
 	FieldModifyMode Mode() const noexcept { return mode_; }
-	void SetMode(FieldModifyMode m) noexcept { mode_ = m; }
 	bool IsExpression() const noexcept { return isExpression_; }
-	void SetIsExpression(bool e) noexcept { isExpression_ = e; }
+	const std::shared_ptr<const ExpressionAst>& Expression() const noexcept { return expression_; }
+	bool IsSkipEmbedding() const noexcept { return skipEmbedding_; }
 
 private:
+	void parseExpression();
+
 	std::string column_;
 	VariantArray values_;
+	std::shared_ptr<const ExpressionAst> expression_;
 	FieldModifyMode mode_{FieldModeSet};
 	bool isExpression_{false};
+	bool skipEmbedding_{false};
 };
 
 class [[nodiscard]] QueryJoinEntry {
@@ -735,11 +843,14 @@ private:
 };
 
 enum class [[nodiscard]] JoinConditionInsertionDirection : bool { IntoMain, FromMain };
-class Index;
+class NamespaceMetadataView;
+
+template <typename T>
+concept AnySubQueryEntry = concepts::OneOf<T, SubQueryEntry, SubQueryFieldEntry, SubQueryFunctionEntry, SubQueryArithmeticEntry>;
 
 using QueryEntriesTree = ExpressionTree<OpType, QueryEntriesBracket, 4, QueryEntry, JoinQueryEntry, BetweenFieldsQueryEntry, AlwaysFalse,
 										AlwaysTrue, SubQueryEntry, SubQueryFieldEntry, KnnQueryEntry, MultiDistinctQueryEntry,
-										QueryFunctionEntry, SubQueryFunctionEntry, QueryArithmeticEntry>;
+										QueryFunctionEntry, SubQueryFunctionEntry, QueryArithmeticEntry, SubQueryArithmeticEntry>;
 
 template <>
 template <>
@@ -779,13 +890,13 @@ public:
 	void Serialize(WrSerializer& ser, const std::vector<Query>& subQueries, QueryFormat queryFormat) const {
 		serialize(cbegin(), cend(), ser, subQueries, queryFormat);
 	}
-	bool CheckIfSatisfyConditions(const ConstPayload& pl) const { return checkIfSatisfyConditions(cbegin(), cend(), pl); }
 	bool ContainsKnnCondition() const noexcept;
-	static bool CheckIfSatisfyCondition(const VariantArray& lValues, CondType, const VariantArray& rValues);
+	static bool CheckIfSatisfyCondition(const VariantArray& lValues, CondType, const VariantArray& rValues,
+										const CollateOpts& collate = CollateOpts{});
 	template <JoinConditionInsertionDirection>
 	size_t InsertConditionsFromOnConditions(size_t position, const h_vector<QueryJoinEntry, 1>& joinEntries,
 											const QueryEntries& joinedQueryEntries, size_t joinedQueryNo,
-											const std::vector<std::unique_ptr<Index>>* indexesFrom);
+											const NamespaceMetadataView* metadataFrom);
 	template <typename JS>
 	std::string Dump(std::span<JS> joinItemsProcessors, const std::vector<Query>& subQueries) const {
 		WrSerializer ser;
@@ -801,12 +912,9 @@ private:
 	static void serialize(const_iterator it, const_iterator to, WrSerializer&, const std::vector<Query>& subQueries,
 						  QueryFormat queryFormat);
 	static void serialize(CondType, const VariantArray& values, WrSerializer&);
-	static bool checkIfSatisfyConditions(const_iterator begin, const_iterator end, const ConstPayload&);
-	static bool checkIfSatisfyCondition(const QueryEntry&, const ConstPayload&);
-	static bool checkIfSatisfyCondition(const BetweenFieldsQueryEntry&, const ConstPayload&);
 	size_t insertConditionsFromOnCondition(size_t position, const std::string& fieldName, const std::string& joinedFieldName, CondType,
 										   const QueryEntries& joinedQueryEntries, size_t insertedFrom, size_t insertedInto,
-										   const std::vector<std::unique_ptr<Index>>* indexesFrom);
+										   const NamespaceMetadataView* metadataFrom);
 
 protected:
 	static void dumpEqualPositions(size_t level, WrSerializer&, const EqualPositions_t&);
@@ -816,9 +924,9 @@ protected:
 };
 
 extern template size_t QueryEntries::InsertConditionsFromOnConditions<JoinConditionInsertionDirection::FromMain>(
-	size_t, const h_vector<QueryJoinEntry, 1>&, const QueryEntries&, size_t, const std::vector<std::unique_ptr<Index>>*);
+	size_t, const h_vector<QueryJoinEntry, 1>&, const QueryEntries&, size_t, const NamespaceMetadataView*);
 extern template size_t QueryEntries::InsertConditionsFromOnConditions<JoinConditionInsertionDirection::IntoMain>(
-	size_t, const h_vector<QueryJoinEntry, 1>&, const QueryEntries&, size_t, const std::vector<std::unique_ptr<Index>>*);
+	size_t, const h_vector<QueryJoinEntry, 1>&, const QueryEntries&, size_t, const NamespaceMetadataView*);
 
 struct [[nodiscard]] SortingEntry {
 	SortingEntry() noexcept = default;

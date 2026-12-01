@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <optional>
 #include <span>
 #include <string>
@@ -97,16 +98,18 @@ public:
 	auto GetDistinctFields() const&& = delete;
 
 	std::span<const Variant> GetDistinctRow(unsigned index) const {
-		if ((index + 1) * fields_.size() > distincts_.size()) {
+		const auto columns = GetDistinctColumnCount();
+		const auto offset = uint64_t(index) * columns;
+		if (offset + columns > distincts_.size()) [[unlikely]] {
 			throw Error(errLogic, std::string("Incorrect distinct index ") + std::to_string(index));
 		}
-		return std::span{distincts_.begin() + index * fields_.size(), fields_.size()};
+		return std::span{distincts_}.subspan(size_t(offset), columns);
 	}
 	unsigned int GetDistinctRowCount() const { return distincts_.size() / fields_.size(); }
 	unsigned int GetDistinctColumnCount() const noexcept { return fields_.size(); }
 
 	std::string AsSingleString(unsigned int row, unsigned int column) const {
-		return distincts_[row * fields_.size() + column].AsSingleString(payloadType_, distinctsFields_);
+		return distincts_[size_t(row) * fields_.size() + column].AsSingleString(payloadType_, distinctsFields_);
 	}
 
 	const h_vector<std::string, 1>& GetFields() const& noexcept { return fields_; }

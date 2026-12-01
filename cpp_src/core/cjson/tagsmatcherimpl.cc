@@ -135,8 +135,8 @@ void TagsMatcherImpl::UpdatePayloadType(PayloadType payloadType, const std::vect
 	updatePayloadType(std::move(payloadType), wasUpdated, newSparse, changeVersion);
 }
 
-void TagsMatcherImpl::UpdatePayloadType(PayloadType payloadType, std::span<std::unique_ptr<Index>> sparseIndexes, WasUpdated& wasUpdated,
-										NeedChangeTmVersion changeVersion) {
+void TagsMatcherImpl::UpdatePayloadType(PayloadType payloadType, std::span<const std::unique_ptr<Index>> sparseIndexes,
+										WasUpdated& wasUpdated, NeedChangeTmVersion changeVersion) {
 	if (!payloadType && !payloadType_ && sparseIndexes.empty() && sparseIndexes_.empty()) {
 		return;
 	}
@@ -196,10 +196,8 @@ void TagsMatcherImpl::addSparseIndex(const Index& idx) {
 
 void TagsMatcherImpl::AddSparseIndex(const Index& idx) {
 	addSparseIndex(idx);
-	const auto& sparse = sparseIndexes_.back();
-	for (const auto& path : sparse.paths) {
-		pathCache_.Set(path, FieldProperties(sparseIndexes_.size() - 1, sparse.ArrayDim(), sparse.isArray, sparse.dataType, IsSparse_True));
-	}
+	WasUpdated wasUpdated = WasUpdated_False;
+	BuildTagsCache(wasUpdated);
 }
 
 void TagsMatcherImpl::DropSparseIndex(std::string_view name) {

@@ -70,6 +70,7 @@
   * [ActivityStats](#activitystats)
   * [ClientsStats](#clientsstats)
   * [ReplicationSyncStat](#replicationsyncstat)
+  * [ReplicationError](#replicationerror)
   * [GlobalReplicationStats](#globalreplicationstats)
   * [Databases](#databases)
   * [Database](#database)
@@ -151,6 +152,20 @@
   * [AsyncReplicationConfig](#asyncreplicationconfig)
   * [EmbeddersConfig](#embeddersconfig)
   * [ActionCommand](#actioncommand)
+  * [RestartReplicationAction](#restartreplicationaction)
+  * [ResetReplicationRoleAction](#resetreplicationroleaction)
+  * [SynchronizeReplicationRolesAction](#synchronizereplicationrolesaction)
+  * [ApplyAsyncReplicationConfigAction](#applyasyncreplicationconfigaction)
+  * [SetLeaderNodeAction](#setleadernodeaction)
+  * [SetLogLevelAction](#setloglevelaction)
+  * [ApplyShardingConfigAction](#applyshardingconfigaction)
+  * [DropAnnStorageCacheAction](#dropannstoragecacheaction)
+  * [RebuildIvfIndexAction](#rebuildivfindexaction)
+  * [CreateEmbeddingsAction](#createembeddingsaction)
+  * [ClearEmbeddersCacheAction](#clearembedderscacheaction)
+  * [ShardingConfig](#shardingconfig)
+  * [ShardingNamespaceConfig](#shardingnamespaceconfig)
+  * [ShardingKeyValue](#shardingkeyvalue)
   * [BeginTransactionResponse](#begintransactionresponse)
   * [UserRoleResponse](#userroleresponse)
   * [OK](#ok)
@@ -162,7 +177,7 @@
 
 <!-- tocstop -->
 
-> Version 5.18.1
+> Version 5.19.0
 
 ## Overview
 
@@ -245,6 +260,7 @@ Reindexer is compact, fast and it does not have heavy dependencies.
 | ActivityStats | [ActivityStats](#activitystats) |  |
 | ClientsStats | [ClientsStats](#clientsstats) |  |
 | ReplicationSyncStat | [ReplicationSyncStat](#replicationsyncstat) |  |
+| ReplicationError | [ReplicationError](#replicationerror) |  |
 | GlobalReplicationStats | [GlobalReplicationStats](#globalreplicationstats) |  |
 | Databases | [Databases](#databases) |  |
 | Database | [Database](#database) |  |
@@ -257,7 +273,7 @@ Reindexer is compact, fast and it does not have heavy dependencies.
 | Query | [Query](#query) |  |
 | SubQuery | [SubQuery](#subquery) | Subquery object. It must contain either 'select_filters' for the single field, single aggregation or must be matched against 'is null'/'is not null conditions' |
 | EqualPositionDef | [EqualPositionDef](#equalpositiondef) | Array fields to be searched with equal array indexes |
-| FilterDef | [FilterDef](#filterdef) | If contains 'filters' then cannot contain 'cond', 'field' and 'value'. If not contains 'filters' then 'field' and 'cond' are required. |
+| FilterDef | [FilterDef](#filterdef) | If contains 'filters' then cannot contain 'cond', 'field' and 'value'. If not contains 'filters' then 'field' and 'cond' are required |
 | KnnSearchParamsDef | [KnnSearchParamsDef](#knnsearchparamsdef) | Parameters for KNN search. Bruteforce and IVF require k and/or radius. HNSW streaming omits both and uses query limit/offset instead |
 | SortDef | [SortDef](#sortdef) | Specifies results sorting order |
 | JoinedDef | [JoinedDef](#joineddef) |  |
@@ -323,9 +339,23 @@ Reindexer is compact, fast and it does not have heavy dependencies.
 | TransactionLogging | [TransactionLogging](#transactionlogging) |  |
 | NamespacesConfig | [NamespacesConfig](#namespacesconfig) |  |
 | ReplicationConfig | [ReplicationConfig](#replicationconfig) |  |
-| AsyncReplicationConfig | [AsyncReplicationConfig](#asyncreplicationconfig) |  |
+| AsyncReplicationConfig | [AsyncReplicationConfig](#asyncreplicationconfig) | Outgoing async replication settings. In a multi-node RAFT cluster the elected leader distributes all settings except the local `role`. |
 | EmbeddersConfig | [EmbeddersConfig](#embeddersconfig) |  |
-| ActionCommand | [ActionCommand](#actioncommand) |  |
+| ActionCommand | [ActionCommand](#actioncommand) | To run a command, upsert a `#config` item with `type` set to `action`. Put the command name and its parameters in the `action` object. |
+| RestartReplicationAction | [RestartReplicationAction](#restartreplicationaction) | Restarts outgoing asynchronous replication on this node using its current settings. |
+| ResetReplicationRoleAction | [ResetReplicationRoleAction](#resetreplicationroleaction) | Clears the follower role of asynchronously replicated namespaces so clients can write to them again. |
+| SynchronizeReplicationRolesAction | [SynchronizeReplicationRolesAction](#synchronizereplicationrolesaction) | Run this command on the async replication leader. It clears the `simple_replica` role on a configured follower when the namespace still belongs to this leader but is outside that follower's replication list. To release namespaces replicated into a secondary RAFT cluster, run `reset_replication_role` on its leader. |
+| ApplyAsyncReplicationConfigAction | [ApplyAsyncReplicationConfigAction](#applyasyncreplicationconfigaction) | Replaces the shared async replication settings. Omitted settings revert to their defaults. Each node keeps its own `role`. A standalone node applies the change locally. In a RAFT cluster, followers forward the request to the leader. The request succeeds when a majority of members, including the member you contacted, have applied the change. Offline members receive the settings when they reconnect. |
+| SetLeaderNodeAction | [SetLeaderNodeAction](#setleadernodeaction) | Requests that the specified cluster member become the next RAFT leader. |
+| SetLogLevelAction | [SetLogLevelAction](#setloglevelaction) | Changes the replication log level on this node at runtime. |
+| ApplyShardingConfigAction | [ApplyShardingConfigAction](#applyshardingconfigaction) | Applies the sharding configuration across the shards by default. To disable sharding on this node only, set `locally` to `true` and omit `config`. |
+| DropAnnStorageCacheAction | [DropAnnStorageCacheAction](#dropannstoragecacheaction) | Removes the on-disk cache used to load approximate nearest neighbor indexes at startup. |
+| RebuildIvfIndexAction | [RebuildIvfIndexAction](#rebuildivfindexaction) | Retrains the centroids of the selected IVF vector indexes using their current vectors. |
+| CreateEmbeddingsAction | [CreateEmbeddingsAction](#createembeddingsaction) | Creates or updates embeddings in existing documents on this node. Each field's upsert embedder and embedding strategy determine which vectors are updated. |
+| ClearEmbeddersCacheAction | [ClearEmbeddersCacheAction](#clearembedderscacheaction) | Clears cached embeddings for the specified cache tag. |
+| ShardingConfig | [ShardingConfig](#shardingconfig) | Defines the shards and how documents are routed between them. |
+| ShardingNamespaceConfig | [ShardingNamespaceConfig](#shardingnamespaceconfig) | Routes a namespace's documents by the value of its sharding index. |
+| ShardingKeyValue | [ShardingKeyValue](#shardingkeyvalue) | A single sharding key value used on its own or as the endpoint of an inclusive range. |
 | BeginTransactionResponse | [BeginTransactionResponse](#begintransactionresponse) |  |
 | UserRoleResponse | [UserRoleResponse](#userroleresponse) |  |
 | OK | [OK](#ok) | Successful operation |
@@ -761,8 +791,9 @@ sort_order?: enum[asc, desc]
 ```
 
 
-This operation will create new namespace in specified database.  
-If namespace already exists, then operation does nothing.  
+Creates a new namespace in the specified database.  
+Returns HTTP 400 if a namespace with the same name is already open  
+or has existing storage on disk, including after it was closed.  
 
 
 #### RequestBody
@@ -806,6 +837,17 @@ If namespace already exists, then operation does nothing.
     // Sort order letters
     sort_order_letters?: string
     config?: FulltextConfig | FloatVectorConfig
+    // Optional SQL WHERE expression without the WHERE keyword. Supported only
+    // for fulltext indexes, including sparse and composite fulltext indexes.
+    // Only documents matching the condition are included in the index.
+    // The condition cannot reference fulltext, geospatial, or float vector indexes.
+    // Empty or whitespace-only strings are rejected. Omit this property to create
+    // an unconditional index or to remove a condition via UpdateIndex.
+    // AddIndex without this property preserves the condition of an existing
+    // compatible index. An explicitly specified condition must match the existing
+    // one; use UpdateIndex to change it.
+    // 
+    indexing_condition?: string
   }[]
 }
 ```
@@ -951,6 +993,17 @@ This operation will return specified namespace description, including options of
     // Sort order letters
     sort_order_letters?: string
     config?: FulltextConfig | FloatVectorConfig
+    // Optional SQL WHERE expression without the WHERE keyword. Supported only
+    // for fulltext indexes, including sparse and composite fulltext indexes.
+    // Only documents matching the condition are included in the index.
+    // The condition cannot reference fulltext, geospatial, or float vector indexes.
+    // Empty or whitespace-only strings are rejected. Omit this property to create
+    // an unconditional index or to remove a condition via UpdateIndex.
+    // AddIndex without this property preserves the condition of an existing
+    // compatible index. An explicitly specified condition must match the existing
+    // one; use UpdateIndex to change it.
+    // 
+    indexing_condition?: string
   }[]
 }
 ```
@@ -1330,7 +1383,7 @@ This operation will rename namespace.
 ```
 
 
-This operation will return list of keys of all meta of specified namespace  
+Lists the namespace's metadata keys. In system namespaces, keys starting with `_CONFIG_SOURCE_` are reserved and unavailable through the public metadata API.  
 
 
 #### Parameters(Query)
@@ -2421,6 +2474,17 @@ This operation will return list of available indexes, from specified database an
     // Sort order letters
     sort_order_letters?: string
     config?: FulltextConfig | FloatVectorConfig
+    // Optional SQL WHERE expression without the WHERE keyword. Supported only
+    // for fulltext indexes, including sparse and composite fulltext indexes.
+    // Only documents matching the condition are included in the index.
+    // The condition cannot reference fulltext, geospatial, or float vector indexes.
+    // Empty or whitespace-only strings are rejected. Omit this property to create
+    // an unconditional index or to remove a condition via UpdateIndex.
+    // AddIndex without this property preserves the condition of an existing
+    // compatible index. An explicitly specified condition must match the existing
+    // one; use UpdateIndex to change it.
+    // 
+    indexing_condition?: string
   }[]
   // Total count of indexes
   total_items?: integer
@@ -2544,6 +2608,17 @@ Operation synchronous, so it can take long time, if namespace contains bunch of 
   // Sort order letters
   sort_order_letters?: string
   config?: FulltextConfig | FloatVectorConfig
+  // Optional SQL WHERE expression without the WHERE keyword. Supported only
+  // for fulltext indexes, including sparse and composite fulltext indexes.
+  // Only documents matching the condition are included in the index.
+  // The condition cannot reference fulltext, geospatial, or float vector indexes.
+  // Empty or whitespace-only strings are rejected. Omit this property to create
+  // an unconditional index or to remove a condition via UpdateIndex.
+  // AddIndex without this property preserves the condition of an existing
+  // compatible index. An explicitly specified condition must match the existing
+  // one; use UpdateIndex to change it.
+  // 
+  indexing_condition?: string
 }
 ```
 
@@ -2680,6 +2755,17 @@ Operation synchronous, so it can take long time, if namespace contains bunch of 
   // Sort order letters
   sort_order_letters?: string
   config?: FulltextConfig | FloatVectorConfig
+  // Optional SQL WHERE expression without the WHERE keyword. Supported only
+  // for fulltext indexes, including sparse and composite fulltext indexes.
+  // Only documents matching the condition are included in the index.
+  // The condition cannot reference fulltext, geospatial, or float vector indexes.
+  // Empty or whitespace-only strings are rejected. Omit this property to create
+  // an unconditional index or to remove a condition via UpdateIndex.
+  // AddIndex without this property preserves the condition of an existing
+  // compatible index. An explicitly specified condition must match the existing
+  // one; use UpdateIndex to change it.
+  // 
+  indexing_condition?: string
 }
 ```
 
@@ -3304,22 +3390,17 @@ to: enum[sql, pretty_sql, dsl]
   offset?: integer
   // Ask query to calculate total documents, match condition
   req_total?: enum[disabled, enabled, cached] //default: disabled
-  // If contains 'filters' then cannot contain 'cond', 'field' and 'value'. If not contains 'filters' then 'field' and 'cond' are required.
+  // If contains 'filters' then cannot contain 'cond', 'field' and 'value'. If not contains 'filters' then 'field' and 'cond' are required
   filters: {
-    // Expression on the left side of the condition. It may be a field or function.
+    // Expression on the left side of the condition. It may be a field, a computed expression or values. A computed expression may be compared with a field, values, another computed expression or a subquery. Values may be compared with a field, values, a computed expression or a subquery. If the filter contains 'subquery', the subquery is compared on the right side of the condition
     left_expression: {
-      // Explicit expression type
-      type?: enum[field, expression]
-      // Field name or function (as expression).
-      value?: string
-    }
-    // Expression on the right side of the condition. It may be a field, function, or value.
-    right_expression: {
-      // Explicit expression type
+      // Explicit expression type: 'field' for a field json path or index name, 'expression' for a computed expression, 'values' for the values of filter
       type?: enum[field, expression, values]
-      // Value of filter. Single integer or string for EQ, GT, GE, LE, LT condition, array of 2 elements for RANGE condition, variable len array for SET and ALLSET conditions, or something like that: '[[1, -3.5], 5.0]' for DWITHIN, or float vector for KNN. Function value as expression. Field name as a string.
-      value: {
-      }
+    }
+    // Expression on the right side of the condition. It may be a field, a computed expression or values. If the filter contains 'subquery', the subquery is compared on the left side of the condition
+    right_expression: {
+      // Explicit expression type: 'field' for a field json path or index name, 'expression' for a computed expression (see left_expression), 'values' for the values of filter
+      type?: enum[field, expression, values]
     }
     // Condition operator
     cond?: enum[EQ, GT, GE, LE, LT, SET, ALLSET, EMPTY, RANGE, LIKE, DWITHIN, KNN]
@@ -3787,22 +3868,17 @@ This operation updates documents in namespace by DSL query.
   offset?: integer
   // Ask query to calculate total documents, match condition
   req_total?: enum[disabled, enabled, cached] //default: disabled
-  // If contains 'filters' then cannot contain 'cond', 'field' and 'value'. If not contains 'filters' then 'field' and 'cond' are required.
+  // If contains 'filters' then cannot contain 'cond', 'field' and 'value'. If not contains 'filters' then 'field' and 'cond' are required
   filters: {
-    // Expression on the left side of the condition. It may be a field or function.
+    // Expression on the left side of the condition. It may be a field, a computed expression or values. A computed expression may be compared with a field, values, another computed expression or a subquery. Values may be compared with a field, values, a computed expression or a subquery. If the filter contains 'subquery', the subquery is compared on the right side of the condition
     left_expression: {
-      // Explicit expression type
-      type?: enum[field, expression]
-      // Field name or function (as expression).
-      value?: string
-    }
-    // Expression on the right side of the condition. It may be a field, function, or value.
-    right_expression: {
-      // Explicit expression type
+      // Explicit expression type: 'field' for a field json path or index name, 'expression' for a computed expression, 'values' for the values of filter
       type?: enum[field, expression, values]
-      // Value of filter. Single integer or string for EQ, GT, GE, LE, LT condition, array of 2 elements for RANGE condition, variable len array for SET and ALLSET conditions, or something like that: '[[1, -3.5], 5.0]' for DWITHIN, or float vector for KNN. Function value as expression. Field name as a string.
-      value: {
-      }
+    }
+    // Expression on the right side of the condition. It may be a field, a computed expression or values. If the filter contains 'subquery', the subquery is compared on the left side of the condition
+    right_expression: {
+      // Explicit expression type: 'field' for a field json path or index name, 'expression' for a computed expression (see left_expression), 'values' for the values of filter
+      type?: enum[field, expression, values]
     }
     // Condition operator
     cond?: enum[EQ, GT, GE, LE, LT, SET, ALLSET, EMPTY, RANGE, LIKE, DWITHIN, KNN]
@@ -4077,22 +4153,17 @@ format?: enum[json, msgpack, protobuf, csv-file]
   offset?: integer
   // Ask query to calculate total documents, match condition
   req_total?: enum[disabled, enabled, cached] //default: disabled
-  // If contains 'filters' then cannot contain 'cond', 'field' and 'value'. If not contains 'filters' then 'field' and 'cond' are required.
+  // If contains 'filters' then cannot contain 'cond', 'field' and 'value'. If not contains 'filters' then 'field' and 'cond' are required
   filters: {
-    // Expression on the left side of the condition. It may be a field or function.
+    // Expression on the left side of the condition. It may be a field, a computed expression or values. A computed expression may be compared with a field, values, another computed expression or a subquery. Values may be compared with a field, values, a computed expression or a subquery. If the filter contains 'subquery', the subquery is compared on the right side of the condition
     left_expression: {
-      // Explicit expression type
-      type?: enum[field, expression]
-      // Field name or function (as expression).
-      value?: string
-    }
-    // Expression on the right side of the condition. It may be a field, function, or value.
-    right_expression: {
-      // Explicit expression type
+      // Explicit expression type: 'field' for a field json path or index name, 'expression' for a computed expression, 'values' for the values of filter
       type?: enum[field, expression, values]
-      // Value of filter. Single integer or string for EQ, GT, GE, LE, LT condition, array of 2 elements for RANGE condition, variable len array for SET and ALLSET conditions, or something like that: '[[1, -3.5], 5.0]' for DWITHIN, or float vector for KNN. Function value as expression. Field name as a string.
-      value: {
-      }
+    }
+    // Expression on the right side of the condition. It may be a field, a computed expression or values. If the filter contains 'subquery', the subquery is compared on the left side of the condition
+    right_expression: {
+      // Explicit expression type: 'field' for a field json path or index name, 'expression' for a computed expression (see left_expression), 'values' for the values of filter
+      type?: enum[field, expression, values]
     }
     // Condition operator
     cond?: enum[EQ, GT, GE, LE, LT, SET, ALLSET, EMPTY, RANGE, LIKE, DWITHIN, KNN]
@@ -4381,22 +4452,17 @@ This operation removes documents from namespace by DSL query.
   offset?: integer
   // Ask query to calculate total documents, match condition
   req_total?: enum[disabled, enabled, cached] //default: disabled
-  // If contains 'filters' then cannot contain 'cond', 'field' and 'value'. If not contains 'filters' then 'field' and 'cond' are required.
+  // If contains 'filters' then cannot contain 'cond', 'field' and 'value'. If not contains 'filters' then 'field' and 'cond' are required
   filters: {
-    // Expression on the left side of the condition. It may be a field or function.
+    // Expression on the left side of the condition. It may be a field, a computed expression or values. A computed expression may be compared with a field, values, another computed expression or a subquery. Values may be compared with a field, values, a computed expression or a subquery. If the filter contains 'subquery', the subquery is compared on the right side of the condition
     left_expression: {
-      // Explicit expression type
-      type?: enum[field, expression]
-      // Field name or function (as expression).
-      value?: string
-    }
-    // Expression on the right side of the condition. It may be a field, function, or value.
-    right_expression: {
-      // Explicit expression type
+      // Explicit expression type: 'field' for a field json path or index name, 'expression' for a computed expression, 'values' for the values of filter
       type?: enum[field, expression, values]
-      // Value of filter. Single integer or string for EQ, GT, GE, LE, LT condition, array of 2 elements for RANGE condition, variable len array for SET and ALLSET conditions, or something like that: '[[1, -3.5], 5.0]' for DWITHIN, or float vector for KNN. Function value as expression. Field name as a string.
-      value: {
-      }
+    }
+    // Expression on the right side of the condition. It may be a field, a computed expression or values. If the filter contains 'subquery', the subquery is compared on the left side of the condition
+    right_expression: {
+      // Explicit expression type: 'field' for a field json path or index name, 'expression' for a computed expression (see left_expression), 'values' for the values of filter
+      type?: enum[field, expression, values]
     }
     // Condition operator
     cond?: enum[EQ, GT, GE, LE, LT, SET, ALLSET, EMPTY, RANGE, LIKE, DWITHIN, KNN]
@@ -5554,22 +5620,17 @@ tx_id?: string
   offset?: integer
   // Ask query to calculate total documents, match condition
   req_total?: enum[disabled, enabled, cached] //default: disabled
-  // If contains 'filters' then cannot contain 'cond', 'field' and 'value'. If not contains 'filters' then 'field' and 'cond' are required.
+  // If contains 'filters' then cannot contain 'cond', 'field' and 'value'. If not contains 'filters' then 'field' and 'cond' are required
   filters: {
-    // Expression on the left side of the condition. It may be a field or function.
+    // Expression on the left side of the condition. It may be a field, a computed expression or values. A computed expression may be compared with a field, values, another computed expression or a subquery. Values may be compared with a field, values, a computed expression or a subquery. If the filter contains 'subquery', the subquery is compared on the right side of the condition
     left_expression: {
-      // Explicit expression type
-      type?: enum[field, expression]
-      // Field name or function (as expression).
-      value?: string
-    }
-    // Expression on the right side of the condition. It may be a field, function, or value.
-    right_expression: {
-      // Explicit expression type
+      // Explicit expression type: 'field' for a field json path or index name, 'expression' for a computed expression, 'values' for the values of filter
       type?: enum[field, expression, values]
-      // Value of filter. Single integer or string for EQ, GT, GE, LE, LT condition, array of 2 elements for RANGE condition, variable len array for SET and ALLSET conditions, or something like that: '[[1, -3.5], 5.0]' for DWITHIN, or float vector for KNN. Function value as expression. Field name as a string.
-      value: {
-      }
+    }
+    // Expression on the right side of the condition. It may be a field, a computed expression or values. If the filter contains 'subquery', the subquery is compared on the left side of the condition
+    right_expression: {
+      // Explicit expression type: 'field' for a field json path or index name, 'expression' for a computed expression (see left_expression), 'values' for the values of filter
+      type?: enum[field, expression, values]
     }
     // Condition operator
     cond?: enum[EQ, GT, GE, LE, LT, SET, ALLSET, EMPTY, RANGE, LIKE, DWITHIN, KNN]
@@ -6859,7 +6920,7 @@ This operation will return detailed information about all connections on the ser
 ```
 
 
-This operation will return detailed information about replication status on this node or cluster
+Returns statistics for this node's outgoing asynchronous replication targets or for its synchronous RAFT cluster.
 
 #### Parameters(Query)
 
@@ -6880,7 +6941,7 @@ filter: string
   items: {
     // Replication type. Either 'async' or 'cluster'
     type: string
-    wal_sync: {
+    wal_syncs: {
       // Syncs count
       count: integer
       // Average sync time
@@ -6888,13 +6949,17 @@ filter: string
       // Max sync time
       max_time_us: integer
     }
-    force_sync:ReplicationSyncStat
+    force_syncs:ReplicationSyncStat
     initial_sync: {
-      wal_sync:ReplicationSyncStat
-      force_sync:ReplicationSyncStat
+      wal_syncs:ReplicationSyncStat
+      force_syncs:ReplicationSyncStat
       // Total time of initial sync
       total_time_us: integer
     }
+    // Number of the online updates' drops on the updates queue overflow. The nodes are resynchronized after the drop
+    update_drops: integer
+    // Replication log level
+    log_level: enum[none, error, warning, info, trace]
     // Number of online updates waiting to be replicated
     pending_updates_count: integer
     // Number of online updates waiting to be released
@@ -6902,23 +6967,37 @@ filter: string
     // Total online updates' size in bytes
     allocated_updates_size: integer
     nodes: {
-      // Node's dsn
+      // The node's DSN. For a target RAFT cluster, this is the DSN of its current leader. The field is empty until the source validates that leader.
       dsn: string
+      dsns?: string[]
       // Node's server id
       server_id: integer
       // Online updates waiting to be replicated to this node
       pending_updates_count: integer
       // Network status
-      status: enum[none, offline, online]
+      status: enum[none, offline, online, raft_error]
       // Replication role
       role: enum[none, follower, leader, candidate]
-      // Replication mode for mixed 'sync cluster + async replication' configs
-      replication_mode?: enum[default, from_sync_leader]
-      // Shows synchronization state for raft-cluster node (false if node is outdated)
-      is_synchronized?: boolean
-      // Number of namespaces in initial synchronization queue
-      queued_namespace_syncs?: integer
+      // Node's synchronization state: 'none' - unknown; 'syncing' - namespaces are being synchronized (WAL or force sync); 'awaiting_resync' - the next synchronization attempt is awaited (before the first one or after an error); 'online_replication' - namespaces are synchronized, updates are replicated online; 'initial_leader_sync' - RAFT leader synchronizes its namespaces with the cluster after the elections; 'suspended' - this node has paused outgoing replication to the target (for example, after losing RAFT leadership)
+      sync_state: enum[none, syncing, awaiting_resync, online_replication, initial_leader_sync, suspended]
+      // True when this RAFT member is synchronized with the cluster.
+      is_synchronized: boolean
+      // Number of namespaces still waiting for synchronization to finish on this node.
+      queued_namespace_syncs: integer
+      last_error: {
+        // A value of 0 means no error is recorded.
+        code: integer
+        // Error message
+        message: string
+      }
       namespaces?: string[]
+      // Status of this member's shared async configuration (all settings except `role`). Available in cluster statistics only. The leader reports its own state and refreshes follower entries when it sends the configuration.
+      async_replication_config: {
+        // ID assigned by `apply_async_replication_config`. A value of -1 means the member has no configuration source from an action. The ID is omitted when the leader has no confirmed value. It can exceed 2^53.
+        source_id?: integer
+        // For a follower, reports an error sending or applying the shared configuration. For the leader, reports an error applying the latest configuration after an election.
+        apply_error: ReplicationError
+      }
     }[]
   }[]
 }
@@ -7065,9 +7144,11 @@ This operation will return detailed information about database memory consumptio
       // Cluster operation status for the namespace
       clusterization_status: {
         // Server ID of the namespace's leader
-        leader_id?: integer
+        leader_id: integer
         // Namespace role in replication
-        role?: enum[none, cluster_replica, simple_replica]
+        role: enum[none, cluster_replica, simple_replica]
+        // False on a RAFT member when an external async source owns this namespace. Such namespaces are read-only for clients, including on the secondary leader. Ownership is tracked separately for each namespace.
+        is_primary: boolean
       }
       // Checksum of all records in namespace
       checksum?: integer
@@ -7147,6 +7228,8 @@ This operation will return detailed information about database memory consumptio
       // Shows whether KNN/fulltext indexing structure is fully built. If this field is missing, index does not require any specific build steps
       is_built?: boolean
       text_index_stats: {
+        // Number of items represented in the fulltext index, counting identical texts separately
+        indexed_items_count?: integer
         // Number of live virtual documents in the fulltext index
         total_vdocs?: integer
         // Number of removed virtual-document slots waiting for reuse
@@ -7729,36 +7812,34 @@ This operation will return system configs
       }
     }[]
     replication: {
-      // Node identifier. Should be unique for each node in the replicated cluster (non-unique IDs are also allowed, but may lead to the inconsistency in some cases
+      // Node ID used in replication. Prefer a distinct ID for every node in the replication setup. IDs must be unique within each RAFT cluster.
       server_id?: integer
-      // Cluster ID - must be same for client and for master
+      // All nodes connected by asynchronous or RAFT replication must use the same cluster ID.
       cluster_id?: integer //default: 2
       admissible_replication_tokens: {
         token?: string
-        namespaces: {
-        }[]
+        namespaces?: string[]
       }[]
     }
+    // Outgoing async replication settings. In a multi-node RAFT cluster the elected leader distributes all settings except the local `role`.
     async_replication: {
-      // Replication role
-      role: enum[none, follower, leader]
-      // Allows to configure async replication from sync raft-cluster (replicate either from each node, or from synchronous cluster leader)
-      mode?: enum[default, from_sync_leader]
+      // Local role for asynchronous replication. When the replicator starts, `leader` clears the replica role of local namespaces outside the RAFT configuration. With `follower` or `none`, local namespaces keep their roles. A standalone node or the elected RAFT leader can send updates with any of these settings. To stop outgoing replication, set `nodes` to `[]`.
+      role?: enum[none, follower, leader]
       // Application name, used by replicator as a login tag
       app_name?: string
       // Node response timeout for online-replication (seconds)
       online_updates_timeout_sec?: integer
       // Network timeout for communication with followers (for force and wal synchronization), in seconds
       sync_timeout_sec?: integer
-      // Resync timeout on network errors
-      retry_sync_interval_msec?: integer
+      // Delay in milliseconds before the next synchronization attempt after an error.
+      retry_sync_interval_msec?: integer //default: 20000
       // Number of data replication threads
       sync_threads?: integer
       // Max number of concurrent force/wal sync's per thread
       syncs_per_thread?: integer
-      // Number of coroutines for updates batching (per namespace). Higher value here may help to reduce networks triparound await time, but will require more RAM
+      // Number of coroutines for updates batching (per replica). Higher value here may help to reduce networks triparound await time, but will require more RAM
       batching_routines_count?: integer
-      // Delay between write operation and replication. Larger values here will leader to higher replication latency and buffering, but also will provide more effective network batching and CPU utilization
+      // Delay between write operation and replication. Larger values here will lead to higher replication latency and buffering, but also will provide more effective network batching and CPU utilization
       online_updates_delay_msec?: integer
       // Enable network traffic compression
       enable_compression?: boolean
@@ -7774,12 +7855,13 @@ This operation will return system configs
       // Token of the current node that it sends to the follower for verification
       self_replication_token?: string
       nodes: {
-        // Follower's DSN. Must have cproto-scheme
-        dsn: string
+        // DSN of a single target node. Set exactly one of `dsn` and `dsns`. Both accept `cproto://` and `cprotos://`.
+        dsn?: string
+        dsns?: string[]
         namespaces?: string[]
       }[]
     }
-    embedders: {
+    caches: {
       // Name. Identifier for linking settings. Special value '*' is supported (applies to all)
       cache_tag?: string
       // Maximum size of the embedding results cache in items. This cache will only be enabled if the 'max_cache_items' property is not 'off' (value 0). It stores the results of the embedding calculation
@@ -7787,12 +7869,8 @@ This operation will return system configs
       // Default 'hits to cache' for embedding calculation cache. This value determines how many requests required to put results into cache. For example with value of 2: first request will be executed without caching, second request will generate cache entry and put results into the cache and third request will get cached results. 0 and 1 mean - when value added goes straight to the cache
       hit_to_cache?: integer //default: 1
     }[]
-    action: {
-      // Command to execute
-      command: enum[restart_replication, reset_replication_role]
-      // Namespace name for reset_replication_role. May be empty
-      namespace?: string
-    }
+    // To run a command, upsert a `#config` item with `type` set to `action`. Put the command name and its parameters in the `action` object.
+    action?: RestartReplicationAction | ResetReplicationRoleAction | SynchronizeReplicationRolesAction | ApplyAsyncReplicationConfigAction | SetLeaderNodeAction | SetLogLevelAction | ApplyShardingConfigAction | DropAnnStorageCacheAction | RebuildIvfIndexAction | CreateEmbeddingsAction | ClearEmbeddersCacheAction
   }[]
 }
 ```
@@ -7876,9 +7954,8 @@ This operation will return system configs
 ```
 
 
-This operation will update system configuration:  
-- profiling configuration. It is used to enable recording of queries and overall performance;  
-- log queries configuration.  
+Updates an existing `#config` item identified by `type`. To create or update an item, use  
+`PATCH` on the same path.  
 
 
 #### RequestBody
@@ -7980,36 +8057,34 @@ This operation will update system configuration:
     }
   }[]
   replication: {
-    // Node identifier. Should be unique for each node in the replicated cluster (non-unique IDs are also allowed, but may lead to the inconsistency in some cases
+    // Node ID used in replication. Prefer a distinct ID for every node in the replication setup. IDs must be unique within each RAFT cluster.
     server_id?: integer
-    // Cluster ID - must be same for client and for master
+    // All nodes connected by asynchronous or RAFT replication must use the same cluster ID.
     cluster_id?: integer //default: 2
     admissible_replication_tokens: {
       token?: string
-      namespaces: {
-      }[]
+      namespaces?: string[]
     }[]
   }
+  // Outgoing async replication settings. In a multi-node RAFT cluster the elected leader distributes all settings except the local `role`.
   async_replication: {
-    // Replication role
-    role: enum[none, follower, leader]
-    // Allows to configure async replication from sync raft-cluster (replicate either from each node, or from synchronous cluster leader)
-    mode?: enum[default, from_sync_leader]
+    // Local role for asynchronous replication. When the replicator starts, `leader` clears the replica role of local namespaces outside the RAFT configuration. With `follower` or `none`, local namespaces keep their roles. A standalone node or the elected RAFT leader can send updates with any of these settings. To stop outgoing replication, set `nodes` to `[]`.
+    role?: enum[none, follower, leader]
     // Application name, used by replicator as a login tag
     app_name?: string
     // Node response timeout for online-replication (seconds)
     online_updates_timeout_sec?: integer
     // Network timeout for communication with followers (for force and wal synchronization), in seconds
     sync_timeout_sec?: integer
-    // Resync timeout on network errors
-    retry_sync_interval_msec?: integer
+    // Delay in milliseconds before the next synchronization attempt after an error.
+    retry_sync_interval_msec?: integer //default: 20000
     // Number of data replication threads
     sync_threads?: integer
     // Max number of concurrent force/wal sync's per thread
     syncs_per_thread?: integer
-    // Number of coroutines for updates batching (per namespace). Higher value here may help to reduce networks triparound await time, but will require more RAM
+    // Number of coroutines for updates batching (per replica). Higher value here may help to reduce networks triparound await time, but will require more RAM
     batching_routines_count?: integer
-    // Delay between write operation and replication. Larger values here will leader to higher replication latency and buffering, but also will provide more effective network batching and CPU utilization
+    // Delay between write operation and replication. Larger values here will lead to higher replication latency and buffering, but also will provide more effective network batching and CPU utilization
     online_updates_delay_msec?: integer
     // Enable network traffic compression
     enable_compression?: boolean
@@ -8025,12 +8100,13 @@ This operation will update system configuration:
     // Token of the current node that it sends to the follower for verification
     self_replication_token?: string
     nodes: {
-      // Follower's DSN. Must have cproto-scheme
-      dsn: string
+      // DSN of a single target node. Set exactly one of `dsn` and `dsns`. Both accept `cproto://` and `cprotos://`.
+      dsn?: string
+      dsns?: string[]
       namespaces?: string[]
     }[]
   }
-  embedders: {
+  caches: {
     // Name. Identifier for linking settings. Special value '*' is supported (applies to all)
     cache_tag?: string
     // Maximum size of the embedding results cache in items. This cache will only be enabled if the 'max_cache_items' property is not 'off' (value 0). It stores the results of the embedding calculation
@@ -8038,12 +8114,8 @@ This operation will update system configuration:
     // Default 'hits to cache' for embedding calculation cache. This value determines how many requests required to put results into cache. For example with value of 2: first request will be executed without caching, second request will generate cache entry and put results into the cache and third request will get cached results. 0 and 1 mean - when value added goes straight to the cache
     hit_to_cache?: integer //default: 1
   }[]
-  action: {
-    // Command to execute
-    command: enum[restart_replication, reset_replication_role]
-    // Namespace name for reset_replication_role. May be empty
-    namespace?: string
-  }
+  // To run a command, upsert a `#config` item with `type` set to `action`. Put the command name and its parameters in the `action` object.
+  action?: RestartReplicationAction | ResetReplicationRoleAction | SynchronizeReplicationRolesAction | ApplyAsyncReplicationConfigAction | SetLeaderNodeAction | SetLogLevelAction | ApplyShardingConfigAction | DropAnnStorageCacheAction | RebuildIvfIndexAction | CreateEmbeddingsAction | ClearEmbeddersCacheAction
 }
 ```
 
@@ -8248,36 +8320,34 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
     }
   }[]
   replication: {
-    // Node identifier. Should be unique for each node in the replicated cluster (non-unique IDs are also allowed, but may lead to the inconsistency in some cases
+    // Node ID used in replication. Prefer a distinct ID for every node in the replication setup. IDs must be unique within each RAFT cluster.
     server_id?: integer
-    // Cluster ID - must be same for client and for master
+    // All nodes connected by asynchronous or RAFT replication must use the same cluster ID.
     cluster_id?: integer //default: 2
     admissible_replication_tokens: {
       token?: string
-      namespaces: {
-      }[]
+      namespaces?: string[]
     }[]
   }
+  // Outgoing async replication settings. In a multi-node RAFT cluster the elected leader distributes all settings except the local `role`.
   async_replication: {
-    // Replication role
-    role: enum[none, follower, leader]
-    // Allows to configure async replication from sync raft-cluster (replicate either from each node, or from synchronous cluster leader)
-    mode?: enum[default, from_sync_leader]
+    // Local role for asynchronous replication. When the replicator starts, `leader` clears the replica role of local namespaces outside the RAFT configuration. With `follower` or `none`, local namespaces keep their roles. A standalone node or the elected RAFT leader can send updates with any of these settings. To stop outgoing replication, set `nodes` to `[]`.
+    role?: enum[none, follower, leader]
     // Application name, used by replicator as a login tag
     app_name?: string
     // Node response timeout for online-replication (seconds)
     online_updates_timeout_sec?: integer
     // Network timeout for communication with followers (for force and wal synchronization), in seconds
     sync_timeout_sec?: integer
-    // Resync timeout on network errors
-    retry_sync_interval_msec?: integer
+    // Delay in milliseconds before the next synchronization attempt after an error.
+    retry_sync_interval_msec?: integer //default: 20000
     // Number of data replication threads
     sync_threads?: integer
     // Max number of concurrent force/wal sync's per thread
     syncs_per_thread?: integer
-    // Number of coroutines for updates batching (per namespace). Higher value here may help to reduce networks triparound await time, but will require more RAM
+    // Number of coroutines for updates batching (per replica). Higher value here may help to reduce networks triparound await time, but will require more RAM
     batching_routines_count?: integer
-    // Delay between write operation and replication. Larger values here will leader to higher replication latency and buffering, but also will provide more effective network batching and CPU utilization
+    // Delay between write operation and replication. Larger values here will lead to higher replication latency and buffering, but also will provide more effective network batching and CPU utilization
     online_updates_delay_msec?: integer
     // Enable network traffic compression
     enable_compression?: boolean
@@ -8293,12 +8363,13 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
     // Token of the current node that it sends to the follower for verification
     self_replication_token?: string
     nodes: {
-      // Follower's DSN. Must have cproto-scheme
-      dsn: string
+      // DSN of a single target node. Set exactly one of `dsn` and `dsns`. Both accept `cproto://` and `cprotos://`.
+      dsn?: string
+      dsns?: string[]
       namespaces?: string[]
     }[]
   }
-  embedders: {
+  caches: {
     // Name. Identifier for linking settings. Special value '*' is supported (applies to all)
     cache_tag?: string
     // Maximum size of the embedding results cache in items. This cache will only be enabled if the 'max_cache_items' property is not 'off' (value 0). It stores the results of the embedding calculation
@@ -8306,12 +8377,8 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
     // Default 'hits to cache' for embedding calculation cache. This value determines how many requests required to put results into cache. For example with value of 2: first request will be executed without caching, second request will generate cache entry and put results into the cache and third request will get cached results. 0 and 1 mean - when value added goes straight to the cache
     hit_to_cache?: integer //default: 1
   }[]
-  action: {
-    // Command to execute
-    command: enum[restart_replication, reset_replication_role]
-    // Namespace name for reset_replication_role. May be empty
-    namespace?: string
-  }
+  // To run a command, upsert a `#config` item with `type` set to `action`. Put the command name and its parameters in the `action` object.
+  action?: RestartReplicationAction | ResetReplicationRoleAction | SynchronizeReplicationRolesAction | ApplyAsyncReplicationConfigAction | SetLeaderNodeAction | SetLogLevelAction | ApplyShardingConfigAction | DropAnnStorageCacheAction | RebuildIvfIndexAction | CreateEmbeddingsAction | ClearEmbeddersCacheAction
 }
 ```
 
@@ -8524,6 +8591,17 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
 }
 ```
 
+### ReplicationError
+
+```ts
+{
+  // A value of 0 means no error is recorded.
+  code: integer
+  // Error message
+  message: string
+}
+```
+
 ### GlobalReplicationStats
 
 ```ts
@@ -8533,7 +8611,7 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
   items: {
     // Replication type. Either 'async' or 'cluster'
     type: string
-    wal_sync: {
+    wal_syncs: {
       // Syncs count
       count: integer
       // Average sync time
@@ -8541,13 +8619,17 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
       // Max sync time
       max_time_us: integer
     }
-    force_sync:ReplicationSyncStat
+    force_syncs:ReplicationSyncStat
     initial_sync: {
-      wal_sync:ReplicationSyncStat
-      force_sync:ReplicationSyncStat
+      wal_syncs:ReplicationSyncStat
+      force_syncs:ReplicationSyncStat
       // Total time of initial sync
       total_time_us: integer
     }
+    // Number of the online updates' drops on the updates queue overflow. The nodes are resynchronized after the drop
+    update_drops: integer
+    // Replication log level
+    log_level: enum[none, error, warning, info, trace]
     // Number of online updates waiting to be replicated
     pending_updates_count: integer
     // Number of online updates waiting to be released
@@ -8555,23 +8637,37 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
     // Total online updates' size in bytes
     allocated_updates_size: integer
     nodes: {
-      // Node's dsn
+      // The node's DSN. For a target RAFT cluster, this is the DSN of its current leader. The field is empty until the source validates that leader.
       dsn: string
+      dsns?: string[]
       // Node's server id
       server_id: integer
       // Online updates waiting to be replicated to this node
       pending_updates_count: integer
       // Network status
-      status: enum[none, offline, online]
+      status: enum[none, offline, online, raft_error]
       // Replication role
       role: enum[none, follower, leader, candidate]
-      // Replication mode for mixed 'sync cluster + async replication' configs
-      replication_mode?: enum[default, from_sync_leader]
-      // Shows synchronization state for raft-cluster node (false if node is outdated)
-      is_synchronized?: boolean
-      // Number of namespaces in initial synchronization queue
-      queued_namespace_syncs?: integer
+      // Node's synchronization state: 'none' - unknown; 'syncing' - namespaces are being synchronized (WAL or force sync); 'awaiting_resync' - the next synchronization attempt is awaited (before the first one or after an error); 'online_replication' - namespaces are synchronized, updates are replicated online; 'initial_leader_sync' - RAFT leader synchronizes its namespaces with the cluster after the elections; 'suspended' - this node has paused outgoing replication to the target (for example, after losing RAFT leadership)
+      sync_state: enum[none, syncing, awaiting_resync, online_replication, initial_leader_sync, suspended]
+      // True when this RAFT member is synchronized with the cluster.
+      is_synchronized: boolean
+      // Number of namespaces still waiting for synchronization to finish on this node.
+      queued_namespace_syncs: integer
+      last_error: {
+        // A value of 0 means no error is recorded.
+        code: integer
+        // Error message
+        message: string
+      }
       namespaces?: string[]
+      // Status of this member's shared async configuration (all settings except `role`). Available in cluster statistics only. The leader reports its own state and refreshes follower entries when it sends the configuration.
+      async_replication_config: {
+        // ID assigned by `apply_async_replication_config`. A value of -1 means the member has no configuration source from an action. The ID is omitted when the leader has no confirmed value. It can exceed 2^53.
+        source_id?: integer
+        // For a follower, reports an error sending or applying the shared configuration. For the leader, reports an error applying the latest configuration after an election.
+        apply_error: ReplicationError
+      }
     }[]
   }[]
 }
@@ -8649,6 +8745,17 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
     // Sort order letters
     sort_order_letters?: string
     config?: FulltextConfig | FloatVectorConfig
+    // Optional SQL WHERE expression without the WHERE keyword. Supported only
+    // for fulltext indexes, including sparse and composite fulltext indexes.
+    // Only documents matching the condition are included in the index.
+    // The condition cannot reference fulltext, geospatial, or float vector indexes.
+    // Empty or whitespace-only strings are rejected. Omit this property to create
+    // an unconditional index or to remove a condition via UpdateIndex.
+    // AddIndex without this property preserves the condition of an existing
+    // compatible index. An explicitly specified condition must match the existing
+    // one; use UpdateIndex to change it.
+    // 
+    indexing_condition?: string
   }[]
 }
 ```
@@ -8685,6 +8792,17 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
   // Sort order letters
   sort_order_letters?: string
   config?: FulltextConfig | FloatVectorConfig
+  // Optional SQL WHERE expression without the WHERE keyword. Supported only
+  // for fulltext indexes, including sparse and composite fulltext indexes.
+  // Only documents matching the condition are included in the index.
+  // The condition cannot reference fulltext, geospatial, or float vector indexes.
+  // Empty or whitespace-only strings are rejected. Omit this property to create
+  // an unconditional index or to remove a condition via UpdateIndex.
+  // AddIndex without this property preserves the condition of an existing
+  // compatible index. An explicitly specified condition must match the existing
+  // one; use UpdateIndex to change it.
+  // 
+  indexing_condition?: string
 }
 ```
 
@@ -8773,22 +8891,17 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
   offset?: integer
   // Ask query to calculate total documents, match condition
   req_total?: enum[disabled, enabled, cached] //default: disabled
-  // If contains 'filters' then cannot contain 'cond', 'field' and 'value'. If not contains 'filters' then 'field' and 'cond' are required.
+  // If contains 'filters' then cannot contain 'cond', 'field' and 'value'. If not contains 'filters' then 'field' and 'cond' are required
   filters: {
-    // Expression on the left side of the condition. It may be a field or function.
+    // Expression on the left side of the condition. It may be a field, a computed expression or values. A computed expression may be compared with a field, values, another computed expression or a subquery. Values may be compared with a field, values, a computed expression or a subquery. If the filter contains 'subquery', the subquery is compared on the right side of the condition
     left_expression: {
-      // Explicit expression type
-      type?: enum[field, expression]
-      // Field name or function (as expression).
-      value?: string
-    }
-    // Expression on the right side of the condition. It may be a field, function, or value.
-    right_expression: {
-      // Explicit expression type
+      // Explicit expression type: 'field' for a field json path or index name, 'expression' for a computed expression, 'values' for the values of filter
       type?: enum[field, expression, values]
-      // Value of filter. Single integer or string for EQ, GT, GE, LE, LT condition, array of 2 elements for RANGE condition, variable len array for SET and ALLSET conditions, or something like that: '[[1, -3.5], 5.0]' for DWITHIN, or float vector for KNN. Function value as expression. Field name as a string.
-      value: {
-      }
+    }
+    // Expression on the right side of the condition. It may be a field, a computed expression or values. If the filter contains 'subquery', the subquery is compared on the left side of the condition
+    right_expression: {
+      // Explicit expression type: 'field' for a field json path or index name, 'expression' for a computed expression (see left_expression), 'values' for the values of filter
+      type?: enum[field, expression, values]
     }
     // Condition operator
     cond?: enum[EQ, GT, GE, LE, LT, SET, ALLSET, EMPTY, RANGE, LIKE, DWITHIN, KNN]
@@ -8948,22 +9061,17 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
   offset?: integer
   // Ask query to calculate total documents, match condition
   req_total?: enum[disabled, enabled, cached] //default: disabled
-  // If contains 'filters' then cannot contain 'cond', 'field' and 'value'. If not contains 'filters' then 'field' and 'cond' are required.
+  // If contains 'filters' then cannot contain 'cond', 'field' and 'value'. If not contains 'filters' then 'field' and 'cond' are required
   filters: {
-    // Expression on the left side of the condition. It may be a field or function.
+    // Expression on the left side of the condition. It may be a field, a computed expression or values. A computed expression may be compared with a field, values, another computed expression or a subquery. Values may be compared with a field, values, a computed expression or a subquery. If the filter contains 'subquery', the subquery is compared on the right side of the condition
     left_expression: {
-      // Explicit expression type
-      type?: enum[field, expression]
-      // Field name or function (as expression).
-      value?: string
-    }
-    // Expression on the right side of the condition. It may be a field, function, or value.
-    right_expression: {
-      // Explicit expression type
+      // Explicit expression type: 'field' for a field json path or index name, 'expression' for a computed expression, 'values' for the values of filter
       type?: enum[field, expression, values]
-      // Value of filter. Single integer or string for EQ, GT, GE, LE, LT condition, array of 2 elements for RANGE condition, variable len array for SET and ALLSET conditions, or something like that: '[[1, -3.5], 5.0]' for DWITHIN, or float vector for KNN. Function value as expression. Field name as a string.
-      value: {
-      }
+    }
+    // Expression on the right side of the condition. It may be a field, a computed expression or values. If the filter contains 'subquery', the subquery is compared on the left side of the condition
+    right_expression: {
+      // Explicit expression type: 'field' for a field json path or index name, 'expression' for a computed expression (see left_expression), 'values' for the values of filter
+      type?: enum[field, expression, values]
     }
     // Condition operator
     cond?: enum[EQ, GT, GE, LE, LT, SET, ALLSET, EMPTY, RANGE, LIKE, DWITHIN, KNN]
@@ -9063,43 +9171,33 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
 ### FilterDef
 
 ```ts
-// If contains 'filters' then cannot contain 'cond', 'field' and 'value'. If not contains 'filters' then 'field' and 'cond' are required.
+// If contains 'filters' then cannot contain 'cond', 'field' and 'value'. If not contains 'filters' then 'field' and 'cond' are required
 {
-  // Expression on the left side of the condition. It may be a field or function.
+  // Expression on the left side of the condition. It may be a field, a computed expression or values. A computed expression may be compared with a field, values, another computed expression or a subquery. Values may be compared with a field, values, a computed expression or a subquery. If the filter contains 'subquery', the subquery is compared on the right side of the condition
   left_expression: {
-    // Explicit expression type
-    type?: enum[field, expression]
-    // Field name or function (as expression).
-    value?: string
-  }
-  // Expression on the right side of the condition. It may be a field, function, or value.
-  right_expression: {
-    // Explicit expression type
+    // Explicit expression type: 'field' for a field json path or index name, 'expression' for a computed expression, 'values' for the values of filter
     type?: enum[field, expression, values]
-    // Value of filter. Single integer or string for EQ, GT, GE, LE, LT condition, array of 2 elements for RANGE condition, variable len array for SET and ALLSET conditions, or something like that: '[[1, -3.5], 5.0]' for DWITHIN, or float vector for KNN. Function value as expression. Field name as a string.
-    value: {
-    }
+  }
+  // Expression on the right side of the condition. It may be a field, a computed expression or values. If the filter contains 'subquery', the subquery is compared on the left side of the condition
+  right_expression: {
+    // Explicit expression type: 'field' for a field json path or index name, 'expression' for a computed expression (see left_expression), 'values' for the values of filter
+    type?: enum[field, expression, values]
   }
   // Condition operator
   cond?: enum[EQ, GT, GE, LE, LT, SET, ALLSET, EMPTY, RANGE, LIKE, DWITHIN, KNN]
   // Logic operator
   op?: enum[AND, OR, NOT]
-  // If contains 'filters' then cannot contain 'cond', 'field' and 'value'. If not contains 'filters' then 'field' and 'cond' are required.
+  // If contains 'filters' then cannot contain 'cond', 'field' and 'value'. If not contains 'filters' then 'field' and 'cond' are required
   filters: {
-    // Expression on the left side of the condition. It may be a field or function.
+    // Expression on the left side of the condition. It may be a field, a computed expression or values. A computed expression may be compared with a field, values, another computed expression or a subquery. Values may be compared with a field, values, a computed expression or a subquery. If the filter contains 'subquery', the subquery is compared on the right side of the condition
     left_expression: {
-      // Explicit expression type
-      type?: enum[field, expression]
-      // Field name or function (as expression).
-      value?: string
-    }
-    // Expression on the right side of the condition. It may be a field, function, or value.
-    right_expression: {
-      // Explicit expression type
+      // Explicit expression type: 'field' for a field json path or index name, 'expression' for a computed expression, 'values' for the values of filter
       type?: enum[field, expression, values]
-      // Value of filter. Single integer or string for EQ, GT, GE, LE, LT condition, array of 2 elements for RANGE condition, variable len array for SET and ALLSET conditions, or something like that: '[[1, -3.5], 5.0]' for DWITHIN, or float vector for KNN. Function value as expression. Field name as a string.
-      value: {
-      }
+    }
+    // Expression on the right side of the condition. It may be a field, a computed expression or values. If the filter contains 'subquery', the subquery is compared on the left side of the condition
+    right_expression: {
+      // Explicit expression type: 'field' for a field json path or index name, 'expression' for a computed expression (see left_expression), 'values' for the values of filter
+      type?: enum[field, expression, values]
     }
     // Condition operator
     cond?: enum[EQ, GT, GE, LE, LT, SET, ALLSET, EMPTY, RANGE, LIKE, DWITHIN, KNN]
@@ -9235,22 +9333,17 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
   namespace: string
   // Join type
   type: enum[LEFT, INNER, ORINNER]
-  // If contains 'filters' then cannot contain 'cond', 'field' and 'value'. If not contains 'filters' then 'field' and 'cond' are required.
+  // If contains 'filters' then cannot contain 'cond', 'field' and 'value'. If not contains 'filters' then 'field' and 'cond' are required
   filters: {
-    // Expression on the left side of the condition. It may be a field or function.
+    // Expression on the left side of the condition. It may be a field, a computed expression or values. A computed expression may be compared with a field, values, another computed expression or a subquery. Values may be compared with a field, values, a computed expression or a subquery. If the filter contains 'subquery', the subquery is compared on the right side of the condition
     left_expression: {
-      // Explicit expression type
-      type?: enum[field, expression]
-      // Field name or function (as expression).
-      value?: string
-    }
-    // Expression on the right side of the condition. It may be a field, function, or value.
-    right_expression: {
-      // Explicit expression type
+      // Explicit expression type: 'field' for a field json path or index name, 'expression' for a computed expression, 'values' for the values of filter
       type?: enum[field, expression, values]
-      // Value of filter. Single integer or string for EQ, GT, GE, LE, LT condition, array of 2 elements for RANGE condition, variable len array for SET and ALLSET conditions, or something like that: '[[1, -3.5], 5.0]' for DWITHIN, or float vector for KNN. Function value as expression. Field name as a string.
-      value: {
-      }
+    }
+    // Expression on the right side of the condition. It may be a field, a computed expression or values. If the filter contains 'subquery', the subquery is compared on the left side of the condition
+    right_expression: {
+      // Explicit expression type: 'field' for a field json path or index name, 'expression' for a computed expression (see left_expression), 'values' for the values of filter
+      type?: enum[field, expression, values]
     }
     // Condition operator
     cond?: enum[EQ, GT, GE, LE, LT, SET, ALLSET, EMPTY, RANGE, LIKE, DWITHIN, KNN]
@@ -9541,7 +9634,7 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
   enable_translit?: boolean //default: true
   // Enable number variants processing. e.g. term '100' will match words one hundred
   enable_numbers_search?: boolean
-  // Wrong keyboard layout variants processing: disable, enable or heuristic. The 'heuristic' mode is recommended for most cases. It will try to guess the correct keyboard layout based on the search query and preselcted results. The 'disable' mode will completely disable the keyboard layout variants generation. The 'enable' mode will always generate all possible keyboard layout variants.
+  // Wrong keyboard layout variants processing: disable, enable or heuristic. The 'heuristic' mode is recommended for most cases. It will try to guess the correct keyboard layout based on the search query and preselcted results. The 'disable' mode will completely disable the keyboard layout variants generation. The 'enable' mode will always generate all possible keyboard layout variants
   enable_kb_layout?: enum[disable, enable, heuristic] //default: heuristic
   // Log level of full text search engine
   log_level?: integer
@@ -9873,6 +9966,17 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
     // Sort order letters
     sort_order_letters?: string
     config?: FulltextConfig | FloatVectorConfig
+    // Optional SQL WHERE expression without the WHERE keyword. Supported only
+    // for fulltext indexes, including sparse and composite fulltext indexes.
+    // Only documents matching the condition are included in the index.
+    // The condition cannot reference fulltext, geospatial, or float vector indexes.
+    // Empty or whitespace-only strings are rejected. Omit this property to create
+    // an unconditional index or to remove a condition via UpdateIndex.
+    // AddIndex without this property preserves the condition of an existing
+    // compatible index. An explicitly specified condition must match the existing
+    // one; use UpdateIndex to change it.
+    // 
+    indexing_condition?: string
   }[]
   // Total count of indexes
   total_items?: integer
@@ -10369,9 +10473,11 @@ string[]
       // Cluster operation status for the namespace
       clusterization_status: {
         // Server ID of the namespace's leader
-        leader_id?: integer
+        leader_id: integer
         // Namespace role in replication
-        role?: enum[none, cluster_replica, simple_replica]
+        role: enum[none, cluster_replica, simple_replica]
+        // False on a RAFT member when an external async source owns this namespace. Such namespaces are read-only for clients, including on the secondary leader. Ownership is tracked separately for each namespace.
+        is_primary: boolean
       }
       // Checksum of all records in namespace
       checksum?: integer
@@ -10451,6 +10557,8 @@ string[]
       // Shows whether KNN/fulltext indexing structure is fully built. If this field is missing, index does not require any specific build steps
       is_built?: boolean
       text_index_stats: {
+        // Number of items represented in the fulltext index, counting identical texts separately
+        indexed_items_count?: integer
         // Number of live virtual documents in the fulltext index
         total_vdocs?: integer
         // Number of removed virtual-document slots waiting for reuse
@@ -10584,9 +10692,11 @@ string[]
     // Cluster operation status for the namespace
     clusterization_status: {
       // Server ID of the namespace's leader
-      leader_id?: integer
+      leader_id: integer
       // Namespace role in replication
-      role?: enum[none, cluster_replica, simple_replica]
+      role: enum[none, cluster_replica, simple_replica]
+      // False on a RAFT member when an external async source owns this namespace. Such namespaces are read-only for clients, including on the secondary leader. Ownership is tracked separately for each namespace.
+      is_primary: boolean
     }
     // Checksum of all records in namespace
     checksum?: integer
@@ -10666,6 +10776,8 @@ string[]
     // Shows whether KNN/fulltext indexing structure is fully built. If this field is missing, index does not require any specific build steps
     is_built?: boolean
     text_index_stats: {
+      // Number of items represented in the fulltext index, counting identical texts separately
+      indexed_items_count?: integer
       // Number of live virtual documents in the fulltext index
       total_vdocs?: integer
       // Number of removed virtual-document slots waiting for reuse
@@ -10797,6 +10909,8 @@ string[]
   // Shows whether KNN/fulltext indexing structure is fully built. If this field is missing, index does not require any specific build steps
   is_built?: boolean
   text_index_stats: {
+    // Number of items represented in the fulltext index, counting identical texts separately
+    indexed_items_count?: integer
     // Number of live virtual documents in the fulltext index
     total_vdocs?: integer
     // Number of removed virtual-document slots waiting for reuse
@@ -10830,6 +10944,8 @@ string[]
 
 ```ts
 {
+  // Number of items represented in the fulltext index, counting identical texts separately
+  indexed_items_count?: integer
   // Number of live virtual documents in the fulltext index
   total_vdocs?: integer
   // Number of removed virtual-document slots waiting for reuse
@@ -11016,9 +11132,11 @@ string[]
   // Cluster operation status for the namespace
   clusterization_status: {
     // Server ID of the namespace's leader
-    leader_id?: integer
+    leader_id: integer
     // Namespace role in replication
-    role?: enum[none, cluster_replica, simple_replica]
+    role: enum[none, cluster_replica, simple_replica]
+    // False on a RAFT member when an external async source owns this namespace. Such namespaces are read-only for clients, including on the secondary leader. Ownership is tracked separately for each namespace.
+    is_primary: boolean
   }
   // Checksum of all records in namespace
   checksum?: integer
@@ -11650,36 +11768,34 @@ string[]
       }
     }[]
     replication: {
-      // Node identifier. Should be unique for each node in the replicated cluster (non-unique IDs are also allowed, but may lead to the inconsistency in some cases
+      // Node ID used in replication. Prefer a distinct ID for every node in the replication setup. IDs must be unique within each RAFT cluster.
       server_id?: integer
-      // Cluster ID - must be same for client and for master
+      // All nodes connected by asynchronous or RAFT replication must use the same cluster ID.
       cluster_id?: integer //default: 2
       admissible_replication_tokens: {
         token?: string
-        namespaces: {
-        }[]
+        namespaces?: string[]
       }[]
     }
+    // Outgoing async replication settings. In a multi-node RAFT cluster the elected leader distributes all settings except the local `role`.
     async_replication: {
-      // Replication role
-      role: enum[none, follower, leader]
-      // Allows to configure async replication from sync raft-cluster (replicate either from each node, or from synchronous cluster leader)
-      mode?: enum[default, from_sync_leader]
+      // Local role for asynchronous replication. When the replicator starts, `leader` clears the replica role of local namespaces outside the RAFT configuration. With `follower` or `none`, local namespaces keep their roles. A standalone node or the elected RAFT leader can send updates with any of these settings. To stop outgoing replication, set `nodes` to `[]`.
+      role?: enum[none, follower, leader]
       // Application name, used by replicator as a login tag
       app_name?: string
       // Node response timeout for online-replication (seconds)
       online_updates_timeout_sec?: integer
       // Network timeout for communication with followers (for force and wal synchronization), in seconds
       sync_timeout_sec?: integer
-      // Resync timeout on network errors
-      retry_sync_interval_msec?: integer
+      // Delay in milliseconds before the next synchronization attempt after an error.
+      retry_sync_interval_msec?: integer //default: 20000
       // Number of data replication threads
       sync_threads?: integer
       // Max number of concurrent force/wal sync's per thread
       syncs_per_thread?: integer
-      // Number of coroutines for updates batching (per namespace). Higher value here may help to reduce networks triparound await time, but will require more RAM
+      // Number of coroutines for updates batching (per replica). Higher value here may help to reduce networks triparound await time, but will require more RAM
       batching_routines_count?: integer
-      // Delay between write operation and replication. Larger values here will leader to higher replication latency and buffering, but also will provide more effective network batching and CPU utilization
+      // Delay between write operation and replication. Larger values here will lead to higher replication latency and buffering, but also will provide more effective network batching and CPU utilization
       online_updates_delay_msec?: integer
       // Enable network traffic compression
       enable_compression?: boolean
@@ -11695,12 +11811,13 @@ string[]
       // Token of the current node that it sends to the follower for verification
       self_replication_token?: string
       nodes: {
-        // Follower's DSN. Must have cproto-scheme
-        dsn: string
+        // DSN of a single target node. Set exactly one of `dsn` and `dsns`. Both accept `cproto://` and `cprotos://`.
+        dsn?: string
+        dsns?: string[]
         namespaces?: string[]
       }[]
     }
-    embedders: {
+    caches: {
       // Name. Identifier for linking settings. Special value '*' is supported (applies to all)
       cache_tag?: string
       // Maximum size of the embedding results cache in items. This cache will only be enabled if the 'max_cache_items' property is not 'off' (value 0). It stores the results of the embedding calculation
@@ -11708,12 +11825,8 @@ string[]
       // Default 'hits to cache' for embedding calculation cache. This value determines how many requests required to put results into cache. For example with value of 2: first request will be executed without caching, second request will generate cache entry and put results into the cache and third request will get cached results. 0 and 1 mean - when value added goes straight to the cache
       hit_to_cache?: integer //default: 1
     }[]
-    action: {
-      // Command to execute
-      command: enum[restart_replication, reset_replication_role]
-      // Namespace name for reset_replication_role. May be empty
-      namespace?: string
-    }
+    // To run a command, upsert a `#config` item with `type` set to `action`. Put the command name and its parameters in the `action` object.
+    action?: RestartReplicationAction | ResetReplicationRoleAction | SynchronizeReplicationRolesAction | ApplyAsyncReplicationConfigAction | SetLeaderNodeAction | SetLogLevelAction | ApplyShardingConfigAction | DropAnnStorageCacheAction | RebuildIvfIndexAction | CreateEmbeddingsAction | ClearEmbeddersCacheAction
   }[]
 }
 ```
@@ -11815,36 +11928,34 @@ string[]
     }
   }[]
   replication: {
-    // Node identifier. Should be unique for each node in the replicated cluster (non-unique IDs are also allowed, but may lead to the inconsistency in some cases
+    // Node ID used in replication. Prefer a distinct ID for every node in the replication setup. IDs must be unique within each RAFT cluster.
     server_id?: integer
-    // Cluster ID - must be same for client and for master
+    // All nodes connected by asynchronous or RAFT replication must use the same cluster ID.
     cluster_id?: integer //default: 2
     admissible_replication_tokens: {
       token?: string
-      namespaces: {
-      }[]
+      namespaces?: string[]
     }[]
   }
+  // Outgoing async replication settings. In a multi-node RAFT cluster the elected leader distributes all settings except the local `role`.
   async_replication: {
-    // Replication role
-    role: enum[none, follower, leader]
-    // Allows to configure async replication from sync raft-cluster (replicate either from each node, or from synchronous cluster leader)
-    mode?: enum[default, from_sync_leader]
+    // Local role for asynchronous replication. When the replicator starts, `leader` clears the replica role of local namespaces outside the RAFT configuration. With `follower` or `none`, local namespaces keep their roles. A standalone node or the elected RAFT leader can send updates with any of these settings. To stop outgoing replication, set `nodes` to `[]`.
+    role?: enum[none, follower, leader]
     // Application name, used by replicator as a login tag
     app_name?: string
     // Node response timeout for online-replication (seconds)
     online_updates_timeout_sec?: integer
     // Network timeout for communication with followers (for force and wal synchronization), in seconds
     sync_timeout_sec?: integer
-    // Resync timeout on network errors
-    retry_sync_interval_msec?: integer
+    // Delay in milliseconds before the next synchronization attempt after an error.
+    retry_sync_interval_msec?: integer //default: 20000
     // Number of data replication threads
     sync_threads?: integer
     // Max number of concurrent force/wal sync's per thread
     syncs_per_thread?: integer
-    // Number of coroutines for updates batching (per namespace). Higher value here may help to reduce networks triparound await time, but will require more RAM
+    // Number of coroutines for updates batching (per replica). Higher value here may help to reduce networks triparound await time, but will require more RAM
     batching_routines_count?: integer
-    // Delay between write operation and replication. Larger values here will leader to higher replication latency and buffering, but also will provide more effective network batching and CPU utilization
+    // Delay between write operation and replication. Larger values here will lead to higher replication latency and buffering, but also will provide more effective network batching and CPU utilization
     online_updates_delay_msec?: integer
     // Enable network traffic compression
     enable_compression?: boolean
@@ -11860,12 +11971,13 @@ string[]
     // Token of the current node that it sends to the follower for verification
     self_replication_token?: string
     nodes: {
-      // Follower's DSN. Must have cproto-scheme
-      dsn: string
+      // DSN of a single target node. Set exactly one of `dsn` and `dsns`. Both accept `cproto://` and `cprotos://`.
+      dsn?: string
+      dsns?: string[]
       namespaces?: string[]
     }[]
   }
-  embedders: {
+  caches: {
     // Name. Identifier for linking settings. Special value '*' is supported (applies to all)
     cache_tag?: string
     // Maximum size of the embedding results cache in items. This cache will only be enabled if the 'max_cache_items' property is not 'off' (value 0). It stores the results of the embedding calculation
@@ -11873,12 +11985,8 @@ string[]
     // Default 'hits to cache' for embedding calculation cache. This value determines how many requests required to put results into cache. For example with value of 2: first request will be executed without caching, second request will generate cache entry and put results into the cache and third request will get cached results. 0 and 1 mean - when value added goes straight to the cache
     hit_to_cache?: integer //default: 1
   }[]
-  action: {
-    // Command to execute
-    command: enum[restart_replication, reset_replication_role]
-    // Namespace name for reset_replication_role. May be empty
-    namespace?: string
-  }
+  // To run a command, upsert a `#config` item with `type` set to `action`. Put the command name and its parameters in the `action` object.
+  action?: RestartReplicationAction | ResetReplicationRoleAction | SynchronizeReplicationRolesAction | ApplyAsyncReplicationConfigAction | SetLeaderNodeAction | SetLogLevelAction | ApplyShardingConfigAction | DropAnnStorageCacheAction | RebuildIvfIndexAction | CreateEmbeddingsAction | ClearEmbeddersCacheAction
 }
 ```
 
@@ -12046,14 +12154,13 @@ string[]
 
 ```ts
 {
-  // Node identifier. Should be unique for each node in the replicated cluster (non-unique IDs are also allowed, but may lead to the inconsistency in some cases
+  // Node ID used in replication. Prefer a distinct ID for every node in the replication setup. IDs must be unique within each RAFT cluster.
   server_id?: integer
-  // Cluster ID - must be same for client and for master
+  // All nodes connected by asynchronous or RAFT replication must use the same cluster ID.
   cluster_id?: integer //default: 2
   admissible_replication_tokens: {
     token?: string
-    namespaces: {
-    }[]
+    namespaces?: string[]
   }[]
 }
 ```
@@ -12061,26 +12168,25 @@ string[]
 ### AsyncReplicationConfig
 
 ```ts
+// Outgoing async replication settings. In a multi-node RAFT cluster the elected leader distributes all settings except the local `role`.
 {
-  // Replication role
-  role: enum[none, follower, leader]
-  // Allows to configure async replication from sync raft-cluster (replicate either from each node, or from synchronous cluster leader)
-  mode?: enum[default, from_sync_leader]
+  // Local role for asynchronous replication. When the replicator starts, `leader` clears the replica role of local namespaces outside the RAFT configuration. With `follower` or `none`, local namespaces keep their roles. A standalone node or the elected RAFT leader can send updates with any of these settings. To stop outgoing replication, set `nodes` to `[]`.
+  role?: enum[none, follower, leader]
   // Application name, used by replicator as a login tag
   app_name?: string
   // Node response timeout for online-replication (seconds)
   online_updates_timeout_sec?: integer
   // Network timeout for communication with followers (for force and wal synchronization), in seconds
   sync_timeout_sec?: integer
-  // Resync timeout on network errors
-  retry_sync_interval_msec?: integer
+  // Delay in milliseconds before the next synchronization attempt after an error.
+  retry_sync_interval_msec?: integer //default: 20000
   // Number of data replication threads
   sync_threads?: integer
   // Max number of concurrent force/wal sync's per thread
   syncs_per_thread?: integer
-  // Number of coroutines for updates batching (per namespace). Higher value here may help to reduce networks triparound await time, but will require more RAM
+  // Number of coroutines for updates batching (per replica). Higher value here may help to reduce networks triparound await time, but will require more RAM
   batching_routines_count?: integer
-  // Delay between write operation and replication. Larger values here will leader to higher replication latency and buffering, but also will provide more effective network batching and CPU utilization
+  // Delay between write operation and replication. Larger values here will lead to higher replication latency and buffering, but also will provide more effective network batching and CPU utilization
   online_updates_delay_msec?: integer
   // Enable network traffic compression
   enable_compression?: boolean
@@ -12096,8 +12202,9 @@ string[]
   // Token of the current node that it sends to the follower for verification
   self_replication_token?: string
   nodes: {
-    // Follower's DSN. Must have cproto-scheme
-    dsn: string
+    // DSN of a single target node. Set exactly one of `dsn` and `dsns`. Both accept `cproto://` and `cprotos://`.
+    dsn?: string
+    dsns?: string[]
     namespaces?: string[]
   }[]
 }
@@ -12120,10 +12227,343 @@ string[]
 
 ```ts
 {
-  // Command to execute
-  command: enum[restart_replication, reset_replication_role]
-  // Namespace name for reset_replication_role. May be empty
+  "description": "To run a command, upsert a `#config` item with `type` set to `action`. Put the command name and its parameters in the `action` object.",
+  "oneOf": [
+    {
+      "$ref": "RestartReplicationAction"
+    },
+    {
+      "$ref": "ResetReplicationRoleAction"
+    },
+    {
+      "$ref": "SynchronizeReplicationRolesAction"
+    },
+    {
+      "$ref": "ApplyAsyncReplicationConfigAction"
+    },
+    {
+      "$ref": "SetLeaderNodeAction"
+    },
+    {
+      "$ref": "SetLogLevelAction"
+    },
+    {
+      "$ref": "ApplyShardingConfigAction"
+    },
+    {
+      "$ref": "DropAnnStorageCacheAction"
+    },
+    {
+      "$ref": "RebuildIvfIndexAction"
+    },
+    {
+      "$ref": "CreateEmbeddingsAction"
+    },
+    {
+      "$ref": "ClearEmbeddersCacheAction"
+    }
+  ],
+  "discriminator": {
+    "propertyName": "command",
+    "mapping": {
+      "restart_replication": "RestartReplicationAction",
+      "reset_replication_role": "ResetReplicationRoleAction",
+      "synchronize_replication_roles": "SynchronizeReplicationRolesAction",
+      "apply_async_replication_config": "ApplyAsyncReplicationConfigAction",
+      "set_leader_node": "SetLeaderNodeAction",
+      "set_log_level": "SetLogLevelAction",
+      "apply_sharding_config": "ApplyShardingConfigAction",
+      "drop_ann_storage_cache": "DropAnnStorageCacheAction",
+      "rebuild_ivf_index": "RebuildIvfIndexAction",
+      "create_embeddings": "CreateEmbeddingsAction",
+      "clear_embedders_cache": "ClearEmbeddersCacheAction"
+    }
+  }
+}
+```
+
+### RestartReplicationAction
+
+```ts
+// Restarts outgoing asynchronous replication on this node using its current settings.
+{
+  command: enum[restart_replication]
+}
+```
+
+### ResetReplicationRoleAction
+
+```ts
+// Clears the follower role of asynchronously replicated namespaces so clients can write to them again.
+{
+  command: enum[reset_replication_role]
+  // Name of the namespace to release. To release a specific externally owned RAFT namespace, run this action on the secondary leader. An omitted or empty name resets all open async replicas on this node and releases externally owned RAFT namespaces on a secondary leader.
   namespace?: string
+}
+```
+
+### SynchronizeReplicationRolesAction
+
+```ts
+// Run this command on the async replication leader. It clears the `simple_replica` role on a configured follower when the namespace still belongs to this leader but is outside that follower's replication list. To release namespaces replicated into a secondary RAFT cluster, run `reset_replication_role` on its leader.
+{
+  command: enum[synchronize_replication_roles]
+}
+```
+
+### ApplyAsyncReplicationConfigAction
+
+```ts
+// Replaces the shared async replication settings. Omitted settings revert to their defaults. Each node keeps its own `role`. A standalone node applies the change locally. In a RAFT cluster, followers forward the request to the leader. The request succeeds when a majority of members, including the member you contacted, have applied the change. Offline members receive the settings when they reconnect.
+{
+  command: enum[apply_async_replication_config]
+  // Outgoing async replication settings. In a multi-node RAFT cluster the elected leader distributes all settings except the local `role`.
+  config: {
+    // Local role for asynchronous replication. When the replicator starts, `leader` clears the replica role of local namespaces outside the RAFT configuration. With `follower` or `none`, local namespaces keep their roles. A standalone node or the elected RAFT leader can send updates with any of these settings. To stop outgoing replication, set `nodes` to `[]`.
+    role?: enum[none, follower, leader]
+    // Application name, used by replicator as a login tag
+    app_name?: string
+    // Node response timeout for online-replication (seconds)
+    online_updates_timeout_sec?: integer
+    // Network timeout for communication with followers (for force and wal synchronization), in seconds
+    sync_timeout_sec?: integer
+    // Delay in milliseconds before the next synchronization attempt after an error.
+    retry_sync_interval_msec?: integer //default: 20000
+    // Number of data replication threads
+    sync_threads?: integer
+    // Max number of concurrent force/wal sync's per thread
+    syncs_per_thread?: integer
+    // Number of coroutines for updates batching (per replica). Higher value here may help to reduce networks triparound await time, but will require more RAM
+    batching_routines_count?: integer
+    // Delay between write operation and replication. Larger values here will lead to higher replication latency and buffering, but also will provide more effective network batching and CPU utilization
+    online_updates_delay_msec?: integer
+    // Enable network traffic compression
+    enable_compression?: boolean
+    // Maximum number of WAL records, which will be copied after force-sync
+    max_wal_depth_on_force_sync?: integer
+    // force resync on logic error conditions
+    force_sync_on_logic_error?: boolean
+    // force resync on wrong data hash conditions
+    force_sync_on_wrong_data_hash?: boolean
+    // Replication log level on replicator's startup
+    log_level?: enum[none, error, warning, info, trace]
+    namespaces?: string[]
+    // Token of the current node that it sends to the follower for verification
+    self_replication_token?: string
+    nodes: {
+      // DSN of a single target node. Set exactly one of `dsn` and `dsns`. Both accept `cproto://` and `cprotos://`.
+      dsn?: string
+      dsns?: string[]
+      namespaces?: string[]
+    }[]
+  }
+}
+```
+
+### SetLeaderNodeAction
+
+```ts
+// Requests that the specified cluster member become the next RAFT leader.
+{
+  command: enum[set_leader_node]
+  // Server ID of the member that should become leader.
+  server_id: integer
+}
+```
+
+### SetLogLevelAction
+
+```ts
+// Changes the replication log level on this node at runtime.
+{
+  command: enum[set_log_level]
+  // Use `async_replication` for async replication logs or `cluster` for RAFT and synchronous replication logs.
+  type: enum[async_replication, cluster]
+  // Use `none`, `error`, `warning`, `info` or `trace`.
+  level?: string //default: info
+}
+```
+
+### ApplyShardingConfigAction
+
+```ts
+// Applies the sharding configuration across the shards by default. To disable sharding on this node only, set `locally` to `true` and omit `config`.
+{
+  command: enum[apply_sharding_config]
+  // Defines the shards and how documents are routed between them.
+  config: {
+    version: enum[1]
+    shards: {
+      shard_id?: integer
+      dsns?: string[]
+    }[]
+    // Routes a namespace's documents by the value of its sharding index.
+    namespaces: {
+      namespace: string
+      // Index used as the sharding key.
+      index: string
+      // Shard for values outside the explicit routing rules.
+      default_shard?: integer
+      keys: {
+        shard_id?: integer
+        values?: ShardingKeyValue | {
+           // A single sharding key value used on its own or as the endpoint of an inclusive range.
+           range?: string | number | boolean[]
+         }[]
+      }[]
+    }[]
+    // Local shard ID. When applying the configuration across shards, the server sets this value for each shard.
+    this_shard_id?: integer
+    // Timeout in milliseconds for a node status check.
+    reconnect_timeout_msec?: integer //default: 3000
+    // Default wait in seconds for all shards to become available. Zero or a negative value skips the wait.
+    shards_awaiting_timeout_sec?: integer //default: 30
+    // Seconds before an unconfirmed configuration is rolled back. Positive values below 10 use 10 seconds.
+    config_rollback_timeout_sec?: integer //default: 30
+    // Number of proxy connections to a remote node, up to 64.
+    proxy_conn_count?: integer //default: 8
+    // Concurrent requests per proxy connection, up to 1024.
+    proxy_conn_concurrency?: integer //default: 8
+    // Number of threads per proxy client.
+    proxy_conn_threads?: integer //default: 4
+  }
+  // Set to `true` to apply the change on this node only.
+  locally?: boolean
+  // For a local update, the node generates a source ID unless you supply one here.
+  source_id?: integer
+}
+```
+
+### DropAnnStorageCacheAction
+
+```ts
+// Removes the on-disk cache used to load approximate nearest neighbor indexes at startup.
+{
+  command: enum[drop_ann_storage_cache]
+  // Omit this field or use `*` to include all namespaces.
+  namespace?: string //default: *
+  // Omit this field or use `*` to include all ANN indexes in the selected namespaces.
+  index?: string //default: *
+}
+```
+
+### RebuildIvfIndexAction
+
+```ts
+// Retrains the centroids of the selected IVF vector indexes using their current vectors.
+{
+  command: enum[rebuild_ivf_index]
+  // Omit this field or use `*` to include all namespaces.
+  namespace?: string //default: *
+  // Omit this field or use `*` to include all IVF indexes in the selected namespaces.
+  index?: string //default: *
+  // Requested fraction of indexed vectors to use for training. Use a value from 0 to 1.
+  data_part?: number //default: 1
+}
+```
+
+### CreateEmbeddingsAction
+
+```ts
+// Creates or updates embeddings in existing documents on this node. Each field's upsert embedder and embedding strategy determine which vectors are updated.
+{
+  command: enum[create_embeddings]
+  // Omit this field or use `*` to include all namespaces with an upsert embedder.
+  namespace?: string //default: *
+  // Maximum number of documents to update per transaction. Omit it or pass 0 to use 100.
+  batch_size?: integer //default: 100
+}
+```
+
+### ClearEmbeddersCacheAction
+
+```ts
+// Clears cached embeddings for the specified cache tag.
+{
+  command: enum[clear_embedders_cache]
+  // Nonempty cache tag. Use `*` to clear all embedder caches.
+  cache_tag: string
+}
+```
+
+### ShardingConfig
+
+```ts
+// Defines the shards and how documents are routed between them.
+{
+  version: enum[1]
+  shards: {
+    shard_id?: integer
+    dsns?: string[]
+  }[]
+  // Routes a namespace's documents by the value of its sharding index.
+  namespaces: {
+    namespace: string
+    // Index used as the sharding key.
+    index: string
+    // Shard for values outside the explicit routing rules.
+    default_shard?: integer
+    keys: {
+      shard_id?: integer
+      values?: ShardingKeyValue | {
+         // A single sharding key value used on its own or as the endpoint of an inclusive range.
+         range?: string | number | boolean[]
+       }[]
+    }[]
+  }[]
+  // Local shard ID. When applying the configuration across shards, the server sets this value for each shard.
+  this_shard_id?: integer
+  // Timeout in milliseconds for a node status check.
+  reconnect_timeout_msec?: integer //default: 3000
+  // Default wait in seconds for all shards to become available. Zero or a negative value skips the wait.
+  shards_awaiting_timeout_sec?: integer //default: 30
+  // Seconds before an unconfirmed configuration is rolled back. Positive values below 10 use 10 seconds.
+  config_rollback_timeout_sec?: integer //default: 30
+  // Number of proxy connections to a remote node, up to 64.
+  proxy_conn_count?: integer //default: 8
+  // Concurrent requests per proxy connection, up to 1024.
+  proxy_conn_concurrency?: integer //default: 8
+  // Number of threads per proxy client.
+  proxy_conn_threads?: integer //default: 4
+}
+```
+
+### ShardingNamespaceConfig
+
+```ts
+// Routes a namespace's documents by the value of its sharding index.
+{
+  namespace: string
+  // Index used as the sharding key.
+  index: string
+  // Shard for values outside the explicit routing rules.
+  default_shard?: integer
+  keys: {
+    shard_id?: integer
+    values?: ShardingKeyValue | {
+       // A single sharding key value used on its own or as the endpoint of an inclusive range.
+       range?: string | number | boolean[]
+     }[]
+  }[]
+}
+```
+
+### ShardingKeyValue
+
+```ts
+{
+  "description": "A single sharding key value used on its own or as the endpoint of an inclusive range.",
+  "oneOf": [
+    {
+      "type": "string"
+    },
+    {
+      "type": "number"
+    },
+    {
+      "type": "boolean"
+    }
+  ]
 }
 ```
 

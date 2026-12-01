@@ -47,8 +47,8 @@ void Namespace::CommitTransaction(LocalTransaction& tx, LocalQueryResults& resul
 				auto nsRlck = statCalculator.CreateLock(*nsl, &NamespaceImpl::rLock, ctx.rdxContext);
 				tx.ValidatePK(nsl->pkFields());
 
-				decltype(statCalculator)::LoggableLock<AsyncStorage::FullLock> storageLock{nsl->storage_.flushMtx_,
-																						   nsl->storage_.storageMtx_, statCalculator};
+				using StorageLock = decltype(statCalculator)::LoggableLock<AsyncStorage::FullLock>;
+				auto storageLock = nsl->storage_.LockForCopy<StorageLock>(statCalculator);
 
 				// Await background optimization. It's already canceled by cancelCommitCnt_ at this moment
 				tmAwaitIdleStart = system_clock_w::now();
@@ -69,13 +69,8 @@ void Namespace::CommitTransaction(LocalTransaction& tx, LocalQueryResults& resul
 				tmWarmupStart = system_clock_w::now();
 				nsCopy->warmupFtIndexes();
 				tmWarmupEnd = system_clock_w::now();
-				try {
-					nsCopy->storage_.InheritUpdatesFrom(nsl->storage_,
-														storageLock);  // Updates can not be flushed until tx is committed into ns copy
-				} catch (Error& e) {
-					// This exception should never be seen - there are no good ways to recover from it
-					assertf(false, "Error during storage moving in namespace ({}) copying: {}", nsl->name_, e.what());
-				}
+				// Record writes may fail before ownership is transferred. Keep the source namespace alive in that case.
+				nsCopy->storage_.InheritUpdatesFrom(nsl->storage_, storageLock);
 
 				calc.SetCounter(nsCopy->updatePerfCounter_);
 				nsl->markReadOnly();
@@ -192,6 +187,15 @@ void Namespace::doRename(const Namespace::Ptr& dst, std::string_view newName, co
 						 const std::function<void(std::function<void()>)>& replicateCb, const RdxContext& ctx) {
 	auto srcNsName = GetName(ctx);
 	logFmt(LogInfo, "[rename] Trying to rename namespace '{}'...", srcNsName);
+	// Temporary namespace without origin LSN may be renamed by leader's initial sync only
+	const bool isLeaderInitialSync = isTmpNamespaceName(srcNsName) && ctx.GetOriginLSN().isEmpty();
+	auto checkRenameRole = [isLeaderInitialSync, &ctx](const NamespaceImpl& ns) {
+		if (isLeaderInitialSync) {
+			ns.checkLeaderInitialSyncRole();
+		} else {
+			ns.checkClusterRole(ctx);
+		}
+	};
 	std::string dbpath;
 	const auto flushOpts = StorageFlushOpts().WithImmediateReopen();
 
@@ -222,7 +226,7 @@ void Namespace::doRename(const Namespace::Ptr& dst, std::string_view newName, co
 				}
 			}
 		}
-		dstNs->checkClusterRole(ctx);
+		checkRenameRole(*dstNs);
 		dbpath = dstNs->storage_.GetPath();
 		newNameObj = dstNs->name_;
 	} else if (newName.empty()) [[unlikely]] {
@@ -233,7 +237,7 @@ void Namespace::doRename(const Namespace::Ptr& dst, std::string_view newName, co
 		newNameObj = NamespaceName(newName);
 	}
 
-	srcNs.checkClusterRole(ctx);
+	checkRenameRole(srcNs);
 
 	if (dbpath.empty()) {
 		dbpath = fs::JoinPath(storagePath, newNameObj);
@@ -279,7 +283,7 @@ void Namespace::doRename(const Namespace::Ptr& dst, std::string_view newName, co
 		dstLck.unlock();
 	} else {
 		logFmt(LogInfo, "[rename] Rename namespace '{}' to '{}'", srcNs.name_, newNameObj);
-		srcNs.name_ = newNameObj;
+		srcNs.name_ = std::move(newNameObj);
 	}
 	srcNs.indexRegistry_.RenamePayloadType(srcNs.name_);
 	logFmt(LogInfo, "[tm:{}]:{}: Rename done. TagsMatcher: {{ state_token: {:#08x}, version: {} }}", srcNs.name_, srcNs.wal_.GetServer(),

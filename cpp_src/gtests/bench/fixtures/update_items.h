@@ -19,6 +19,7 @@ public:
 		nsdef_.AddIndex(std::string(kFieldArraySparse), "tree", "string", IndexOpts().Array().Sparse());
 		nsdef_.AddIndex(getPath(kFieldArraySub), "tree", "string", IndexOpts().Array());
 		nsdef_.AddIndex(getPath(kFieldArraySubSparse), "tree", "string", IndexOpts().Array().Sparse());
+		nsdef_.AddIndex(std::string(kFieldIntIndex), "tree", "int", IndexOpts());
 	}
 
 	void RegisterAllCases();
@@ -68,6 +69,21 @@ private:
 	void NineFieldLimit1(State& state);
 	void NineFieldLimit1000(State& state);
 
+	void SetExprIndexLimit1(State& state);
+	void SetExprIndexLimit1000(State& state);
+
+	void SetExprNotIndexLimit1(State& state);
+	void SetExprNotIndexLimit1000(State& state);
+
+	void SetExprNestedLimit1(State& state);
+	void SetExprNestedLimit1000(State& state);
+
+	void SetExprNowLimit1(State& state);
+	void SetExprNowLimit1000(State& state);
+
+	void SetExprConcatLimit1(State& state);
+	void SetExprConcatLimit1000(State& state);
+
 private:
 	void scalarIndex(State& state, unsigned int limit);
 	void scalarSparseIndex(State& state, unsigned int limit);
@@ -86,6 +102,8 @@ private:
 	void threeField(State& state, unsigned int limit);
 
 	void nineField(State& state, unsigned int limit);
+
+	void setExpression(State& state, std::string_view field, std::string_view expression, unsigned int limit);
 
 	std::string getPath(std::span<const std::string_view> data) {
 		std::string path;
@@ -129,6 +147,7 @@ private:
 	static const unsigned kMaxArrayLen = 100;
 	static const unsigned kFirstArrayLen = 20;
 	static const unsigned kSecondArrayMaxLen = 20;
+	static const unsigned kIntArrayLen = 10;
 
 	static constexpr std::string_view kFieldId = "id";
 	static constexpr std::string_view kFieldScalar = "scalar";
@@ -140,6 +159,12 @@ private:
 	static constexpr std::array<std::string_view, 2> kFieldArraySub = {"first", "second"};
 	static constexpr std::array<std::string_view, 2> kFieldArraySubSparse = {"first_sparse", "second_sparse"};
 	static constexpr std::array<std::string_view, 2> kFieldArraySubNotIndex = {"first_not_index", "second_not_index"};
+	static constexpr std::string_view kFieldIntIndex = "int_index";
+	static constexpr std::string_view kFieldIntNotindex = "int_notindex";
+	static constexpr std::array<std::string_view, 2> kFieldNestedIntNotindex = {"nested", "int_notindex"};
+	static constexpr std::string_view kFieldTimeNotindex = "time_notindex";
+	static constexpr std::string_view kFieldIntArrayNotindex = "int_array_notindex";
+	static constexpr std::string_view kFieldIntArrayConcat = "int_array_concat";
 };
 
 }  // namespace reindexer_benchmarks

@@ -8,6 +8,7 @@
 #include "core/dbconfig.h"
 #include "coroutine/tokens_pool.h"
 #include "net/ev/ev.h"
+#include "terminationcontext.h"
 #include "tools/assertrx.h"
 #include "updates/updaterecord.h"
 #include "updates/updatesqueue.h"
@@ -15,6 +16,7 @@
 namespace reindexer {
 
 class ReindexerImpl;
+struct AsyncReplConfigSource;
 
 namespace cluster {
 
@@ -71,9 +73,17 @@ public:
 	// This map should not invalidate references
 	using MapT = std::unordered_map<NamespaceName, NamespaceData, NamespaceNameHash, NamespaceNameEqual>;
 	using UpdatesChT = coroutine::channel<bool>;
+	// The node's own update shows that it was alive recently: the first one in a rewind episode stops the rewind for a sync retry
+	enum class [[nodiscard]] UnavailabilityCheck { NotStarted, SyncRetried, Confirmed };
 
 	Node(int _serverId, uint32_t _uid, const client::ReindexerConfig& config) : serverId(_serverId), uid(_uid), client(config) {}
 	void Reconnect(net::ev::dynamic_loop& loop, const ReplThreadConfig& config);
+	void Disconnect() noexcept;
+	void SetReplPermissionEpoch(uint64_t epoch) noexcept {
+		if (std::exchange(replPermissionEpoch, epoch) != epoch) {
+			unavailabilityCheck = UnavailabilityCheck::NotStarted;
+		}
+	}
 
 	NamespaceData& NsData(const NamespaceName& nsName) {
 		assertrx_dbg(!nsName.empty());
@@ -85,15 +95,26 @@ public:
 	}
 	auto EraseNsData(const typename MapT::const_iterator& it) { return namespaceData_.erase(it); }
 	const MapT& NsData() const noexcept { return namespaceData_; }
+	bool IsClusterTarget() const noexcept { return replicationSender.clusterTarget; }
 
 	int serverId;
 	uint32_t uid;
 	DSN dsn;
+	// Configured DSNs of the secondary cluster (cluster target only). 'dsn' is set to the validated leader among them
+	std::vector<DSN> clusterDsns;
 	client::CoroReindexer client;
 	std::unique_ptr<UpdatesChT> updateNotifier = std::make_unique<UpdatesChT>();
 	uint64_t nextUpdateId = 0;
 	bool requireResync = false;
+	ReplicationSender replicationSender;
+	// Async replication to the RAFT cluster is performed to its leader only, which has to be found and validated first
+	bool isLeaderValidated = false;
+	// Queued async replication configs with lower ids are covered by the config, pushed on the node's sync (0 = not pushed)
+	uint64_t asyncConfigPushedAtQueueId = 0;
 	std::optional<int64_t> connObserverId;
+	// Epoch of the async replication permission, which the current sync attempt has started with
+	uint64_t replPermissionEpoch = 0;
+	UnavailabilityCheck unavailabilityCheck = UnavailabilityCheck::NotStarted;
 
 private:
 	MapT namespaceData_;
@@ -119,6 +140,7 @@ public:
 	void SetNodesRequireResync() {
 		for (auto& node : nodes) {
 			node.requireResync = true;
+			node.unavailabilityCheck = Node::UnavailabilityCheck::NotStarted;
 		}
 	}
 	void SendUpdatesAsyncNotification() { updatesAsync_.send(); }
@@ -133,9 +155,18 @@ private:
 
 	constexpr static bool isClusterReplThread() noexcept;
 	void updateNodeStatus(size_t uid, NodeStats::Status st);
+	bool awaitReplPermission(Node& node);
+	bool suspendWhileForbidden(Node& node);
+	void discardSuspendedUpdates(Node& node);
+	bool isReplPermissionChanged(const Node& node) const noexcept;
 	void nodeReplicationRoutine(Node& node);
+	void awaitSyncRetry(Node& node, const Error& err);
+	Error addConnectionObserver(Node& node) noexcept;
 	Error namespacesSyncImpl(Node& node, std::span<const NamespaceDef> nsList, SyncMode syncMode);
-	Error nodeReplicationImpl(Node& node, const std::vector<NamespaceDef>& nsList);
+	Error namespaceSyncRoutine(Node& node, const NamespaceName& nsName, SyncMode syncMode, const Error& integralError) noexcept;
+	Error markExistingRemoteNs(Node& node, std::string_view nsName, ReplicationStateV2& replState) noexcept;
+	Error markNewRemoteNs(Node& node, client::CoroReindexer& client, std::string_view nsName) noexcept;
+	Error nodeReplicationImpl(Node& node);
 	Expected<std::vector<NamespaceDef>> generateSyncNssList(const Node& node) const noexcept;
 	void updatesNotifier() noexcept;
 	void terminateNotifier() noexcept;
@@ -149,12 +180,22 @@ private:
 	void rollbackNamespaceTx(Node& node, const NamespaceName& nsName) { rollbackNamespaceTx(node, node.NsData(nsName)); }
 	void rollbackNamespaceTx(Node& node, NamespaceData& nsData);
 	Error syncShardingConfig(Node& node) noexcept;
+	Error syncAsyncReplicationConfig(Node& node) noexcept;
+	Error applyAsyncReplicationConfig(Node& node, const AsyncReplConfigSource& source) noexcept;
+	Error sendAsyncReplicationConfig(Node& node, const AsyncReplConfigSource& source, std::optional<int64_t>& appliedSourceId) noexcept;
+	Error setNamespaceOwnership(Node& node, std::string_view nsName, IsPrimary isPrimary) noexcept;
+	Error syncNamespaceOwnership(Node& node, std::string_view nsName, IsPrimary isPrimaryOnFollower) noexcept;
+	Error connectToClusterTargetLeader(Node& node) noexcept;
+	bool isClusterTargetLeader(Node& node) noexcept;
+	void invalidateClusterTargetLeader(Node& node) noexcept;
 	UpdateApplyStatus nodeUpdatesHandlingLoop(Node& node) noexcept;
 	bool handleUpdatesWithError(Node& node, const Error& err);
-	Error checkIfReplicationAllowed(Node& node, LogLevel& logLevel);
+	Error prepareReplicationTarget(Node& node) noexcept;
+	Error checkTargetNotInSyncCluster(Node& node) noexcept;
 
 	UpdateApplyStatus applyUpdate(const updates::UpdateRecord& rec, Node& node, NamespaceData& nsData) noexcept;
 	static bool isNetworkError(const Error& err) noexcept { return err.code() == errNetwork || err.code() == errConnectSSL; }
+	static bool isNodeUnavailableError(const Error& err) noexcept { return isNetworkError(err) || err.code() == errVersion; }
 	static bool isTimeoutError(const Error& err) noexcept { return err.code() == errTimeout || err.code() == errCanceled; }
 	static bool isLeaderChangedError(const Error& err) noexcept { return err.code() == errWrongReplicationData; }
 	static bool isTxCopyError(const Error& err) noexcept { return err.code() == errTxDoesNotExist; }
@@ -178,6 +219,7 @@ private:
 	bool notificationInProgress_ = false;
 	bool hasPendingNotificaions_ = false;
 	std::atomic<bool> terminate_ = {false};
+	const TerminationContext terminateCtx_{terminate_};
 	BehaviourParamT bhvParam_;
 	ReplThreadConfig config_;
 	std::shared_ptr<UpdatesQueueT> updates_;

@@ -1,11 +1,13 @@
 #include "dbconfig.h"
 #include <bitset>
+#include <optional>
 #include "cjson/jsonbuilder.h"
 #include "core/nsselecter/joins/preselect.h"
 #include "defnsconfigs.h"
 #include "estl/lock.h"
 #include "estl/smart_lock.h"
 #include "gason/gason.h"
+#include "tools/catch_and_return.h"
 #include "tools/jsontools.h"
 #include "tools/logger.h"
 #include "tools/serilize/wrserializer.h"
@@ -58,9 +60,52 @@ int64_t correctMaxIterationsIdSetPreSelect(std::string_view nsName, int64_t maxI
 	}
 	return res;
 }
+
+std::string_view itemTypeOf(ConfigType type) noexcept {
+	switch (type) {
+		case ProfilingConf:
+			return "profiling";
+		case NamespaceDataConf:
+			return "namespaces";
+		case AsyncReplicationConf:
+			return kAsyncReplicationCfgName;
+		case ReplicationConf:
+			return "replication";
+		case EmbeddersConf:
+			return "embedders";
+		case kConfigTypesTotalCount:
+			break;
+	}
+	return {};
+}
+
+std::optional<ConfigType> configTypeOf(std::string_view itemType) noexcept {
+	// The legacy type of the embedders' item, which was documented for the Go binding
+	if (itemType == "caches") {
+		return EmbeddersConf;
+	}
+	for (unsigned type = 0; type < kConfigTypesTotalCount; ++type) {
+		if (itemTypeOf(ConfigType(type)) == itemType) {
+			return ConfigType(type);
+		}
+	}
+	return std::nullopt;
+}
 }  // namespace
 
-Error DBConfigProvider::FromJSON(const gason::JsonNode& root, bool autoCorrect) {
+Error DBConfigProvider::FromJSONItem(const gason::JsonNode& root, bool autoCorrect) noexcept {
+	try {
+		const auto type = configTypeOf(root["type"].As<std::string_view>());
+		if (!type) {
+			return {};
+		}
+		return FromJSON(root, autoCorrect, ConfigTypesMask().set(*type));
+	} catch (const gason::Exception& e) {
+		return Error(errParseJson, "DBConfigProvider: {}", e.what());
+	} CATCH_AND_RETURN
+}
+
+Error DBConfigProvider::FromJSON(const gason::JsonNode& root, bool autoCorrect, ConfigTypesMask types) {
 	using namespace std::string_view_literals;
 	std::bitset<kConfigTypesTotalCount> typesChanged;
 
@@ -70,7 +115,7 @@ Error DBConfigProvider::FromJSON(const gason::JsonNode& root, bool autoCorrect) 
 
 		ProfilingConfigData profilingDataSafe;
 		const auto& profilingNode = root["profiling"sv];
-		if (!profilingNode.isEmpty()) {
+		if (types.test(ProfilingConf) && !profilingNode.isEmpty()) {
 			profilingDataLoadResult_ = profilingDataSafe.FromJSON(profilingNode);
 
 			if (profilingDataLoadResult_.ok()) {
@@ -82,7 +127,7 @@ Error DBConfigProvider::FromJSON(const gason::JsonNode& root, bool autoCorrect) 
 
 		fast_hash_map<std::string, NamespaceConfigData, nocase_hash_str, nocase_equal_str, nocase_less_str> namespacesData;
 		const auto& namespacesNode = root["namespaces"sv];
-		if (!namespacesNode.isEmpty()) {
+		if (types.test(NamespaceDataConf) && !namespacesNode.isEmpty()) {
 			std::string namespacesErrLogString;
 			bool nssHaveErrors = false;
 			for (auto& nsNode : namespacesNode) {
@@ -115,7 +160,7 @@ Error DBConfigProvider::FromJSON(const gason::JsonNode& root, bool autoCorrect) 
 
 		cluster::AsyncReplConfigData asyncReplConfigDataSafe;
 		const auto& asyncReplicationNode = root[kAsyncReplicationCfgName];
-		if (!asyncReplicationNode.isEmpty()) {
+		if (types.test(AsyncReplicationConf) && !asyncReplicationNode.isEmpty()) {
 			asyncReplicationDataLoadResult_ = asyncReplConfigDataSafe.FromJSON(asyncReplicationNode);
 
 			if (asyncReplicationDataLoadResult_.ok()) {
@@ -127,7 +172,7 @@ Error DBConfigProvider::FromJSON(const gason::JsonNode& root, bool autoCorrect) 
 
 		ReplicationConfigData replicationDataSafe;
 		const auto& replicationNode = root["replication"sv];
-		if (!replicationNode.isEmpty()) {
+		if (types.test(ReplicationConf) && !replicationNode.isEmpty()) {
 			if (!autoCorrect) {
 				replicationDataLoadResult_ = replicationDataSafe.FromJSON(replicationNode);
 
@@ -144,7 +189,7 @@ Error DBConfigProvider::FromJSON(const gason::JsonNode& root, bool autoCorrect) 
 
 		fast_hash_map<std::string, EmbedderConfigData, hash_str, equal_str, less_str> embeddersData;
 		const auto& embeddersNode = root["caches"sv];
-		if (!embeddersNode.isEmpty()) {
+		if (types.test(EmbeddersConf) && !embeddersNode.isEmpty()) {
 			std::string embeddersErrLogString;
 			bool embeddersHaveErrors = false;
 			for (const auto& cacheNode : embeddersNode) {
@@ -240,6 +285,12 @@ Error DBConfigProvider::GetConfigParseErrors() const {
 	return {};
 }
 
+void DBConfigProvider::ThrowIfConfigParseErrors() const {
+	if (Error err = GetConfigParseErrors()) {
+		throw err;
+	}
+}
+
 void DBConfigProvider::setHandler(ConfigType cfgType, std::function<void()> handler) {
 	lock_guard lk(mtx_);
 	handlers_[cfgType] = std::move(handler);
@@ -270,11 +321,13 @@ cluster::AsyncReplConfigData DBConfigProvider::GetAsyncReplicationConfig() const
 	return asyncReplicationData_;
 }
 
-Error DBConfigProvider::CheckAsyncReplicationToken(std::string_view nsName, std::string_view token) const {
-	if (auto nsToken = GetAsyncReplicationToken(nsName); !nsToken.empty() && nsToken != token) {
-		return Error(errReplParams, "Different replication tokens. Expected '{}', but got '{}'", nsToken, token);
-	}
-	return {};
+Error DBConfigProvider::CheckAsyncReplicationToken(std::string_view nsName, std::string_view token) const noexcept {
+	try {
+		if (auto nsToken = GetAsyncReplicationToken(nsName); !nsToken.empty() && nsToken != token) {
+			return Error(errReplParams, "Different replication tokens. Expected '{}', but got '{}'", nsToken, token);
+		}
+		return {};
+	} CATCH_AND_RETURN
 }
 
 std::string DBConfigProvider::GetAsyncReplicationToken(std::string_view nsName) const {
@@ -621,10 +674,10 @@ void ReplicationConfigData::GetYAML(WrSerializer& ser) const {
 	}
 
 	// clang-format off
-	ser <<	"# Cluster ID - must be same for client and for master\n"
+	ser <<	"# All nodes connected by asynchronous or RAFT replication must use the same cluster ID.\n"
 			"cluster_id: " + std::to_string(clusterID) + "\n"
 			"\n"
-			"# Server ID - must be unique for all nodes value in range [0, 999]\n"
+			"# Server ID (0-999). Prefer distinct IDs across the setup. IDs must be unique within each RAFT cluster.\n"
 			"server_id: " + std::to_string(serverID) + "\n"
 			"# Synchronization namespaces admissible tokens\n"
 			+ (admissibleArr.size() > 0 ? YAML::Dump(admissibleArr) : std::string()) + "\n"

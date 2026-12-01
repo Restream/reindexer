@@ -1,4 +1,5 @@
 #include "index.h"
+#include "indexing_condition.h"
 #include "indexordered.h"
 #include "indextext/indextext.h"
 #include "rtree/indexrtree.h"
@@ -22,6 +23,8 @@ Index::Index(const IndexDef& idef, PayloadType&& payloadType, FieldsSet&& fields
 		   idef.Opts().IsPK() ? ",pk" : "", idef.Opts().IsDense() ? ",dense" : "", idef.Opts().IsArray() ? ",array" : "");
 }
 
+Index::~Index() = default;
+
 Index::Index(const Index& obj, IndexCloneKind kind)
 	: type_(obj.type_),
 	  sortId_(obj.sortId_),
@@ -30,7 +33,9 @@ Index::Index(const Index& obj, IndexCloneKind kind)
 	  fields_(obj.fields_),
 	  keyType_(obj.keyType_),
 	  selectKeyType_(obj.selectKeyType_),
-	  sortedIdxCount_(obj.sortedIdxCount_) {
+	  sortedIdxCount_(obj.sortedIdxCount_),
+	  indexingCondition_(obj.indexingCondition_ ? std::make_unique<IndexingCondition>(*obj.indexingCondition_) : nullptr),
+	  indexingConditionSource_(obj.indexingConditionSource_) {
 	reindexer::deepCopy(name_, obj.name_);	// Avoiding false positive TSAN-warning for COW strings on centos7
 	if (kind == IndexCloneKind::Snapshot) {
 		sortOrders_ = obj.sortOrders_;
@@ -113,6 +118,23 @@ std::unique_ptr<Index> Index::New(const IndexDef& idef, PayloadType&& payloadTyp
 			throw Error(errParams, "'Dummy' index type can not be used to create index ('{}')", idef.Name());
 	}
 	throw Error(errParams, "Invalid index type {} for index '{}'", int(idef.IndexType()), idef.Name());
+}
+
+MatchesCondition Index::EvaluateCondition(const ConstPayload& pl) const {
+	if (!indexingCondition_ || indexingCondition_->Empty()) {
+		return MatchesCondition_True;
+	}
+	return MatchesCondition{indexingCondition_->Evaluate(pl)};
+}
+
+void Index::SetIndexingCondition(IndexingCondition cond, std::string source) {
+	if (cond.Empty()) {
+		indexingCondition_.reset();
+	} else {
+		assertrx_dbg(IsFulltext());
+		indexingCondition_ = std::make_unique<IndexingCondition>(std::move(cond));
+	}
+	indexingConditionSource_ = std::move(source);
 }
 
 bool Index::IsFloatVector() const noexcept {

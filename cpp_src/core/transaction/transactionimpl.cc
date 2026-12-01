@@ -1,6 +1,7 @@
 #include "transactionimpl.h"
 #include "core/queryresults/queryresults.h"
 #include "core/reindexer_impl/reindexerimpl.h"
+#include "core/system_ns_names.h"
 
 namespace reindexer {
 
@@ -89,6 +90,9 @@ void TransactionImpl::PutMeta(std::string_view key, std::string_view value, lsn_
 	try {
 		if (key.empty()) [[unlikely]] {
 			throw Error(errLogic, "Empty meta key is not allowed in tx");
+		}
+		if (isReservedSystemMetaKey(GetNsName(), key)) [[unlikely]] {
+			throw Error(errForbidden, "Meta key '{}' of the system namespace is reserved", key);
 		}
 
 		lazyInit();

@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -45,16 +46,14 @@ public:
 	/**
 	 * @brief Looks up an index by case-insensitive name, or by the '#pk' PK alias.
 	 * @param name - index name.
-	 * @param pos - set to the index position in Indexes() if found; unchanged otherwise.
-	 * @return false if there is no such name.
+	 * @return the index position in Indexes(), or std::nullopt if there is no such name.
 	 */
-	bool TryGetIndexPos(std::string_view name, int& pos) const noexcept {
+	std::optional<int> TryGetIndexPos(std::string_view name) const noexcept {
 		const auto it = names_.find(name);
 		if (it == names_.end()) {
-			return false;
+			return std::nullopt;
 		}
-		pos = it->second;
-		return true;
+		return it->second;
 	}
 
 	/**
@@ -67,27 +66,24 @@ public:
 	/**
 	 * @brief Looks up a non-composite index using the same name and PK alias rules as TryGetIndexPos().
 	 * @param name - index name or the '#pk' alias.
-	 * @param pos - set to the index position if found; unchanged otherwise.
-	 * @return false if the index is not found or is composite.
+	 * @return the index position, or std::nullopt if the index is missing or composite.
 	 */
-	bool TryGetNonCompositeIndexPos(std::string_view name, int& pos) const noexcept;
+	std::optional<int> TryGetNonCompositeIndexPos(std::string_view name) const noexcept;
 	/**
 	 * @brief Tries TryGetIndexPos() first, then falls back to TryGetIndexPosByJsonPath().
 	 * @param name - index name, the '#pk' alias, or a JSON-path.
-	 * @param pos - set to the index position if found; unchanged otherwise.
 	 * @param multi - allows indexes with multiple JSON-paths during the JSON-path lookup only.
-	 * @return false if neither lookup finds a matching index.
+	 * @return the index position, or std::nullopt if neither lookup finds a matching index.
 	 */
-	bool TryGetIndexPosByNameOrJsonPath(std::string_view name, int& pos, EnableMultiJsonPath multi = EnableMultiJsonPath_False) const;
+	std::optional<int> TryGetIndexPosByNameOrJsonPath(std::string_view name, EnableMultiJsonPath multi = EnableMultiJsonPath_False) const;
 	/**
 	 * @brief Looks up a regular or sparse index by JSON-path.
 	 * @param jsonPath - JSON-path to look up.
-	 * @param pos - set to the index position if found; unchanged otherwise.
 	 * @param multi - allows indexes with multiple JSON-paths; they are excluded by default.
-	 * @return false if no matching index is found.
+	 * @return the index position, or std::nullopt if no index matches.
 	 */
-	bool TryGetIndexPosByJsonPath(std::string_view jsonPath, int& pos,
-								  EnableMultiJsonPath multi = EnableMultiJsonPath_False) const noexcept;
+	std::optional<int> TryGetIndexPosByJsonPath(std::string_view jsonPath,
+												EnableMultiJsonPath multi = EnableMultiJsonPath_False) const noexcept;
 	/**
 	 * @brief Returns an index definition by case-insensitive name without resolving the '#pk' alias.
 	 * @param name - index name; the returned definition preserves the stored spelling.
@@ -122,8 +118,8 @@ public:
 	/**
 	 * @brief Replaces the index at pos with an equivalent one - recreated with a different internal structure,
 	 * reloaded from storage, or of another concrete type after a fast index update (see IndexFastUpdate::Try). The
-	 * new index must keep the same composite/sparse/float-vector kind, so the layout and metadata stay intact; the
-	 * concrete index type itself is free to change.
+	 * new index must keep the same composite/sparse/float-vector kind and the same indexing condition, so the layout
+	 * and metadata stay intact; the concrete index type itself is free to change.
 	 * @param pos - position of the index to replace.
 	 * @param newIndex - the replacement.
 	 * @return the previous index object.

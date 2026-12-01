@@ -3,14 +3,18 @@
 #include <chrono>
 #include <cmath>
 #include <fstream>
+#include <limits>
 #include <ranges>
 #include <thread>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
+#include "core/cjson/cjsonbuilder.h"
 #include "core/cjson/jsonbuilder.h"
+#include "core/dbconfig.h"
 #include "core/ft/ft_fast/frisosplitter.h"
 #include "core/ft/limits.h"
+#include "core/index/indextext/indextext.h"
 #include "core/transaction/transaction.h"
 #include "estl/gift_str.h"
 #include "ft_api.h"
@@ -33,20 +37,24 @@ class [[nodiscard]] FTGenericApi : public FTApi {
 protected:
 	std::string_view GetDefaultNamespace() noexcept override { return "ft_generic_default_namespace"; }
 
-	size_t GetFTMemorySize(const char* field, std::string_view nsName = "nm1", std::string_view indexName = "ft3") {
+	YAML::Node GetFTIndexMemStats(std::string_view nsName, std::string_view indexName) {
 		auto qr = rt.Select(Query("#memstats").Where("name", CondEq, nsName));
 		EXPECT_EQ(qr.Count(), 1u);
 		if (qr.Count() != 1) {
-			return 0;
+			return {};
 		}
 		const auto ns = YAML::Load(std::string{qr.begin().GetItem().GetJSON()});
 		for (const auto& index : ns["indexes"]) {
 			if (index["name"].as<std::string>() == indexName) {
-				return index["indexing_struct_details"][field].as<size_t>();
+				return index;
 			}
 		}
 		ADD_FAILURE() << "Fulltext index not found in #memstats: " << indexName;
-		return 0;
+		return {};
+	}
+
+	size_t GetFTMemorySize(const char* field, std::string_view nsName = "nm1", std::string_view indexName = "ft3") {
+		return GetFTIndexMemStats(nsName, indexName)["indexing_struct_details"][field].as<size_t>();
 	}
 
 	void CreateAndFillSimpleNs(const std::string& ns, int from, int to, fast_hash_map<int, std::string>* outItems) {
@@ -290,6 +298,33 @@ TEST_P(FTGenericApi, DisableTranslitKbLayout) {
 	ASSERT_TRUE(err.ok()) << err.what();
 
 	CheckAllPermutations("", {"монитор"}, "", {{"!монитор!", ""}});
+}
+
+TEST_P(FTGenericApi, SkipTranslitAfterKbLayout) {
+	auto cfg = GetDefaultConfig();
+	cfg.stemmers.clear();
+	Init(cfg);
+
+	Add("монитор"sv);
+	Add("monitor"sv);
+	Add("vjybnjh"sv);
+	Add("блок"sv);
+	Add("blok"sv);
+	Add("кот дом"sv);
+	Add("kot дом"sv);
+	Add("кот dom"sv);
+
+	constexpr bool kWithOrder = false;
+	CheckResults("vjybnjh", {{"!vjybnjh!", ""}, {"!монитор!", ""}}, kWithOrder);
+	CheckResults("<kjr", {{"!блок!", ""}}, kWithOrder);
+	CheckResults("vjybnj~", {{"!vjybnjh!", ""}, {"!монитор!", ""}}, kWithOrder);
+	CheckResults("monito~", {{"!монитор!", ""}, {"!monitor!", ""}}, kWithOrder);
+	CheckResults("rjnljv", {{"!кот дом!", ""}}, kWithOrder);
+
+	Add("a12s"sv);
+	Add("а12с"sv);
+	// Both a12ы and its layout correction ф12s reach a12s by a typo. The first path allows transliteration.
+	CheckResults("a12ы~", {{"!a12s!", ""}, {"!а12с!", ""}}, kWithOrder);
 }
 
 TEST_P(FTGenericApi, KbLayoutCorrectionHeuristic) {
@@ -1398,18 +1433,22 @@ TEST_P(FTGenericApi, MemoryStatsBreakdown) {
 	checkStats(0, Built::No);
 	Add("alpha alpha beta"sv);
 	Add("alpha alpha beta"sv);
-	const int gammaId = Add("gamma"sv).second;
+	Add("gamma"sv);
 	checkStats(0, Built::No);  // Pending texts are not dictionary entries yet.
 	ASSERT_EQ(SimpleSelect("alpha", WithoutHighlight).Count(), 2);
 	checkStats(3, Built::Yes);	// Count unique words, not occurrences or documents.
 
-	Add("delta"sv);
+	const auto dataSize = [this] { return GetFTIndexMemStats("nm1", "ft1")["data_size"].as<size_t>(0); };
+	const size_t beforeDelta = dataSize();
+	const int deltaId = Add("delta"sv).second;
+	ASSERT_GT(dataSize(), beforeDelta);
 	checkStats(3, Built::No);
 	ASSERT_EQ(SimpleSelect("delta", WithoutHighlight).Count(), 1);
 	checkStats(4, Built::Yes);
 
-	Delete(gammaId);
-	ASSERT_EQ(SimpleSelect("gamma", WithoutHighlight).Count(), 0);
+	Delete(deltaId);
+	EXPECT_EQ(dataSize(), beforeDelta);
+	ASSERT_EQ(SimpleSelect("delta", WithoutHighlight).Count(), 0);
 	checkStats(4, Built::Yes);	// Cleanup does not remove dictionary entries.
 
 	cfg.maxTypos = 0;  // Changing this option clears the inverted index.
@@ -3401,6 +3440,52 @@ TEST_P(FTGenericApi, TermsSplitWithSingleDigit) {
 	CheckResults("сезон2", {{"это сезон 2 шоу", ""}}, false, false);
 	// Two leading digits are not a single-digit exception; "1 сезон" must not match
 	CheckResults("12сезон", {}, false, false);
+}
+
+TEST(FTCompositeRefreshKey, KeepsBuiltIndexAndReleasesOldPayloadForNaN) {
+	using namespace reindexer;
+	PayloadType pt{"ft_nan"};
+	pt.Add(PayloadFieldType{KeyValueType::String{}, "-tuple", {}, IsArray_False});
+	pt.Add(PayloadFieldType{KeyValueType::Int{}, "extra", {"extra"}, IsArray_False});
+	const TagName scoreTag{1};
+	FieldsSet fields{TagsPath{scoreTag}};
+	fields.push_back(std::string{"score"});
+	const IndexDef def{"search", {"score"}, IndexCompositeFastFT, IndexOpts{}};
+	const auto id = IdType::FromNumber(0);
+
+	for (const Variant& nan : {Variant{std::numeric_limits<float>::quiet_NaN()}, Variant{std::numeric_limits<double>::quiet_NaN()}}) {
+		SCOPED_TRACE(nan.Type().Name());
+		WrSerializer ser;
+		{
+			CJsonBuilder object{ser};
+			object.Put(scoreTag, nan);
+		}
+		const Variant tuple{ser.Slice()};
+		PayloadValue oldPayload{pt.TotalSize()};
+		Payload{pt, oldPayload}.Set(0, tuple);
+		auto newPayload = oldPayload;
+		newPayload.Clone();
+		Payload{pt, newPayload}.Set(1, Variant{1});
+
+		IndexText<PayloadValue> index{def, PayloadType{pt}, FieldsSet{fields}, NamespaceCacheConfigData{}};
+		bool clearCache = false;
+		std::ignore = index.Upsert(Variant{oldPayload}, id, clearCache);
+		index.CommitFulltext();
+		ASSERT_TRUE(index.IsBuilt());
+
+		ASSERT_TRUE(index.RefreshCompositeKey(Variant{newPayload}, id));
+		EXPECT_TRUE(index.IsBuilt());
+		// Clone preserves the address only when the payload buffer has a single owner.
+		const auto* oldBuffer = oldPayload.get();
+		oldPayload.Clone();
+		EXPECT_EQ(oldPayload.get(), oldBuffer);
+		const auto* newBuffer = newPayload.get();
+		newPayload.Clone();
+		EXPECT_NE(newPayload.get(), newBuffer);
+
+		std::ignore = index.Upsert(Variant{newPayload}, IdType::FromNumber(1), clearCache);
+		EXPECT_EQ(index.NumLiveDocs(), 1u);
+	}
 }
 
 INSTANTIATE_TEST_SUITE_P(, FTGenericApi, ::testing::Values(kRxFtTestTypes), [](const auto& info) {

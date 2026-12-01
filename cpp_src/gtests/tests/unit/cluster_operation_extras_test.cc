@@ -1,3 +1,4 @@
+#include "client/cororeindexer.h"
 #include "cluster/consts.h"
 #include "cluster_operation_extras_api.h"
 #include "core/cjson/jsonbuilder.h"
@@ -133,19 +134,19 @@ TEST_F(ClusterOperationExtrasApi, SynchronizationStatusTest) {
 		std::vector<std::thread> upsertThreads;
 		upsertThreads.reserve(kUpsertThreadsCnt);
 		for (size_t tid = 0; tid < kStatsThreadsCnt; ++tid) {
-			upsertThreads.emplace_back(std::thread([leaderId, &kNsName1, &cluster, &terminate] {
+			upsertThreads.emplace_back([leaderId, &kNsName1, &cluster, &terminate] {
 				size_t id = 0;
 				while (!terminate) {
 					cluster.FillData(leaderId, kNsName1, id, kDataPortion);
 					id += kDataPortion;
 					std::this_thread::sleep_for(std::chrono::milliseconds(10));
 				}
-			}));
+			});
 		}
 		std::vector<std::thread> statThreads;
 		statThreads.reserve(kStatsThreadsCnt);
 		for (size_t tid = 0; tid < kStatsThreadsCnt; ++tid) {
-			statThreads.emplace_back(std::thread([leaderId, &cluster] {
+			statThreads.emplace_back([leaderId, &cluster] {
 				for (size_t i = 0; i < 10; ++i) {
 					auto syncNodes = cluster.GetSynchronizedNodesCount(leaderId);
 					if (syncNodes < kClusterSize / 2 + 1) {
@@ -156,7 +157,7 @@ TEST_F(ClusterOperationExtrasApi, SynchronizationStatusTest) {
 					}
 					std::this_thread::sleep_for(std::chrono::milliseconds(20));
 				}
-			}));
+			});
 		}
 		for (auto& stTh : statThreads) {
 			stTh.join();
@@ -424,6 +425,97 @@ TEST_F(ClusterOperationExtrasApi, LogLevel) {
 		cluster.StopServers({0, 1});
 		loop.sleep(std::chrono::seconds(3));
 		cluster.GetNode(2)->SetReplicationLogLevel(LogLevel(LogInfo), "cluster");
+	}));
+
+	loop.run();
+}
+
+TEST_F(ClusterOperationExtrasApi, QueueRewindPassesOwnUpdatesOfKilledNode) {
+	// The killed follower's own updates, which had not been sent to it before the kill, do not stop the rewind of the leader's queue
+	// for this follower: the follower has no pending updates, and the queue keeps its size limit
+	if (!kTestServersInSeparateProcesses) {
+		GTEST_SKIP() << "The server has to be a separate process to be killed";
+	}
+	net::ev::dynamic_loop loop;
+	auto ports = GetDefaults();
+	loop.spawn(exceptionWrapper([&loop, &ports] {
+		constexpr size_t kClusterSize = 3;
+		constexpr size_t kMaxUpdatesSize = 1024 * 1024;
+		// Many concurrent proxied writes keep the follower's own updates in the queue, which are not sent to it yet
+		constexpr int kWritersCount = 6;
+		constexpr int kProxiedWritesBeforeKill = 3000;
+		constexpr int kLeaderWrites = 5000;
+		constexpr auto kRewindTime = std::chrono::seconds(10);
+		constexpr std::string_view kNsName = "ns";
+		const std::string kValue(1000, 'x');
+
+		Cluster cluster(loop, 0, kClusterSize, ports, std::vector<std::string>(), std::chrono::milliseconds(3000), -1, 2, kMaxUpdatesSize);
+		const int leaderId = cluster.AwaitLeader(kMaxElectionsTime);
+		ASSERT_NE(leaderId, -1);
+		const size_t proxyId = (leaderId + 1) % kClusterSize;
+		auto leader = cluster.GetNode(leaderId);
+		leader->api.OpenNamespace(kNsName);
+		leader->api.DefineNamespaceDataset(kNsName, {IndexDeclaration{kIdField, "hash", "int", IndexOpts().PK(), 0}});
+		cluster.WaitSync(kNsName);
+
+		const std::string proxyDsn =
+			fmt::format("cproto://127.0.0.1:{}/{}", cluster.GetNode(proxyId)->RpcPort(), cluster.GetNode(proxyId)->DbName());
+		std::atomic<int> nextId = 0, proxiedWrites = 0;
+		std::atomic<bool> isProxyKilled = false;
+		std::vector<std::thread> writers;
+		writers.reserve(kWritersCount);
+		for (int i = 0; i < kWritersCount; ++i) {
+			writers.emplace_back(exceptionWrapper([&] {
+				net::ev::dynamic_loop writerLoop;
+				writerLoop.spawn(exceptionWrapper([&] {
+					client::CoroReindexer rx;
+					auto err = rx.Connect(proxyDsn, writerLoop);
+					ASSERT_TRUE(err.ok()) << err.what();
+					while (err.ok()) {
+						auto item = rx.NewItem(kNsName);
+						err = item.Status();
+						if (err.ok()) {
+							err = item.FromJSON(fmt::format(R"j({{"{}":{},"{}":"{}"}})j", kIdField, nextId++, kStringField, kValue));
+						}
+						if (err.ok()) {
+							err = rx.Upsert(kNsName, item);
+						}
+						if (err.ok()) {
+							++proxiedWrites;
+						}
+					}
+					ASSERT_TRUE(isProxyKilled) << err.what();
+				}));
+				writerLoop.run();
+			}));
+		}
+		AwaitCondition(
+			std::chrono::seconds(30), [&] { return proxiedWrites >= kProxiedWritesBeforeKill; },
+			[&] { return fmt::format("Proxied writes: {}", proxiedWrites.load()); });
+		isProxyKilled = true;
+		// Not StopServer: on the graceful stop the node manages to handle its own updates in flight, so they stay in the leader's queue
+		// only after the sudden loss of the node
+		cluster.KillServer(proxyId);
+		for (auto& writer : writers) {
+			writer.join();
+		}
+
+		cluster::ReplicationStats stats;
+		AwaitCondition(
+			kRewindTime,
+			[&] {
+				stats = leader->GetReplicationStats(cluster::kClusterReplStatsType);
+				const auto proxyStats = std::ranges::find(stats.nodeStats, int(proxyId), &cluster::NodeStats::serverId);
+				return proxyStats != stats.nodeStats.end() && proxyStats->updatesCount == 0;
+			},
+			[&] { return fmt::format("Updates of the killed node {} are pending: {}", proxyId, StatsJSON(stats)); });
+
+		for (int i = 0; i < kLeaderWrites; ++i) {
+			leader->api.UpsertJSON(kNsName, fmt::format(R"j({{"{}":{},"{}":"{}"}})j", kIdField, nextId++, kStringField, kValue));
+		}
+		// The size exceeds the limit by up to the couple of chunks: the full chunks only are dropped, and the last one is kept
+		stats = leader->GetReplicationStats(cluster::kClusterReplStatsType);
+		EXPECT_LT(stats.allocatedUpdatesSizeBytes, 3 * kMaxUpdatesSize);
 	}));
 
 	loop.run();

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <vector>
 #include "tools/lsn.h"
 #include "wal/walrecord.h"
 

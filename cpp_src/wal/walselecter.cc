@@ -22,7 +22,7 @@ void WALSelecter::operator()(LocalQueryResults& result, SelectCtx& params, bool 
 		throw Error(errLogic, "Query to WAL should contain condition '{} > number' or '{} is not null'", kLsnIndexName, kLsnIndexName);
 	}
 
-	result.addNSContext(ns_->payloadType(), ns_->tagsMatcher(), FieldsFilter::Create(q.SelectFilters(), *ns_), ns_->schema_,
+	result.addNSContext(ns_->payloadType(), ns_->tagsMatcher(), FieldsFilter::Create(q.SelectFilters(), ns_->metadataView()), ns_->schema_,
 						ns_->incarnationTag_);
 
 	const auto& lsnEntry = q.Entries().Get<QueryEntry>(0);
@@ -165,7 +165,7 @@ void WALSelecter::operator()(LocalQueryResults& result, SelectCtx& params, bool 
 		throw Error(errLogic, "Query to WAL should contain condition '{} > number' or '{} is not null'", kLsnIndexName, kLsnIndexName);
 	}
 	if (params.floatVectorsHolder) {
-		const FieldsFilter fieldsFilter{q.SelectFilters(), *ns_};
+		const FieldsFilter fieldsFilter{q.SelectFilters(), ns_->metadataView()};
 		params.floatVectorsHolder->Add(*ns_, result.begin(), result.end(), fieldsFilter);
 	}
 	putReplState(result);

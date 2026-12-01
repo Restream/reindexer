@@ -16,6 +16,11 @@ ClusterThreadParam::ClusterThreadParam(const NsNamesHashSetT* namespaces, corout
 
 void ClusterThreadParam::OnNewNsAppearance(const NamespaceName& ns) { sharedSyncState_.MarkSynchronized(ns); }
 
+Error ClusterThreadParam::CheckAsyncReplConfigAccepted() const noexcept {
+	const auto rejected = sharedSyncState_.GetRejectedAsyncReplConfig();
+	return rejected.has_value() ? rejected->CauseWithContext() : Error();
+}
+
 void ClusterThreadParam::OnUpdateReplicationFailure() {
 	if (sharedSyncState_.GetRolesPair().second.role == RaftInfo::Role::Leader) {
 		requestElectionsRestartCb_();

@@ -68,7 +68,7 @@ public:
 	Error SetTagsMatcher(std::string_view nsName, TagsMatcher&& tm, const RdxContext& ctx);
 	Error DumpIndex(std::ostream& os, std::string_view nsName, std::string_view index, const RdxContext& ctx);
 
-	Error ClusterControlRequest(const ClusterControlRequestData& request);
+	Error ClusterControlRequest(const ClusterControlRequestData& request, ClusterControlResponseData& response);
 	Error SuggestLeader(const cluster::NodeData& suggestion, cluster::NodeData& response);
 	Error LeadersPing(const cluster::NodeData& leader);
 	Error GetRaftInfo(cluster::RaftInfo& info, const RdxContext& ctx);

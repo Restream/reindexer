@@ -36,8 +36,6 @@ var (
 	benchmarkSeedCount = flag.Int("seedcount", 500000, "count of items for benchmark seed")
 	benchmarkSeedCPU   = flag.Int("seedcpu", 1, "number threads of for seeding")
 	benchmarkSeed      = flag.Int64("seed", time.Now().Unix(), "seed number for random")
-
-	legacyServerBinary = flag.String("legacyserver", "", "legacy server binary for compatibility check")
 )
 
 func (i *arrayFlags) String() string {

@@ -6,6 +6,8 @@
 
 namespace reindexer {
 
+class WrSerializer;
+
 enum [[nodiscard]] TokenType { TokenEnd, TokenName, TokenNumber, TokenString, TokenOp, TokenSymbol, TokenSign };
 
 class [[nodiscard]] Token {
@@ -22,6 +24,8 @@ public:
 
 	RX_ALWAYS_INLINE std::string_view Text() const noexcept { return std::string_view(text_.data(), text_.size()); }
 	TokenType Type() const noexcept { return type_; }
+	/// Query offset just after this token, before trailing space and `--` comments.
+	size_t SourceEnd() const noexcept { return sourceEnd_; }
 	/// Double-quoted identifier (`"name"`). Single quotes produce TokenString, not a quoted name.
 	bool Quoted() const noexcept { return quoted_; }
 	/// Unquoted TokenName equal to `kw` (case-insensitive). Quoted names and strings are never keywords.
@@ -33,6 +37,7 @@ private:
 	TokenType type_ = TokenSymbol;
 	StorageT text_;
 	size_t pos_;
+	size_t sourceEnd_ = 0;
 	bool quoted_ = false;
 };
 
@@ -97,6 +102,7 @@ public:
 	}
 	TokenizerRange Where();
 	TokenizerRange Where(const Token& token) const noexcept;
+	TokenizerRange Where(size_t startPos, size_t endPos) const noexcept { return where(startPos, endPos); }
 	size_t Length() const noexcept { return q_.length(); }
 	const char* Begin() const noexcept { return q_.data(); }
 
@@ -108,7 +114,15 @@ private:
 	size_t pos_ = 0;
 };
 
+inline bool isSymbol(const Token& tok, std::string_view symbol) noexcept { return tok.Type() == TokenSymbol && tok.Text() == symbol; }
+
 Variant Token2kv(const Token&, Tokenizer&, CompositeAllowed, FieldAllowed, NullAllowed);
 Variant GetVariantFromToken(const Token& tok);
+
+bool FieldNameNeedsQuotes(std::string_view name) noexcept;
+void PrintQuotedFieldName(WrSerializer& ser, std::string_view name);
+void PrintQuotedString(WrSerializer& ser, std::string_view str);
+void PrintFieldName(WrSerializer& ser, std::string_view name);
+void PrintFieldName(WrSerializer& ser, std::string_view ns, std::string_view field);
 
 }  // namespace reindexer

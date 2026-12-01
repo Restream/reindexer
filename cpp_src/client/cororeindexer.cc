@@ -1,5 +1,6 @@
 #include "client/cororeindexer.h"
 #include "client/rpcclient.h"
+#include "cluster/clustercontrolrequest.h"
 #include "tools/catch_and_return.h"
 #include "tools/cpucheck.h"
 
@@ -109,6 +110,9 @@ Error CoroReindexer::ExecSQL(std::string_view query, CoroQueryResults& result) n
 }
 Error CoroReindexer::Select(const Query& q, CoroQueryResults& result) noexcept { RETURN_RESULT_NOEXCEPT(impl_->Select(q, result, ctx_)); }
 Error CoroReindexer::Version(std::string& version) noexcept { RETURN_RESULT_NOEXCEPT(impl_->Version(version, ctx_)); }
+Error CoroReindexer::GetServerCapabilities(BindingCapabilities& caps) noexcept {
+	RETURN_RESULT_NOEXCEPT(impl_->GetServerCapabilities(caps, ctx_));
+}
 Error CoroReindexer::AddIndex(std::string_view nsName, const IndexDef& idx) noexcept {
 	RETURN_RESULT_NOEXCEPT(impl_->AddIndex(nsName, idx, ctx_));
 }
@@ -139,6 +143,7 @@ Error CoroReindexer::RollBackTransaction(CoroTransaction& tr) noexcept { RETURN_
 Error CoroReindexer::GetReplState(std::string_view nsName, ReplicationStateV2& state) noexcept {
 	RETURN_RESULT_NOEXCEPT(impl_->GetReplState(nsName, state, ctx_));
 }
+Error CoroReindexer::GetRaftInfo(cluster::RaftInfo& info) noexcept { RETURN_RESULT_NOEXCEPT(impl_->GetRaftInfo(info, ctx_)); }
 Error CoroReindexer::SetClusterOperationStatus(std::string_view nsName, const ClusterOperationStatus& status) noexcept {
 	RETURN_RESULT_NOEXCEPT(impl_->SetClusterOperationStatus(nsName, status, ctx_));
 }
@@ -167,6 +172,10 @@ Error CoroReindexer::RemoveConnectionStateObserver(int64_t id) noexcept {
 Error CoroReindexer::ShardingControlRequest(const sharding::ShardingControlRequestData& request,
 											sharding::ShardingControlResponseData& response) noexcept {
 	RETURN_RESULT_NOEXCEPT(impl_->ShardingControlRequest(request, response, ctx_));
+}
+
+Error CoroReindexer::ClusterControlRequest(const ClusterControlRequestData& request, ClusterControlResponseData& response) noexcept {
+	RETURN_RESULT_NOEXCEPT(impl_->ClusterControlRequest(request, response, ctx_));
 }
 
 }  // namespace client

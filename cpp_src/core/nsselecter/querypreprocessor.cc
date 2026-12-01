@@ -2,6 +2,7 @@
 
 #include "core/index/index.h"
 #include "core/keyvalue/fast_hash_set_variant.h"
+#include "core/namespace/namespace_metadata_view.h"
 #include "core/namespace/namespaceimpl.h"
 #include "core/nsselecter/selectiteratorcontainer.h"
 #include "core/payload/fieldsset.h"
@@ -60,6 +61,7 @@ std::optional<CondType> invertTrivialCondition(CondType condition) {
 QueryPreprocessor::QueryPreprocessor(QueryEntries&& queries, NamespaceImpl* ns, const SelectCtx& ctx)
 	: QueryEntries(std::move(queries)),
 	  ns_(*ns),
+	  fieldResolver_(ns_.metadataView()),
 	  nsid_(ctx.nsid),
 	  query_{ctx.query},
 	  strictMode_(ctx.inTransaction ? StrictModeNone
@@ -74,9 +76,8 @@ QueryPreprocessor::QueryPreprocessor(QueryEntries&& queries, NamespaceImpl* ns, 
 		assertrx_throw(!query_.GetSortingEntries().empty());
 		const auto& sEntry = query_.GetSortingEntries()[0];
 		if (SortExpression::Parse(sEntry.expression, std::span<const joins::ItemsProcessor>{}).ByField()) {
-			int indexNo = IndexValueType::NotSet;
-			std::ignore = ns_.tryGetIndexByNameOrJsonPath(sEntry.expression, indexNo);
-			if (indexNo < 0 || !ns_.indexes()[indexNo]->IsFulltext()) {
+			const auto indexNo = ns_.tryGetIndexByNameOrJsonPath(sEntry.expression);
+			if (!indexNo || !ns_.indexes()[*indexNo]->IsFulltext()) {
 				VariantArray values;
 				values.reserve(query_.ForcedSortOrder().size());
 				for (const auto& v : query_.ForcedSortOrder()) {
@@ -85,7 +86,7 @@ QueryPreprocessor::QueryPreprocessor(QueryEntries&& queries, NamespaceImpl* ns, 
 				}
 				desc_ = sEntry.desc;
 				QueryField fld{sEntry.expression};
-				SetQueryField(fld, ns_);
+				fieldResolver_.Resolve(fld);
 				[[maybe_unused]] auto appended =
 					Append<QueryEntry>(desc_ ? OpNot : OpAnd, std::move(fld), query_.ForcedSortOrder().size() == 1 ? CondEq : CondSet,
 									   std::move(values), QueryEntry::ForcedSortOptEntryTag{});
@@ -121,8 +122,8 @@ void QueryPreprocessor::substituteTrivialArithmeticExpressions(size_t from, size
 											   : (leftExpressionField ? std::string_view{leftExpressionField->name} : std::string_view{});
 
 		const auto isCompositeIndex = [this](std::string_view name) {
-			int idxNo = 0;
-			return ns_.tryGetIndexByNameOrJsonPath(name, idxNo) && IsComposite(ns_.indexes()[idxNo]->Type());
+			const auto idxNo = ns_.tryGetIndexByNameOrJsonPath(name);
+			return idxNo && IsComposite(ns_.indexes()[*idxNo]->Type());
 		};
 
 		if (entry.GetRightKind() == QueryArithmeticEntry::RightKind::Values) {
@@ -325,11 +326,9 @@ int QueryPreprocessor::calculateMaxIterations(size_t from, size_t to, int maxMax
 					}
 				},
 				[maxMaxIters](const concepts::OneOf<BetweenFieldsQueryEntry, JoinQueryEntry, AlwaysTrue, KnnQueryEntry,
-													MultiDistinctQueryEntry, QueryFunctionEntry, QueryArithmeticEntry> auto&) noexcept {
-					return maxMaxIters;
-				},	// TODO maybe change for knn
-				[](const concepts::OneOf<SubQueryEntry, SubQueryFieldEntry, SubQueryFunctionEntry> auto&) -> int { throw_as_assert; },
-				[&](const AlwaysFalse&) noexcept { return 0; }));
+													MultiDistinctQueryEntry, QueryFunctionEntry, QueryArithmeticEntry> auto&) noexcept
+					-> int { return maxMaxIters; },	 // TODO maybe change for knn
+				[](const AnySubQueryEntry auto&) -> int { throw_as_assert; }, [&](const AlwaysFalse&) noexcept { return 0; }));
 		switch (GetOperation(cur)) {
 			case OpAnd:
 				res = std::min(res, current);
@@ -423,8 +422,8 @@ bool QueryPreprocessor::containsJoin(size_t n) noexcept {
 	return Visit(
 		n, [](const JoinQueryEntry&) noexcept { return true; },
 		[](const concepts::OneOf<QueryEntry, BetweenFieldsQueryEntry, AlwaysTrue, AlwaysFalse, SubQueryEntry, SubQueryFieldEntry,
-								 KnnQueryEntry, MultiDistinctQueryEntry, QueryFunctionEntry, QueryArithmeticEntry,
-								 SubQueryFunctionEntry> auto&) noexcept { return false; },
+								 KnnQueryEntry, MultiDistinctQueryEntry, QueryFunctionEntry, QueryArithmeticEntry, SubQueryFunctionEntry,
+								 SubQueryArithmeticEntry> auto&) noexcept -> bool { return false; },
 		[&](const QueryEntriesBracket&) noexcept {
 			for (size_t i = n, e = Next(n); i < e; ++i) {
 				if (Is<JoinQueryEntry>(i)) {
@@ -483,29 +482,36 @@ std::pair<size_t, Changed> QueryPreprocessor::removeAlwaysTrue(size_t begin, siz
 					break;
 				}
 				case OpOr: {
+					const size_t deletedBefore = deleted;
 					size_t n = i;
 					size_t prevN = prev;
 					do {
 						assertrx_throw(prevN < n);
-						bool needMoveI = false;
 						if (!containsJoin(prevN)) {
 							if (GetOperation(prevN) != OpOr) {
 								SetOperation(OpAnd, n);
 							}
-							deleted += Size(prevN);
+							const size_t erasedSize = Size(prevN);
+							deleted += erasedSize;
+							i -= erasedSize;
 							Erase(prevN, n);
-							needMoveI = (n == i);
 						}
 						n = prevN;
 						prevN = begin;
 						while (Next(prevN) < n) {
 							prevN = Next(prevN);
 						}
-						if (needMoveI) {
-							i = n;
-							prev = prevN;
-						}
 					} while (GetOperation(n) == OpOr);
+					if (deleted == deletedBefore) {
+						// Every preceding operand of this OR chain contains a join, so the AlwaysTrue has to stay
+						prev = i;
+						i = Next(i);
+					} else {
+						prev = begin;
+						while (Next(prev) < i) {
+							prev = Next(prev);
+						}
+					}
 				} break;
 			}
 		} else {
@@ -693,7 +699,7 @@ size_t QueryPreprocessor::substituteCompositeIndexes(const size_t from, const si
 	using composite_substitution_helpers::CompositeValuesCountLimits;
 
 	size_t deleted = 0;
-	CompositeSearcher searcher(ns_);
+	CompositeSearcher searcher(ns_.metadataView());
 	for (size_t cur = from, end = to; cur < end; cur = Next(cur), end = to - deleted) {
 		if (IsSubTree(cur)) {
 			const auto& bracket = Get<QueryEntriesBracket>(cur);
@@ -766,7 +772,7 @@ size_t QueryPreprocessor::substituteCompositeIndexes(const size_t from, const si
 			const auto first = res.entries.front();
 			SetOperation(OpAnd, first);
 			QueryField fld{ns_.indexes()[res.idx]->Name()};
-			setQueryIndex(fld, res.idx, ns_);
+			fieldResolver_.BindIndex(fld, res.idx);
 			container_[first].Emplace<QueryEntry>(std::move(fld), qValues.size() == 1 ? CondEq : CondSet, std::move(qValues));
 		}
 		deleteRanges.Add(std::span<const uint16_t>(res.entries.data() + 1, res.entries.size() - 1));
@@ -782,14 +788,12 @@ size_t QueryPreprocessor::substituteCompositeIndexes(const size_t from, const si
 void QueryPreprocessor::initIndexedQueries(size_t begin, size_t end) {
 	for (auto cur = begin; cur != end; cur = Next(cur)) {
 		Visit(
-			cur, Skip<AlwaysFalse, AlwaysTrue, MultiDistinctQueryEntry>{},
-			[](const concepts::OneOf<SubQueryEntry, SubQueryFieldEntry, SubQueryFunctionEntry> auto&) { throw_as_assert; },
+			cur, Skip<AlwaysFalse, AlwaysTrue, MultiDistinctQueryEntry>{}, [](const AnySubQueryEntry auto&) -> void { throw_as_assert; },
 			[this, cur](QueryEntriesBracket& bracket) {
 				for (auto& equalPositions : bracket.equalPositions) {
 					for (auto& epField : equalPositions) {
-						int idxNo = NotSet;
-						if (ns_.tryGetIndexByNameOrJsonPath(epField, idxNo)) {
-							epField.assign(ns_.indexes()[idxNo]->Name());
+						if (const auto idxNo = ns_.tryGetIndexByNameOrJsonPath(epField)) {
+							epField.assign(ns_.indexes()[*idxNo]->Name());
 						}
 					}
 				}
@@ -801,8 +805,8 @@ void QueryPreprocessor::initIndexedQueries(size_t begin, size_t end) {
 			},
 			[this](BetweenFieldsQueryEntry& entry) {
 				if (!entry.FieldsHaveBeenSet()) {
-					SetQueryField(entry.LeftFieldData(), ns_);
-					SetQueryField(entry.RightFieldData(), ns_);
+					fieldResolver_.Resolve(entry.LeftFieldData());
+					fieldResolver_.Resolve(entry.RightFieldData());
 				}
 				auto throwOnFulltext = [this](const QueryField& qfield) {
 					if (qfield.IsFieldIndexed() && ns_.indexes()[qfield.IndexNo()]->IsFulltext()) {
@@ -818,7 +822,7 @@ void QueryPreprocessor::initIndexedQueries(size_t begin, size_t end) {
 			},
 			[this](QueryEntry& qe) {
 				if (!qe.FieldsHaveBeenSet()) {
-					SetQueryField(qe.FieldData(), ns_);
+					fieldResolver_.Resolve(qe.FieldData());
 				}
 				checkStrictMode(qe.FieldData());
 				checkAllowedCondition(qe.FieldData(), qe.Condition());
@@ -828,12 +832,12 @@ void QueryPreprocessor::initIndexedQueries(size_t begin, size_t end) {
 				for (size_t i = 0; i < qe.Fields(); ++i) {
 					auto& fieldData = qe.FieldData(i);
 					if (!fieldData.FieldsHaveBeenSet()) {
-						SetQueryField(fieldData, ns_);
+						fieldResolver_.Resolve(fieldData);
 					}
 					checkStrictMode(fieldData);
 				}
 				if (qe.HasComparisonField()) {
-					SetQueryField(qe.ComparisonField(), ns_);
+					fieldResolver_.Resolve(qe.ComparisonField());
 					checkStrictMode(qe.ComparisonField());
 				}
 			},
@@ -841,21 +845,26 @@ void QueryPreprocessor::initIndexedQueries(size_t begin, size_t end) {
 				const auto checkExpressionFields = [this](const expressions::ArithmeticExpression& expression) {
 					for (const std::string_view fieldName : expression.Ast().ReferencedFields()) {
 						QueryField field{fieldName};
-						SetQueryField(field, ns_);
+						fieldResolver_.Resolve(field);
 						checkStrictMode(field);
 					}
 				};
-				if (qe.GetLeftKind() == QueryArithmeticEntry::LeftKind::Field) {
-					if (!qe.LeftField().FieldsHaveBeenSet()) {
-						SetQueryField(qe.LeftField(), ns_);
-					}
-					checkStrictMode(qe.LeftField());
-				} else {
-					checkExpressionFields(qe.LeftExpr());
+				switch (qe.GetLeftKind()) {
+					case QueryArithmeticEntry::LeftKind::Field:
+						if (!qe.LeftField().FieldsHaveBeenSet()) {
+							fieldResolver_.Resolve(qe.LeftField());
+						}
+						checkStrictMode(qe.LeftField());
+						break;
+					case QueryArithmeticEntry::LeftKind::Arithmetic:
+						checkExpressionFields(qe.LeftExpr());
+						break;
+					case QueryArithmeticEntry::LeftKind::Values:
+						break;
 				}
 				if (qe.GetRightKind() == QueryArithmeticEntry::RightKind::Field) {
 					if (!qe.RightField().FieldsHaveBeenSet()) {
-						SetQueryField(qe.RightField(), ns_);
+						fieldResolver_.Resolve(qe.RightField());
 					}
 					checkStrictMode(qe.RightField());
 				} else if (qe.GetRightKind() == QueryArithmeticEntry::RightKind::Arithmetic) {
@@ -864,13 +873,12 @@ void QueryPreprocessor::initIndexedQueries(size_t begin, size_t end) {
 			},
 			[this](KnnQueryEntry& qe) {
 				if (!qe.FieldsHaveBeenSet()) {
-					int idxNo = NotSet;
-					if (ns_.tryGetIndexByNameOrJsonPath(qe.FieldName(), idxNo)) {
-						auto& idx = *ns_.indexes()[idxNo];
+					if (const auto idxNo = ns_.tryGetIndexByNameOrJsonPath(qe.FieldName())) {
+						auto& idx = *ns_.indexes()[*idxNo];
 						if (!idx.IsFloatVector()) {
 							throw Error{errParams, "KNN allowed only for float vector index; {} is not float vector index", qe.FieldName()};
 						}
-						qe.SetIndexNo(idxNo, idx.Name());
+						qe.SetIndexNo(*idxNo, idx.Name());
 					} else {
 						throw Error{errParams, "KNN allowed only for float vector index; {} is not indexed field", qe.FieldName()};
 					}
@@ -1640,7 +1648,7 @@ void QueryPreprocessor::AddDistinctEntries(const h_vector<Aggregator, 4>& aggreg
 		assertrx_throw(ag.Names().size() >= 1);
 		if (ag.Names().size() == 1) {
 			QueryEntry qe{ag.Names()[0], QueryEntry::DistinctTag{}};
-			SetQueryField(qe.FieldData(), ns_);
+			fieldResolver_.Resolve(qe.FieldData());
 			checkStrictMode(qe.FieldData());
 			std::ignore = Append(wasAdded ? OpOr : OpAnd, std::move(qe));
 		} else {
@@ -1825,7 +1833,7 @@ size_t QueryPreprocessor::briefDump(size_t from, size_t to, std::span<JS> joinIt
 		if (it != from || container_[it].operation != OpAnd) {
 			ser << container_[it].operation << ' ';
 		}
-		container_[it].Visit([](const concepts::OneOf<SubQueryEntry, SubQueryFieldEntry, SubQueryFunctionEntry> auto&) { throw_as_assert; },
+		container_[it].Visit([](const AnySubQueryEntry auto&) -> void { throw_as_assert; },
 							 [&](const QueryEntriesBracket& b) {
 								 ser << "(";
 								 briefDump(it + 1, Next(it), joinItemsProcessors, ser);
@@ -1867,7 +1875,7 @@ size_t QueryPreprocessor::insertConditionsFromJoins(const size_t from, size_t to
 	size_t insertedCount = 0;
 	for (size_t cur = from; cur < to; cur = Next(cur)) {
 		container_[cur].Visit(
-			[](const concepts::OneOf<SubQueryEntry, SubQueryFieldEntry, SubQueryFunctionEntry> auto&) { throw_as_assert; },
+			[](const AnySubQueryEntry auto&) -> void { throw_as_assert; },
 			Skip<QueryEntry, BetweenFieldsQueryEntry, AlwaysFalse, AlwaysTrue, KnnQueryEntry, MultiDistinctQueryEntry, QueryFunctionEntry,
 				 QueryArithmeticEntry>{},
 			[&](const QueryEntriesBracket&) {
@@ -1938,8 +1946,12 @@ size_t QueryPreprocessor::insertConditionsFromJoins(const size_t from, size_t to
 				++cur;
 				++to;
 				++insertedCount;
+				std::optional<NamespaceMetadataView> rightMetadata;
+				if (!byValues) {
+					rightMetadata.emplace(joinItemsProcessor.RightNsMetadata());
+				}
 				size_t count = InsertConditionsFromOnConditions<JoinConditionInsertionDirection::IntoMain>(
-					cur, joinEntries, joinQueryImpl.Entries(), joinIndex, byValues ? nullptr : &joinItemsProcessor.RightNs()->indexes());
+					cur, joinEntries, joinQueryImpl.Entries(), joinIndex, rightMetadata ? &*rightMetadata : nullptr);
 				initIndexedQueries(cur, cur + count);
 				cur += count;
 				to += count;
@@ -2034,7 +2046,7 @@ size_t QueryPreprocessor::insertConditionsFromJoins(const size_t from, size_t to
 							case CondGt:
 							case CondGe: {
 								const auto& qe = itemQueryImpl.Entries().Get<QueryEntry>(joinItemsProcessor.JoinEntryIndex(i));
-								if (qe.IsFieldIndexed() && IsFullText(joinItemsProcessor.RightNs()->indexes()[qe.IndexNo()]->Type())) {
+								if (qe.IsFieldIndexed() && joinItemsProcessor.RightNsMetadata().IsFulltextIndex(qe.IndexNo())) {
 									skip = true;
 									explainEntry.Skipped("Skipped due to condition Lt|Le|Gt|Ge|Range with fulltext index"sv);
 									break;
@@ -2044,20 +2056,20 @@ size_t QueryPreprocessor::insertConditionsFromJoins(const size_t from, size_t to
 									[&skip,
 									 &explainEntry](concepts::OneOf<KeyValueType::String, KeyValueType::Composite, KeyValueType::Tuple,
 																	KeyValueType::Uuid, KeyValueType::Null, KeyValueType::Undefined,
-																	KeyValueType::FloatVector> auto) noexcept {
+																	KeyValueType::FloatVector> auto) noexcept -> void {
 										skip = true;
 										explainEntry.Skipped(
 											"Skipped due to condition Lt|Le|Gt|Ge|Range with not indexed or not numeric field"sv);
 									},
 									[](concepts::OneOf<KeyValueType::Bool, KeyValueType::Int, KeyValueType::Int64, KeyValueType::Double,
-													   KeyValueType::Float> auto) noexcept {});
+													   KeyValueType::Float> auto) noexcept -> void {});
 								break;
 							}
 							case CondEq:
 							case CondSet:
 							case CondAllSet: {
 								const auto& qe = itemQueryImpl.Entries().Get<QueryEntry>(joinItemsProcessor.JoinEntryIndex(i));
-								if (qe.IsFieldIndexed() && IsFullText(joinItemsProcessor.RightNs()->indexes()[qe.IndexNo()]->Type())) {
+								if (qe.IsFieldIndexed() && joinItemsProcessor.RightNsMetadata().IsFulltextIndex(qe.IndexNo())) {
 									skip = true;
 									explainEntry.Skipped("Skipped due to condition Eq|Set|AllSet with fulltext index"sv);
 									break;
@@ -2070,8 +2082,8 @@ size_t QueryPreprocessor::insertConditionsFromJoins(const size_t from, size_t to
 									},
 									[](concepts::OneOf<KeyValueType::Bool, KeyValueType::Int, KeyValueType::Int64, KeyValueType::Double,
 													   KeyValueType::Float, KeyValueType::String, KeyValueType::Uuid, KeyValueType::Null,
-													   KeyValueType::Composite, KeyValueType::Tuple,
-													   KeyValueType::Undefined> auto) noexcept {});
+													   KeyValueType::Composite, KeyValueType::Tuple, KeyValueType::Undefined> auto) noexcept
+										-> void {});
 								break;
 							}
 						}
@@ -2245,58 +2257,6 @@ private:
 	JoinOnInsertion& explainJoinOn_;
 	time_point_t startTime_;
 };
-
-void QueryPreprocessor::setQueryIndex(QueryField& qField, int idxNo, const NamespaceImpl& ns) {
-	const auto& idx = *ns.indexes()[idxNo];
-	QueryField::CompositeTypesVecT compositeFieldsTypes;
-	if (idxNo >= ns.indexes().firstCompositePos()) {
-#ifndef NDEBUG
-		const bool ftIdx = IsFullText(idx.Type());
-#endif
-		const auto& fields = idx.Fields();
-		compositeFieldsTypes.reserve(fields.size());
-		for (const auto f : fields) {
-			if (f != IndexValueType::SetByJsonPath) [[likely]] {
-				assertrx_throw(f <= ns.indexes().firstCompositePos());
-				compositeFieldsTypes.emplace_back(ns.indexes()[f]->SelectKeyType());
-			} else {
-				// not indexed fields allowed only in ft composite indexes
-				assertrx_throw(ftIdx);
-				compositeFieldsTypes.emplace_back(KeyValueType::String{});
-			}
-		}
-	}
-	qField.SetIndexData(idxNo, idx.Name(), FieldsSet(idx.Fields()), idx.KeyType(), idx.SelectKeyType(), std::move(compositeFieldsTypes));
-}
-
-void QueryPreprocessor::SetQueryField(QueryField& qField, const NamespaceImpl& ns) {
-	int idxNo = IndexValueType::SetByJsonPath;
-	if (ns.tryGetIndexByNameOrJsonPath(qField.FieldName(), idxNo)) {
-		setQueryIndex(qField, idxNo, ns);
-	} else {
-		qField.SetField({ns.tagsMatcher().path2tag(qField.FieldName())});
-	}
-}
-
-void QueryPreprocessor::VerifyOnStatementField(const QueryField& qField, const NamespaceImpl& ns, StrictMode strictMode) {
-	if (qField.IsFieldIndexed()) {
-		if (ns.indexes()[qField.IndexNo()]->IsFloatVector()) [[unlikely]] {
-			throw Error(errParams, "Float vector indexes are not allowed in ON statement: {}", qField.FieldName());
-		}
-		if (ns.indexes()[qField.IndexNo()]->IsFulltext()) [[unlikely]] {
-			throw Error(errParams, "Fulltext indexes are not allowed in ON statement: {}", qField.FieldName());
-		}
-		return;
-	}
-	if (strictMode == StrictModeIndexes) [[unlikely]] {
-		throw Error(errStrictMode, "Current query strict mode allows using only indexed fields in ON statement: {}", qField.FieldName());
-	} else if (strictMode == StrictModeNames) {
-		if (ns.tagsMatcher().path2tag(qField.FieldName()).empty()) [[unlikely]] {
-			throw Error(errStrictMode, "Current query strict mode allows using only existing fields in ON statement: {}",
-						qField.FieldName());
-		}
-	}
-}
 
 void QueryPreprocessor::RemoveForcedSortOptimizationQueryEntry() {
 	assertrx_dbg(hasForcedSortOptimizationEntry_);

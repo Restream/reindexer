@@ -221,7 +221,8 @@ public:
 	Error ApplyNewShardingConfig(int64_t sourceId) noexcept;
 
 	/// Add cancelable context
-	/// @param cancelCtx - context pointer
+	/// @param cancelCtx - non-owning pointer, or nullptr to clear the context.
+	/// Keep the context alive until all requests using it finish, including their completion callbacks.
 	Reindexer WithContext(const IRdxCancelContext* cancelCtx) const noexcept { return {impl_, ctx_.WithCancelContext(cancelCtx)}; }
 	/// Add async completion. It will be executed from internal connection thread
 	/// (completion for Status() call may be executed from current thread)

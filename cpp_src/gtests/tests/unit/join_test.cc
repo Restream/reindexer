@@ -1,3 +1,4 @@
+#include <set>
 #include <thread>
 #include <unordered_set>
 #include "core/nsselecter/joins/item_context.h"
@@ -12,6 +13,154 @@ namespace reindexer_tests {
 
 using reindexer::IndexOpts;
 using reindexer::LocalQueryResults;
+using JoinSelectsCustomDataApi = ReindexerApi;
+
+TEST_F(JoinSelectsCustomDataApi, JoinPreselectValuesMatchWhereForMixedTypes) {
+	using namespace reindexer;
+	const std::string mainNs = "mixed_types_main";
+	const std::string joinedNs = "mixed_types_joined";
+	for (const auto& ns : {mainNs, joinedNs}) {
+		rt.OpenNamespace(ns);
+		rt.AddIndex(ns, IndexDef{"id", {"id"}, "hash", "int", IndexOpts{}.PK()});
+	}
+	rt.UpsertJSON(mainNs, R"({"id":1,"key":2})");
+	for (const auto json : {
+			 R"({"id":1,"key":"abc"})",
+			 R"({"id":2,"key":2})",
+			 R"({"id":3,"key":"2"})",
+			 R"({"id":4,"key":null})",
+			 R"({"id":5,"key":{}})",
+			 R"({"id":6,"key":[]})",
+			 R"({"id":7,"key":["abc",2]})",
+			 R"({"id":8,"key":[null]})",
+			 R"({"id":9,"key":[null,2]})",
+			 R"({"id":10})",
+			 R"({"id":11,"key":{"value":2}})",
+		 }) {
+		rt.UpsertJSON(joinedNs, json);
+	}
+	std::set<int> expected;
+	for (auto it : rt.Select(Query(joinedNs).Where("key", CondEq, 2))) {
+		expected.insert(it.GetItem()["id"].As<int>());
+	}
+	ASSERT_EQ(expected, (std::set<int>{2, 3, 7, 9, 11}));
+
+	const auto query = Query(mainNs).Explain().LeftJoin(Query(joinedNs), "key", CondEq, "key");
+	auto result = rt.Select(query);
+	ASSERT_EQ(result.Count(), 1);
+	std::set<int> actual;
+	for (const auto& it : result.ToLocalQr()) {
+		auto joined = it.GetJoinedContext();
+		ASSERT_EQ(joined.iterator.GetFieldsCount(), 1);
+		for (auto field = joined.iterator.Begin(); field != joined.iterator.End(); ++field) {
+			for (auto row : field.ToQueryResults(joined)) {
+				actual.insert(row.GetItem()["id"].As<int>());
+			}
+		}
+	}
+	EXPECT_EQ(actual, expected);
+	gason::JsonParser parser;
+	const auto explain = parser.Parse(result.GetExplainResults());
+	bool found = false;
+	for (const auto& selector : explain["selectors"]) {
+		if (selector["field"].As<std::string>() == "left_join " + joinedNs) {
+			EXPECT_EQ(selector["method"].As<std::string>(), "preselected_values");
+			found = true;
+		}
+	}
+	EXPECT_TRUE(found);
+}
+
+TEST_F(JoinSelectsCustomDataApi, JoinCacheOwnsAllSetStrings) {
+	using namespace reindexer;
+	static constexpr std::string_view mainNs = "allset_cache_main";
+	static constexpr std::string_view joinedNs = "allset_cache_joined";
+	// Keep the comparator in the cached iterator container instead of materializing values or an IdSet.
+	constexpr int itemCount = joins::PreSelect::MaxIterationsForValuesOptimization + 1;
+	for (const auto ns : {mainNs, joinedNs}) {
+		rt.OpenNamespace(ns);
+		rt.AddIndex(ns, IndexDef{"id", {"id"}, "hash", "int", IndexOpts{}.PK()});
+	}
+	rt.UpsertJSON(kConfigNamespace, fmt::format(R"({{"type":"namespaces","namespaces":[{{"namespace":"{}","join_cache_mode":"on",
+						"optimization_timeout_ms":1,"max_iterations_idset_preresult":{},
+						"cache":{{"joins_preselect_hit_to_cache":1}}}}]}})",
+												joinedNs, itemCount));
+	rt.UpsertJSON(mainNs, R"({"id":1})");
+	rt.UpsertJSON(mainNs, R"({"id":2})");
+	for (int id = 1; id <= itemCount; ++id) {
+		rt.UpsertJSON(joinedNs, fmt::format(R"({{"id":{},"tags":["alpha","beta"]}})", id));
+	}
+	ASSERT_NO_FATAL_FAILURE(AwaitIndexOptimization(joinedNs));
+
+	const auto check = [this](int id, const VariantArray& values) {
+		// Explain disables JOIN cache lookup, so it must stay off in this test.
+		const auto query =
+			Query(mainNs).Where("id", CondEq, id).LeftJoin(Query(joinedNs).Where("tags", CondAllSet, values), "id", CondEq, "id");
+		auto result = rt.Select(query);
+		ASSERT_EQ(result.Count(), 1);
+		auto joined = result.begin().GetJoinedContext();
+		ASSERT_EQ(joined.iterator.GetItemsCount(), 1);
+	};
+	std::string first{"alpha"};
+	std::string second{"beta"};
+	{
+		const VariantArray borrowed{Variant{first.c_str()}, Variant{second.c_str()}};
+		ASSERT_FALSE(borrowed[0].OwnsHeap());
+		ASSERT_FALSE(borrowed[1].OwnsHeap());
+		for (int i = 0; i < 3; ++i) {
+			ASSERT_NO_FATAL_FAILURE(check(1, borrowed));
+		}
+	}
+	const auto stats = getMemStat(*rt.reindexer, joinedNs);
+	ASSERT_EQ(stats["join_cache.items_count"].As<int64_t>(), 2);
+	ASSERT_EQ(stats["join_cache.empty_count"].As<int64_t>(), 0);
+
+	// Reuse the original buffers after the queries are destroyed, without dangling pointers.
+	first[0] = 'z';
+	second[0] = 'z';
+	const VariantArray owned{Variant{std::string{"alpha"}}, Variant{std::string{"beta"}}};
+	// A different left id reuses the preselect cache but bypasses the cached per-item JOIN result.
+	ASSERT_NO_FATAL_FAILURE(check(2, owned));
+	EXPECT_EQ(getMemStat(*rt.reindexer, joinedNs)["join_cache.items_count"].As<int64_t>(), 3);
+}
+
+TEST_F(JoinSelectsCustomDataApi, SortByJoinedFielWithPreselectCache) {
+	using namespace reindexer;
+	const std::string leftNs = "cache_sort_left";
+	const std::string rightNs = "cache_sort_right";
+	for (const auto& ns : {leftNs, rightNs}) {
+		rt.OpenNamespace(ns);
+		rt.AddIndex(ns, IndexDef{"id", {"id"}, "hash", "int", IndexOpts{}.PK()});
+	}
+	rt.UpsertJSON(leftNs, R"({"id":1})");
+	rt.UpsertJSON(leftNs, R"({"id":2})");
+	rt.UpsertJSON(rightNs, R"({"id":1,"score":20})");
+	rt.UpsertJSON(rightNs, R"({"id":2,"score":10})");
+
+	const auto join = Query(leftNs).InnerJoin(Query(rightNs), "id", CondEq, "id");
+	const auto sortedJoin = Query(join).Sort(rightNs + ".score", SortOrder::Asc);
+	const auto checkSorted = [&] {
+		QueryResults qr;
+		ASSERT_NO_FATAL_FAILURE(rt.Select(sortedJoin, qr));
+		std::vector<int> ids;
+		for (auto row : qr) {
+			ids.push_back(row.GetItem()["id"].As<int>());
+		}
+		EXPECT_THAT(ids, testing::ElementsAre(2, 1));
+	};
+	ASSERT_NO_FATAL_FAILURE(checkSorted());
+
+	rt.UpsertJSON(kConfigNamespace, fmt::format(R"({{"type":"namespaces","namespaces":[{{"namespace":"{}","join_cache_mode":"on",
+							"optimization_timeout_ms":1,"cache":{{"joins_preselect_hit_to_cache":1}}}}]}})",
+												rightNs));
+	ASSERT_NO_FATAL_FAILURE(AwaitIndexOptimization(rightNs));
+	ASSERT_EQ(rt.Select(join).Count(), 2u);
+	const auto stats = getMemStat(*rt.reindexer, rightNs);
+	ASSERT_GT(stats["join_cache.items_count"].As<int64_t>(), 0);
+	ASSERT_EQ(stats["join_cache.empty_count"].As<int64_t>(), 0);
+
+	checkSorted();
+}
 
 TEST_F(JoinSelectsApi, JoinsAsWhereConditionsTest) {
 	Query queryGenres{Query(genres_namespace).Not().Where(genreid, CondEq, 1)};
@@ -926,6 +1075,67 @@ TEST_F(JoinSelectsApi, OrInnerJoinTest) {
 	}
 }
 
+// CondAny on a subquery with no values becomes true. `x OR true` usually drops x, but a join before that true is kept, so simplification
+// must step past the true instead of looping on it
+TEST_F(JoinSelectsApi, JoinOrAlwaysTrueTest) {
+	const auto booksCount = rt.Select(Query(books_namespace)).Count();
+	const Query queries[] = {
+		Query(books_namespace)
+			.Not()
+			.InnerJoin(Query(authors_namespace), authorid_fk, CondEq, authorid)
+			.Or()
+			.Where(Query(genres_namespace), CondAny, reindexer::VariantArray{}),
+		Query(books_namespace)
+			.Where(pages, CondGt, 5000)
+			.Or()
+			.InnerJoin(Query(authors_namespace), authorid_fk, CondEq, authorid)
+			.Or()
+			.Where(Query(genres_namespace), CondAny, reindexer::VariantArray{}),
+		Query(books_namespace)
+			.Not()
+			.InnerJoin(Query(authors_namespace), authorid_fk, CondEq, authorid)
+			.Or()
+			.Where(Query(genres_namespace), CondAny, reindexer::VariantArray{})
+			.Or()
+			.InnerJoin(Query(genres_namespace), genreId_fk, CondEq, genreid),
+	};
+	for (const Query& q : queries) {
+		SCOPED_TRACE(q.GetSQL());
+		EXPECT_EQ(rt.Select(q).Count(), booksCount);
+	}
+}
+
+// Removing the empty subquery makes the join the first condition; collapsing an enclosing NOT bracket also negates the join.
+TEST_F(JoinSelectsApi, AlwaysFalseOrInnerJoinTest) {
+	for (const auto onOp : {OpAnd, OpNot}) {
+		for (const auto outerOp : {OpAnd, OpNot}) {
+			Query q{books_namespace};
+			if (outerOp == OpNot) {
+				q.Not();
+			}
+			q.OpenBracket()
+				.Where(Query(genres_namespace).Where(genreid, CondLt, 0), CondAny, reindexer::VariantArray{})
+				.Join(OrInnerJoin, Query(authors_namespace).Where(authorid, CondEq, DostoevskyAuthorId), onOp, authorid_fk, CondEq,
+					  authorid)
+				.CloseBracket()
+				.Sort(bookid, SortOrder::Asc);
+			SCOPED_TRACE(q.GetSQL());
+
+			Query expectedQuery{books_namespace};
+			if (onOp != outerOp) {
+				expectedQuery.Not();
+			}
+			expectedQuery.Where(authorid_fk, CondEq, DostoevskyAuthorId).Sort(bookid, SortOrder::Asc);
+			const auto expected = rt.Select(expectedQuery);
+			const auto result = rt.Select(q);
+			ASSERT_EQ(result.Count(), expected.Count());
+			for (auto resultIt = result.begin(), expectedIt = expected.begin(); resultIt != result.end(); ++resultIt, ++expectedIt) {
+				EXPECT_EQ(resultIt.GetItem()[bookid].As<int>(), expectedIt.GetItem()[bookid].As<int>());
+			}
+		}
+	}
+}
+
 TEST_F(JoinSelectsApi, JoinTestSorting) {
 	for (size_t i = 0; i < 10; ++i) {
 		int booksTimeout = 1000, authorsTimeout = 0;
@@ -1028,6 +1238,101 @@ TEST_F(JoinSelectsApi, TestSortingByJoinedNs) {
 	}
 }
 
+TEST_F(JoinSelectsCustomDataApi, JoinedSortExpressionsUsePreselectMetadata) {
+	const std::string leftNs = "sort_metadata_left";
+	const std::string rightNs = "sort_metadata_right";
+	for (const auto& ns : {leftNs, rightNs}) {
+		rt.OpenNamespace(ns);
+		rt.AddIndex(ns, reindexer::IndexDef{"id", {"id"}, "hash", "int", IndexOpts{}.PK()});
+	}
+	for (int id = 1; id <= 3; ++id) {
+		rt.UpsertJSON(leftNs, fmt::format(R"({{"id":{}}})", id));
+	}
+	rt.UpsertJSON(rightNs, R"({"id":1,"object":{"score":30,"p1":[0,0],"p2":[3,0]}})");
+	rt.UpsertJSON(rightNs, R"({"id":2,"object":{"score":10,"p1":[0,0],"p2":[1,0]}})");
+	rt.UpsertJSON(rightNs, R"({"id":3,"object":{"score":20,"p1":[0,0],"p2":[2,0]}})");
+
+	enum class [[nodiscard]] Preselect { Values, LiveNamespace };
+	for (const auto mode : {Preselect::Values, Preselect::LiveNamespace}) {
+		SCOPED_TRACE(mode == Preselect::Values ? "stored values" : "live namespace");
+		if (mode == Preselect::LiveNamespace) {
+			// Exceed the stored-values limit without adding any matches for the left namespace.
+			for (int id = 4; id <= reindexer::joins::PreSelect::MaxIterationsForValuesOptimization + 1; ++id) {
+				rt.UpsertJSON(rightNs, fmt::format(R"({{"id":{}}})", id));
+			}
+		}
+		for (const auto& expression :
+			 {fmt::format("2 * {}.object.score", rightNs), fmt::format("ST_Distance({}.object.p1, {}.object.p2)", rightNs, rightNs)}) {
+			SCOPED_TRACE(expression);
+			const auto query = Query(leftNs).InnerJoin(Query{rightNs}, "id", CondEq, "id").Sort(expression, SortOrder::Asc).Explain();
+			auto qr = rt.Select(query);
+			std::vector<int> actualIds;
+			for (auto it : qr) {
+				auto item = it.GetItem();
+				actualIds.push_back(item["id"].As<int>());
+			}
+			EXPECT_EQ(actualIds, (std::vector<int>{2, 3, 1}));
+
+			gason::JsonParser parser;
+			const auto explain = parser.Parse(qr.GetExplainResults());
+			bool foundJoin = false;
+			for (const auto& selector : explain["selectors"]) {
+				if (selector["field"].As<std::string>() == "inner_join " + rightNs) {
+					foundJoin = true;
+					EXPECT_EQ(selector["method"].As<std::string>() == "preselected_values", mode == Preselect::Values);
+				}
+			}
+			EXPECT_TRUE(foundJoin) << qr.GetExplainResults();
+		}
+	}
+}
+
+TEST_F(JoinSelectsCustomDataApi, JoinedSortStrictModeErrorContainsRightNsName) {
+	const std::string leftNs = "sort_strict_left";
+	const std::string rightNs = "sort_strict_right";
+	for (const auto& ns : {leftNs, rightNs}) {
+		rt.OpenNamespace(ns);
+		rt.AddIndex(ns, reindexer::IndexDef{"id", {"id"}, "hash", "int", IndexOpts{}.PK()});
+		rt.UpsertJSON(ns, R"({"id":1})");
+	}
+	reindexer::QueryResults qr;
+	const auto err = rt.reindexer->Select(Query(leftNs)
+											  .Strict(StrictModeNames)
+											  .InnerJoin(Query{rightNs}, "id", CondEq, "id")
+											  .Sort("2 * " + rightNs + ".unknown", SortOrder::Asc),
+										  qr);
+	EXPECT_EQ(err.code(), errStrictMode);
+	EXPECT_TRUE(err.whatStr().ends_with("in namespace '" + rightNs + "'")) << err.what();
+}
+
+TEST_F(JoinSelectsCustomDataApi, JoinedCompositeFulltextSortUsesIndexPaths) {
+	const std::string leftNs = "joined_composite_sort_left";
+	const std::string rightNs = "joined_composite_sort_right";
+	for (const auto& ns : {leftNs, rightNs}) {
+		rt.OpenNamespace(ns);
+		rt.AddIndex(ns, reindexer::IndexDef{"id", {"id"}, "hash", "int", IndexOpts{}.PK()});
+	}
+	// Both components are JSON paths without their own indexes.
+	rt.AddIndex(rightNs, reindexer::IndexDef{"text_composite", {"object.first", "object.second"}, "text", "composite", IndexOpts{}});
+	for (int id = 1; id <= 3; ++id) {
+		rt.UpsertJSON(leftNs, fmt::format(R"({{"id":{}}})", id));
+	}
+	rt.UpsertJSON(rightNs, R"({"id":1,"object":{"first":"b","second":"a"}})");
+	rt.UpsertJSON(rightNs, R"({"id":2,"object":{"first":"a","second":"c"}})");
+	rt.UpsertJSON(rightNs, R"({"id":3,"object":{"first":"a","second":"b"}})");
+	for (const auto order : {SortOrder::Asc, SortOrder::Desc}) {
+		SCOPED_TRACE(order == SortOrder::Asc ? "ascending" : "descending");
+		const auto query = Query(leftNs).InnerJoin(Query{rightNs}, "id", CondEq, "id").Sort(rightNs + ".text_composite", order);
+		auto qr = rt.Select(query);
+		std::vector<int> actualIds;
+		for (auto it : qr) {
+			auto item = it.GetItem();
+			actualIds.push_back(item["id"].As<int>());
+		}
+		EXPECT_EQ(actualIds, (order == SortOrder::Asc ? std::vector<int>{3, 2, 1} : std::vector<int>{1, 2, 3}));
+	}
+}
+
 TEST_F(JoinSelectsApi, JoinTestSelectNonIndexedField) {
 	Query authorsQuery = Query(authors_namespace);
 	auto qr = rt.Select(Query(books_namespace)
@@ -1088,12 +1393,12 @@ TEST_F(JoinSelectsApi, JoinsEasyStressTest) {
 	constexpr size_t kItersCount = 20;
 #endif	// RX_WITH_STDLIB_DEBUG
 	for (size_t i = 0; i < kItersCount; ++i) {
-		threads.push_back(std::thread(selectTh));
+		threads.emplace_back(selectTh);
 		if (i % 2 == 0) {
-			threads.push_back(std::thread(removeTh));
+			threads.emplace_back(removeTh);
 		}
 		if (i % 4 == 0) {
-			threads.push_back(std::thread([this, since, count]() { FillBooksNamespace(since, count); }));
+			threads.emplace_back([this, since, count]() { FillBooksNamespace(since, count); });
 		}
 		since += 1000;
 	}

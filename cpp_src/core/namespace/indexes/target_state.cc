@@ -1,5 +1,6 @@
 #include "target_state.h"
 
+#include "core/enums.h"
 #include "core/index/index.h"
 #include "core/payload/payloadfieldtype.h"
 
@@ -33,13 +34,51 @@ const FieldsSet& TargetState::FieldsAt(int pos) const& noexcept {
 	return slot.fields ? *slot.fields : At(pos).Fields();
 }
 
-bool TargetState::TryGetNonCompositeIndexPos(std::string_view name, int& pos) const noexcept {
-	const auto it = names_.find(name);
-	if (it == names_.end() || it->second >= FirstCompositePos()) {
-		return false;
+std::optional<int> TargetState::TryGetNonCompositeIndexPos(std::string_view name) const noexcept {
+	if (const auto pos = TryGetIndexByName(name); pos && *pos < FirstCompositePos()) {
+		return pos;
 	}
-	pos = it->second;
-	return true;
+	return std::nullopt;
+}
+
+std::optional<int> TargetState::TryGetIndexByName(std::string_view name) const noexcept {
+	const auto it = names_.find(name);
+	if (it == names_.end()) {
+		return std::nullopt;
+	}
+	return it->second;
+}
+
+std::optional<int> TargetState::TryGetIndexByJsonPath(std::string_view name, EnableMultiJsonPath multi) const noexcept {
+	const auto idx = plType_.FieldByJsonPath(name);
+	if (idx > 0) {
+		if (!multi && plType_.Field(idx).JsonPaths().size() > 1) {
+			return std::nullopt;
+		}
+		return idx;
+	}
+
+	const auto field = tm_.tags2field(tm_.path2tag(name));
+	assertrx_dbg(!field.IsIndexed() || field.IsSparse());
+	if (field.IsIndexed() && field.IsSparse()) {
+		try {
+			const auto& idxData = tm_.SparseIndex(field.SparseNumber());
+			if (!multi && idxData.paths.size() > 1) {
+				return std::nullopt;
+			}
+			return TryGetIndexByName(idxData.name);
+		} catch (const std::exception&) {
+			return std::nullopt;
+		}
+	}
+	return std::nullopt;
+}
+
+std::optional<int> TargetState::TryGetIndexByNameOrJsonPath(std::string_view name, EnableMultiJsonPath multi) const noexcept {
+	if (const auto pos = TryGetIndexByName(name)) {
+		return pos;
+	}
+	return TryGetIndexByJsonPath(name, multi);
 }
 
 bool TargetState::isSparse(const Index& index) noexcept { return !IsComposite(index.Type()) && index.Opts().IsSparse(); }

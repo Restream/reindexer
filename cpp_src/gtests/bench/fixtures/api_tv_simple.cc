@@ -1,6 +1,8 @@
 #include "api_tv_simple.h"
+
 #include <algorithm>
 #include <thread>
+#include <type_traits>
 #include "allocs_tracker.h"
 #include "base_fixture.h"
 #include "core/cjson/jsonbuilder.h"
@@ -90,6 +92,12 @@ void ApiTvSimple::RegisterAllCases() {
 	Register("Query4CondRangeCachedTotal", &ApiTvSimple::Query4CondRange<CachedTotal, AscSort>, BasePtr())->Iterations(kQuery4CondIters);
 
 	Register("QueryForcedSortHash", &ApiTvSimple::QueryForcedSortHash, this);
+	Register("QueryForcedSortSelectiveId/Or/Cold", &ApiTvSimple::QueryForcedSortSelectiveId<OrBracket, ColdIdset>, this);
+	Register("QueryForcedSortSelectiveId/Or/Cached", &ApiTvSimple::QueryForcedSortSelectiveId<OrBracket, CachedIdset>, this);
+	Register("QueryForcedSortSelectiveId/Not/Cold", &ApiTvSimple::QueryForcedSortSelectiveId<NotBracket, ColdIdset>, this);
+	Register("QueryForcedSortSelectiveId/Not/Cached", &ApiTvSimple::QueryForcedSortSelectiveId<NotBracket, CachedIdset>, this);
+	Register("QueryForcedSortSelectiveId/OrLeaf/Cold", &ApiTvSimple::QueryForcedSortSelectiveId<OrLeaf, ColdIdset>, this);
+	Register("QueryForcedSortSelectiveId/OrLeaf/Cached", &ApiTvSimple::QueryForcedSortSelectiveId<OrLeaf, CachedIdset>, this);
 	Register("QueryForcedSortTree", &ApiTvSimple::QueryForcedSortTree, this);
 	Register("QueryForcedSortDistinctHash", &ApiTvSimple::QueryForcedSortDistinctHash, this);
 	Register("QueryForcedSortDistinctLowSelectivityHash", &ApiTvSimple::QueryForcedSortDistinctLowSelectivityHash, this);
@@ -522,6 +530,57 @@ void ApiTvSimple::SubQueryAggregate(benchmark::State& state) {
 		return Query(mainNs_).Where("id", CondEq, std::move(subQuery));
 	};
 	benchQuery(q, state);
+}
+
+template <typename Condition, typename Cache>
+void ApiTvSimple::QueryForcedSortSelectiveId(State& state) {
+	constexpr bool negated = std::is_same_v<Condition, NotBracket>;
+	constexpr bool orLeaf = std::is_same_v<Condition, OrLeaf>;
+	constexpr bool cached = std::is_same_v<Cache, CachedIdset>;
+	// Keep IDs unique across Google Benchmark's calibration runs as well.
+	static thread_local int iteration = 0;
+	const auto makeIds = [&] {
+		VariantArray ids;
+		for (int i = 0; i < 10; ++i) {
+			ids.emplace_back(id_seq_->Start() + i);
+		}
+		// Changing a missing ID keeps the result fixed but prevents reuse of the merged idset.
+		// Each query shape uses disjoint missing IDs so one benchmark cannot warm another's cold idset.
+		ids.emplace_back(id_seq_->End() + 1 + (cached ? 0 : 4 * ++iteration + int(negated) + 2 * int(orLeaf)));
+		return ids;
+	};
+	const auto query = [&] {
+		const auto ids{makeIds()};
+		auto q{Query(nsdef_.name)};
+		if constexpr (orLeaf) {
+			// The empty OR condition must not reduce the budget for the following ID lookup.
+			// The preceding bracket keeps this OR condition separate from the index iterator inside it.
+			q.OpenBracket().Where("year", CondGe, kMinYear).Where("genre", CondGe, 0).CloseBracket().Or().Where("year", CondEq, 1900);
+		} else {
+			if constexpr (negated) {
+				q.Not();
+			} else {
+				q.OpenBracket();
+			}
+			q.OpenBracket().Where("year", CondEq, 1900).Where("genre", CondEq, 0).CloseBracket();
+			if constexpr (!negated) {
+				q.Or().Where("year", CondGe, kMinYear).CloseBracket();
+			}
+		}
+		return q.Where("id", CondSet, ids).Where("year", CondGe, kMinYear).Sort("id", SortOrder::Desc, ids).Limit(1);
+	};
+	if constexpr (cached) {
+		// Prime the idset with an ID-only query, even if the measured query falls back to a comparator.
+		for (int i = 0; i < 10; ++i) {
+			reindexer::QueryResults result;
+			const auto err = db_->Select(Query(nsdef_.name).Where("id", CondSet, makeIds()), result);
+			if (!err.ok()) {
+				state.SkipWithError(err.what());
+				return;
+			}
+		}
+	}
+	benchQuery(query, state);
 }
 
 void ApiTvSimple::QueryForcedSortHash(State& state) {

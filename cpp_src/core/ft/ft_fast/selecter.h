@@ -22,6 +22,7 @@ public:
 		: pattern{std::move(p)},
 		  proc{pr},
 		  termLenBoost{other.termLenBoost},
+		  canTransliterate{other.canTransliterate},
 		  stem{other.stem},
 		  synonyms{other.synonyms},
 		  pref{other.pref},
@@ -32,6 +33,7 @@ public:
 	TermVariant(std::string_view p, float pr, const TermVariant& other)
 		: proc{pr},
 		  termLenBoost{other.termLenBoost},
+		  canTransliterate{other.canTransliterate},
 		  stem{other.stem},
 		  synonyms{other.synonyms},
 		  pref{other.pref},
@@ -48,6 +50,7 @@ public:
 
 	void Unite(const TermVariant& other, float pr, bool stripWildcards = false) {
 		proc = std::max(proc, pr);
+		canTransliterate |= other.canTransliterate;
 		stem |= other.stem;
 		if (!stripWildcards) {
 			pref |= other.pref;
@@ -72,6 +75,7 @@ public:
 	float termLenBoost = 1.0f;
 	float boost = -1.0f;
 
+	bool canTransliterate = true;
 	bool stem = true;
 	bool synonyms = true;
 	bool pref = false;

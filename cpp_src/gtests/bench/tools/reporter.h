@@ -24,7 +24,7 @@ protected:
 				str += " UserCounters...";
 			}
 		}
-		str += "\n";
+		str += '\n';
 		std::string line = std::string(str.length(), '-');
 		GetOutputStream() << line << "\n" << str << line << "\n";
 	}

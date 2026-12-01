@@ -36,9 +36,7 @@ public:
 	// force resync
 	void ForceSync();
 	// Switch master
-	void SwitchMaster(
-		size_t id, const AsyncReplicationConfigTest::NsSet& namespaces,
-		std::string replMode = reindexer::cluster::AsyncReplConfigData::Mode2str(reindexer::cluster::AsyncReplicationMode::Default));
+	void SwitchMaster(size_t id, const AsyncReplicationConfigTest::NsSet& namespaces);
 	// Set WAL size
 	void SetWALSize(size_t id, int64_t size, std::string_view nsName);
 	// Get servers count

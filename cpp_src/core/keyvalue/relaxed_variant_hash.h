@@ -41,7 +41,7 @@ struct [[nodiscard]] RelaxedHasher {
 				return v.Type().EvaluateOneOf(
 					[&v](KeyValueType::Bool) noexcept { return v.Hash(); },
 					[&v](concepts::OneOf<KeyValueType::Int, KeyValueType::Int64, KeyValueType::Double, KeyValueType::Float,
-										 KeyValueType::String> auto) {
+										 KeyValueType::String> auto) -> size_t {
 						if constexpr (notComparable == NotComparable::Return) {
 							const auto var = v.tryConvert(KeyValueType::Bool{});
 							if (var) {
@@ -65,7 +65,7 @@ struct [[nodiscard]] RelaxedHasher {
 				return v.Type().EvaluateOneOf(
 					[&v](KeyValueType::Int) noexcept { return v.Hash(); },
 					[&v](concepts::OneOf<KeyValueType::Bool, KeyValueType::Int64, KeyValueType::Double, KeyValueType::Float,
-										 KeyValueType::String> auto) {
+										 KeyValueType::String> auto) -> size_t {
 						if constexpr (notComparable == NotComparable::Return) {
 							const auto var = v.tryConvert(KeyValueType::Int{});
 							if (var) {
@@ -89,7 +89,7 @@ struct [[nodiscard]] RelaxedHasher {
 				return v.Type().EvaluateOneOf(
 					[&v](KeyValueType::Int64) noexcept { return v.Hash(); },
 					[&v](concepts::OneOf<KeyValueType::Bool, KeyValueType::Int, KeyValueType::Double, KeyValueType::Float,
-										 KeyValueType::String> auto) {
+										 KeyValueType::String> auto) -> size_t {
 						if constexpr (notComparable == NotComparable::Return) {
 							const auto var = v.tryConvert(KeyValueType::Int64{});
 							if (var) {
@@ -113,7 +113,7 @@ struct [[nodiscard]] RelaxedHasher {
 				return v.Type().EvaluateOneOf(
 					[&v](KeyValueType::Double) noexcept { return v.Hash(); },
 					[&v](concepts::OneOf<KeyValueType::Bool, KeyValueType::Int, KeyValueType::Int64, KeyValueType::Float,
-										 KeyValueType::String> auto) {
+										 KeyValueType::String> auto) -> size_t {
 						if constexpr (notComparable == NotComparable::Return) {
 							const auto var = v.tryConvert(KeyValueType::Double{});
 							if (var) {
@@ -134,29 +134,29 @@ struct [[nodiscard]] RelaxedHasher {
 						}
 					});
 			case 4:
-				return v.Type().EvaluateOneOf([&v](KeyValueType::String) noexcept { return v.Hash(); },
-											  [&v](concepts::OneOf<KeyValueType::Bool, KeyValueType::Int, KeyValueType::Int64,
-																   KeyValueType::Double, KeyValueType::Float, KeyValueType::Uuid> auto) {
-												  if constexpr (notComparable == NotComparable::Return) {
-													  const auto var = v.tryConvert(KeyValueType::String{});
-													  if (var) {
-														  return var->Hash();
-													  } else {
-														  return v.Hash();
-													  }
-												  } else {
-													  return v.convert(KeyValueType::String{}).Hash();
-												  }
-											  },
-											  [&v](concepts::OneOf<KeyValueType::Tuple, KeyValueType::Undefined, KeyValueType::Composite,
-																   KeyValueType::Null, KeyValueType::FloatVector> auto) -> size_t {
-												  if constexpr (notComparable == NotComparable::Return) {
-													  return v.Hash();
-												  } else {
-													  throw Error{errQueryExec, "Cannot compare value of '{}' type with string",
-																  v.Type().Name()};
-												  }
-											  });
+				return v.Type().EvaluateOneOf(
+					[&v](KeyValueType::String) noexcept { return v.Hash(); },
+					[&v](concepts::OneOf<KeyValueType::Bool, KeyValueType::Int, KeyValueType::Int64, KeyValueType::Double,
+										 KeyValueType::Float, KeyValueType::Uuid> auto) -> size_t {
+						if constexpr (notComparable == NotComparable::Return) {
+							const auto var = v.tryConvert(KeyValueType::String{});
+							if (var) {
+								return var->Hash();
+							} else {
+								return v.Hash();
+							}
+						} else {
+							return v.convert(KeyValueType::String{}).Hash();
+						}
+					},
+					[&v](concepts::OneOf<KeyValueType::Tuple, KeyValueType::Undefined, KeyValueType::Composite, KeyValueType::Null,
+										 KeyValueType::FloatVector> auto) -> size_t {
+						if constexpr (notComparable == NotComparable::Return) {
+							return v.Hash();
+						} else {
+							throw Error{errQueryExec, "Cannot compare value of '{}' type with string", v.Type().Name()};
+						}
+					});
 			case 5:
 				return v.Type().EvaluateOneOf(
 					[&v](KeyValueType::Uuid) noexcept { return v.Hash(); },
@@ -185,7 +185,7 @@ struct [[nodiscard]] RelaxedHasher {
 				return v.Type().EvaluateOneOf(
 					[&v](KeyValueType::Float) noexcept { return v.Hash(); },
 					[&v](concepts::OneOf<KeyValueType::Bool, KeyValueType::Int, KeyValueType::Int64, KeyValueType::Double,
-										 KeyValueType::String> auto) {
+										 KeyValueType::String> auto) -> size_t {
 						if constexpr (notComparable == NotComparable::Return) {
 							const auto var = v.tryConvert(KeyValueType::Float{});
 							if (var) {

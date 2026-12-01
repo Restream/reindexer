@@ -137,6 +137,53 @@ TEST_F(SnapshotTestApi, ForceSyncFromRemoteToLocal) {
 	}));
 	loop.run();
 }
+
+TEST_F(SnapshotTestApi, SystemNamespaces) {
+	// WAL queries, snapshots and applying of the snapshot chunks are forbidden for the system namespaces, both locally and via RPC: reads
+	// would bypass DSN masking of #config, and writes - its checks. Replication does not use these paths, as it skips system namespaces
+	ev::dynamic_loop loop;
+	loop.spawn(exceptionWrapper([this, &loop] {
+		constexpr auto kTimeout = std::chrono::seconds(15);
+		reindexer::Reindexer localRx;
+		reindexer::client::CoroReindexer rxClient;
+		Connect(loop, rxClient, localRx);
+		InitNS(localRx, kNsName);
+		FillData(localRx, kNsName, 0, 10);
+
+		// Prepare valid snapshot chunk from non-system namespace
+		Snapshot nsSnapshot;
+		auto err = localRx.GetSnapshot(kNsName, SnapshotOpts(), nsSnapshot);
+		ASSERT_TRUE(err.ok()) << err.what();
+		ASSERT_GT(nsSnapshot.Size(), 0);
+		const auto chunk = nsSnapshot.begin().Chunk();
+
+		// Check WAL queries and applying of the snapshot chunks are forbidden for the system namespaces
+		const auto checkWalQueries = [](auto& rx) {
+			for (const auto& q : {Query(kConfigNamespace).Where("#lsn", CondGt, int64_t(0)),
+								  Query(kConfigNamespace).Where("#lsn", CondAny, VariantArray{})}) {
+				typename std::decay_t<decltype(rx)>::QueryResultsT qr;
+				const auto err = rx.Select(q, qr);
+				EXPECT_EQ(err.code(), errForbidden) << q.GetSQL() << ": " << err.what();
+			}
+		};
+		checkWalQueries(localRx);
+		checkWalQueries(rxClient);
+
+		Snapshot localSnapshot;
+		err = localRx.GetSnapshot(kConfigNamespace, SnapshotOpts(), localSnapshot);
+		EXPECT_EQ(err.code(), errForbidden) << err.what();
+		client::Snapshot remoteSnapshot;
+		err = rxClient.GetSnapshot(kConfigNamespace, SnapshotOpts(), remoteSnapshot);
+		EXPECT_EQ(err.code(), errForbidden) << err.what();
+
+		err = localRx.WithLSN(lsn_t(0, 0)).WithTimeout(kTimeout).ApplySnapshotChunk(kConfigNamespace, chunk);
+		EXPECT_EQ(err.code(), errForbidden) << err.what();
+		err = rxClient.WithLSN(lsn_t(0, 0)).WithTimeout(kTimeout).ApplySnapshotChunk(kConfigNamespace, chunk);
+		EXPECT_EQ(err.code(), errForbidden) << err.what();
+	}));
+	loop.run();
+}
+
 #endif	// REINDEX_WITH_ASAN
 
 TEST_F(SnapshotTestApi, ConcurrentSnapshotsLimit) {

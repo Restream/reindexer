@@ -53,8 +53,8 @@ protected:
 	template <bool desc, bool multiColumnSort, typename It>
 	It applyForcedSort(It begin, It end, const ItemComparator&, const SelectCtx& ctx, const joins::NamespaceResults*);
 	template <bool desc, bool multiColumnSort, typename It, typename ValueGetter>
-	static It applyForcedSortImpl(NamespaceImpl&, It begin, It end, const ItemComparator&, const VariantArray& forcedSortOrder,
-								  const std::string& fieldName, const ValueGetter&);
+	static It applyForcedSortImpl(const NamespaceMetadataView&, It begin, It end, const ItemComparator&,
+								  const VariantArray& forcedSortOrder, const std::string& fieldName, const ValueGetter&);
 	template <typename It>
 	void applyGeneralSort(It itFirst, It itLast, It itEnd, const ItemComparator&);
 
@@ -70,7 +70,7 @@ protected:
 	// installSort is false when the expressions are stored for a later merge and this pass must not sort by them.
 	void prepareSortingContext(SortingEntries& sortBy, SelectCtx& ctx, QueryRankType, int rankedIndexNo, bool availableSelectBySortIndex,
 							   bool installSort) const;
-	static void prepareSortIndex(const NamespaceImpl&, std::string& column, int& index, StrictMode, IsRanked);
+	static void prepareSortIndex(const NamespaceMetadataView&, const NamespaceName&, std::string& column, int& index, StrictMode, IsRanked);
 	static void prepareSortJoinedIndex(size_t nsIdx, std::string_view column, int& index, std::span<const joins::ItemsProcessor>,
 									   StrictMode);
 	void getSortIndexValue(const SortingContext& sortCtx, IdType rowId, VariantArray& value, RankT, const joins::NamespaceResults*,

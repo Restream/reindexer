@@ -40,6 +40,7 @@ struct [[nodiscard]] RPCClientData final : public cproto::ClientData {
 	BindingCapabilities caps;
 	cproto::RPCEventsPusher pusher;
 	key_string replToken;
+	ReplicationSender replicationSender;
 	bool subscribed;
 };
 
@@ -65,7 +66,8 @@ public:
 	Error Ping(cproto::Context& ctx);
 	Error Login(cproto::Context& ctx, p_string login, p_string password, p_string db, std::optional<bool> createDBIfMissing,
 				std::optional<bool> checkClusterID, std::optional<int> expectedClusterID, std::optional<p_string> clientRxVersion,
-				std::optional<p_string> appName, std::optional<int64_t> bindingCaps, std::optional<p_string> replToken);
+				std::optional<p_string> appName, std::optional<int64_t> bindingCaps, std::optional<p_string> replToken,
+				std::optional<bool> clusterTarget, std::optional<int> clusterLeaderId);
 	Error OpenDatabase(cproto::Context& ctx, p_string db, std::optional<bool> createDBIfMissing);
 	Error CloseDatabase(cproto::Context& ctx);
 	Error DropDatabase(cproto::Context& ctx);

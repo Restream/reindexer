@@ -16,7 +16,7 @@
 
 #include <map>
 
-#if defined(__GNUC__) && ((__GNUC__ == 12) || (__GNUC__ == 13))
+#if defined(__GNUC__) && !defined(__clang__) && (__GNUC__ >= 12)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
 #include <regex>

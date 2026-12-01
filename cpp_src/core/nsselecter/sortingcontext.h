@@ -7,7 +7,6 @@
 
 namespace reindexer {
 
-class Index;
 struct SortingEntry;
 
 struct [[nodiscard]] SortingContext {
@@ -108,7 +107,7 @@ struct [[nodiscard]] SortingContext {
 		}
 	}
 
-	Reranker ToReranker(const NamespaceImpl&) const;
+	Reranker ToReranker(const NamespaceMetadataView&) const;
 
 	bool enableSortOrders = false;
 	h_vector<Entry, 1> entries;

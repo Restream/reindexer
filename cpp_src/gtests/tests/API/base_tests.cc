@@ -5,6 +5,7 @@
 #include "gtest/gtest.h"
 #include "reindexer_api.h"
 
+#include "cluster/clustercontrolrequest.h"
 #include "cluster/config.h"
 #include "core/cjson/csvbuilder.h"
 #include "core/cjson/jsonbuilder.h"
@@ -503,7 +504,7 @@ TEST_F(ReindexerApi, DistinctMultiColumn) {
 						if (k < arrays[i].size()) {
 							r1.vals.emplace_back(arrays[i][k]);
 						} else {
-							r1.vals.emplace_back(Variant{});
+							r1.vals.emplace_back();
 						}
 					}
 				}
@@ -2005,7 +2006,7 @@ TEST_F(ReindexerApi, SchemaSuggestions) {
 		{"select * from second_ns where i", {"id", "inner"}},
 		{"select * from test_namespace where (", {}},
 		{"select * from test_namespace where (s", {"second_field", "ST_DWithin", "select"}},
-		{"select * from test_namespace where (select m", {"max", "min"}},
+		{"select * from test_namespace where (select m", {"max", "min", "min_latency_us", "max_latency_us"}},
 		{"select * from test_namespace where (select i", {"id", "items_count", "ip"}},
 		{"select * from test_namespace where (select second_field f", {"from"}},
 		{"select * from test_namespace where (select id from s", {"second_ns"}},
@@ -2014,7 +2015,7 @@ TEST_F(ReindexerApi, SchemaSuggestions) {
 		{"select * from test_namespace where C", {"Countries"}},
 		{"select * from test_namespace where Countries == (", {}},
 		{"select * from test_namespace where Countries == (s", {"select"}},
-		{"select * from test_namespace where Countries == (select m", {"max", "min"}},
+		{"select * from test_namespace where Countries == (select m", {"max", "min", "min_latency_us", "max_latency_us"}},
 		{"select * from test_namespace where Countries == (select i", {"id", "ip", "items_count"}},
 		{"select * from test_namespace where Countries == (select second_field f", {"from"}},
 		{"select * from test_namespace where Countries == (select second_field from ",
@@ -2025,7 +2026,7 @@ TEST_F(ReindexerApi, SchemaSuggestions) {
 		{"select * from test_namespace where inner j", {"join"}},
 		{"select * from test_namespace where inner join s", {"second_ns"}},
 		{"select * from test_namespace where inner join (s", {"select"}},
-		{"select * from test_namespace where inner join (select m", {"min", "max"}},
+		{"select * from test_namespace where inner join (select m", {"min", "max", "min_latency_us", "max_latency_us"}},
 		{"select * from test_namespace where inner join (select i", {"id", "ip", "items_count"}},
 		{"select * from test_namespace where inner join (select second_field f", {"from"}},
 		{"select * from test_namespace where inner join (select second_field from s", {"second_ns"}},
@@ -2437,7 +2438,7 @@ TEST_F(ReindexerApi, UpdateDoublesItemByPKIndex) {
 	std::vector<ItemData> data;
 	for (unsigned i = 0; i < kItemsCount; i++) {
 		Item item(rt.NewItem(default_namespace));
-		data.emplace_back(ItemData{i, i + 100, RandString()});
+		data.emplace_back(i, i + 100, RandString());
 		item["id"] = int(data.back().id);
 		item["v1"] = int(data.back().v1);
 		item["v2"] = data.back().v2;
@@ -2506,7 +2507,7 @@ TEST_F(ReindexerApi, IntFieldConvertToStringIndexTest) {
 
 		switch (order) {
 			case Order::InsertThenAddIndex: {
-				insert("{{\"id\":{},\"{}\":{}}})", id, indexName, value);
+				insert("{{\"id\":{},\"{}\":{}}}", id, indexName, value);
 				addIndex();
 				break;
 			}
@@ -2805,7 +2806,7 @@ static void DefaultConfigTest(std::string_view configType, ErrorCode expectedCod
 	Error err = reindexer::GetDefaultConfigs(configType, jb);
 	ASSERT_EQ(err.code(), expectedCode);
 	if (err.ok()) {
-		ASSERT_EQ(cleanString(std::string(ser.Slice())), cleanString(expectedJson));
+		ASSERT_EQ(cleanString(ser.Slice()), cleanString(expectedJson));
 	}
 }
 
@@ -2816,6 +2817,42 @@ TEST_F(ReindexerApi, DefaultsConfigsTest) {
 	DefaultConfigTest("async_replication", ErrorCode::errOK, reindexer::kDefAsyncReplicationConfig);
 	DefaultConfigTest("embedders", ErrorCode::errOK, reindexer::kDefEmbeddersConfig);
 	DefaultConfigTest("incorrect_type", ErrorCode::errNotFound, "");
+}
+
+TEST_F(ReindexerApi, ConfigItemsApplyByTypeWithCaseInsensitiveNamespace) {
+	const auto kStoragePath = reindexer::fs::JoinPath(reindexer::fs::GetTempDir(), "reindex/base_tests/ConfigItemsApplyByType");
+	const std::string kBuiltin = "builtin://" + kStoragePath;
+	std::ignore = reindexer::fs::RmDirAll(kStoragePath);
+	const auto sourceAppName = [this] {
+		reindexer::ClusterControlResponseData response;
+		const auto err = rt.reindexer->ClusterControlRequest(
+			reindexer::ClusterControlRequestData{reindexer::GetAsyncReplConfigSourceCommand{}}, response);
+		EXPECT_TRUE(err.ok()) << err.what();
+		reindexer::cluster::AsyncReplConfigData config;
+		const auto parseErr = config.FromJSON(std::get<reindexer::GetAsyncReplConfigSourceCommand>(response.data).config);
+		EXPECT_TRUE(parseErr.ok()) << parseErr.what();
+		return config.appName;
+	};
+	rt.reindexer = std::make_shared<Reindexer>();
+	rt.Connect(kBuiltin);
+	rt.UpsertJSON("#CONFIG", R"json({"type":"async_replication","async_replication":{"app_name":"baseline"}})json");
+	EXPECT_EQ(sourceAppName(), "baseline");
+	rt.UpsertJSON("#CONFIG", R"json({"type":"profiling","profiling":{"queries_threshold_us":17},
+		"async_replication":{"app_name":"foreign"},"replication":{"server_id":-10},"sharding":{}})json");
+	// An empty query publishes the live provider, exposing changes hidden by the last published snapshot
+	EXPECT_EQ(rt.Update(Query("#CONFIG").Where("type", CondEq, "missing").Set("note", 1)), 0);
+	EXPECT_EQ(sourceAppName(), "baseline");
+	EXPECT_EQ(rt.Update(Query("#CONFIG").Where("type", CondEq, "profiling").Set("async_replication.app_name", "query_foreign")), 1);
+	EXPECT_EQ(sourceAppName(), "baseline");
+	EXPECT_EQ(rt.Update(Query("#CONFIG").Where("type", CondEq, "async_replication").Set("async_replication.app_name", "query")), 1);
+	EXPECT_EQ(sourceAppName(), "query");
+	rt.reindexer = std::make_shared<Reindexer>();
+	rt.Connect(kBuiltin);
+	EXPECT_EQ(sourceAppName(), "query");
+	EXPECT_EQ(rt.Update(Query("#config").Where("type", CondEq, "missing").Set("note", 1)), 0);
+	EXPECT_EQ(sourceAppName(), "query");
+	rt.reindexer.reset();
+	std::ignore = reindexer::fs::RmDirAll(kStoragePath);
 }
 
 TEST_F(ReindexerApi, UnableToCallApiWithoutConnect) {

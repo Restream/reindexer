@@ -779,35 +779,90 @@ protected:
 			return VariantArray{Variant{rand() % 4000}};
 		};
 
+		const auto isField = [&intFields](std::string_view expr) { return std::ranges::find(intFields, expr) != std::end(intFields); };
+		const auto verify = [this](Query&& query, bool sqlReadsPlainOperand) {
+			if (sqlReadsPlainOperand) {
+				ExecuteAndVerify(Query::FromSQL(query.GetSQL()));
+				ExecuteAndVerify(std::move(query));
+			} else {
+				ExecuteAndVerifyWithSql(std::move(query));
+			}
+		};
+		const auto isOrdering = [](CondType cond) { return cond == CondLt || cond == CondLe || cond == CondGt || cond == CondGe; };
+
 		for (size_t i = 0; i < kRandomComparisonIters; ++i) {
 			const CondType cond = randCond();
 			const VariantArray values = randValues(cond);
-			ExecuteAndVerify(Query(default_namespace).Where(ArithmeticExpression(randExpr()), cond, VariantArray{values}));
+			const auto left = randExpr();
+			verify(Query(default_namespace).Where(ArithmeticExpression(left), cond, VariantArray{values}), isField(left));
 			if (cond == CondRange) {
 				continue;
 			}
-			ExecuteAndVerify(Query(default_namespace).Where(randField(), cond, ArithmeticExpression(randExpr())));
-			ExecuteAndVerify(Query(default_namespace).Where(ArithmeticExpression(randExpr()), cond, randField()));
-			ExecuteAndVerify(Query(default_namespace).Where(ArithmeticExpression(randExpr()), cond, ArithmeticExpression(randExpr())));
+			const auto right = randExpr();
+			verify(Query(default_namespace).Where(randField(), cond, ArithmeticExpression(right)), isField(right));
+			const auto other = randExpr();
+			verify(Query(default_namespace).Where(ArithmeticExpression(other), cond, randField()), isField(other));
+			const auto first = randExpr();
+			const auto second = randExpr();
+			verify(Query(default_namespace).Where(ArithmeticExpression(first), cond, ArithmeticExpression(second)),
+				   isField(first) || isField(second));
+
+			const auto expr = randExpr();
+			const bool listOnLeft = isOrdering(cond) && !isField(expr) && rand() % 2;
+			verify(Query(default_namespace)
+					   .Where(listOnLeft ? VariantArray::Create(rand() % 4000, rand() % 4000) : randValues(cond), cond,
+							  ArithmeticExpression(expr)),
+				   isField(expr));
+			verify(Query(default_namespace).Where(randValues(cond), cond, randField()), false);
+		}
+
+		constexpr size_t kRandomSubQueryIters = 8;
+		constexpr CondType kSubQueryConds[]{CondEq, CondSet, CondAllSet, CondLt, CondLe, CondGt, CondGe};
+		const auto randSubQuery = [&](CondType cond, bool integerValues) {
+			Query subQuery{default_namespace};
+			if (isOrdering(cond) && !integerValues && rand() % 2) {
+				return std::move(subQuery).Aggregate(AggMax, {randField()});
+			}
+			return std::move(subQuery).Select(randField()).Sort(kFieldNameId, SortOrder::Asc).Limit(isOrdering(cond) ? 1 : 1 + rand() % 20);
+		};
+		for (size_t i = 0; i < kRandomSubQueryIters; ++i) {
+			const CondType cond = kSubQueryConds[static_cast<size_t>(rand()) % std::size(kSubQueryConds)];
+			const auto expr = randExpr();
+			verify(Query(default_namespace).Where(ArithmeticExpression(expr), cond, randSubQuery(cond, false)), false);
+			if (cond != CondAllSet || !isField(expr)) {
+				verify(Query(default_namespace).Where(randSubQuery(cond, false), cond, ArithmeticExpression(expr)), false);
+			}
+			verify(Query(default_namespace).Where(randValues(cond), cond, randSubQuery(cond, false)), false);
+			if (cond != CondAllSet) {
+				verify(Query(default_namespace)
+						   .Where(reindexer::functions::FunctionVariant{reindexer::functions::FlatArrayLen(kFieldNamePackages)}, cond,
+								  randSubQuery(cond, true)),
+					   false);
+			}
 		}
 
 		for (size_t i = 0; i < kRandomBooleanTreeIters; ++i) {
-			ExecuteAndVerify(Query(default_namespace)
-								 .Where(ArithmeticExpression(randExpr()), CondGe, VariantArray{Variant{rand() % 100}})
-								 .Where(kFieldNameGenre, CondLt, rand() % 50)
-								 .Or()
-								 .Where(ArithmeticExpression(randField() + "*2"), CondLe, VariantArray{Variant{rand() % 80}}));
+			const auto expr = randExpr();
+			verify(Query(default_namespace)
+					   .Where(ArithmeticExpression(expr), CondGe, VariantArray{Variant{rand() % 100}})
+					   .Where(kFieldNameGenre, CondLt, rand() % 50)
+					   .Or()
+					   .Where(ArithmeticExpression(randField() + "*2"), CondLe, VariantArray{Variant{rand() % 80}}),
+				   isField(expr));
 		}
 
-		ExecuteAndVerify(
+		verify(
 			Query(default_namespace)
-				.Where(ArithmeticExpression(std::string("flat_array_len(") + kFieldNamePackages + ')'), CondGe, VariantArray{Variant{0}}));
-		ExecuteAndVerify(Query(default_namespace)
-							 .Where(ArithmeticExpression(std::string(kFieldNameAge) + "*2"), CondGe, VariantArray{Variant{rand() % 40}})
-							 .ReqTotal());
-		ExecuteAndVerify(Query(default_namespace)
-							 .Where(ArithmeticExpression(std::string(kFieldNameYear) + "-2000"), CondLt, VariantArray{Variant{rand() % 60}})
-							 .CachedTotal());
+				.Where(ArithmeticExpression(std::string("flat_array_len(") + kFieldNamePackages + ')'), CondGe, VariantArray{Variant{0}}),
+			true);
+		verify(Query(default_namespace)
+				   .Where(ArithmeticExpression(std::string(kFieldNameAge) + "*2"), CondGe, VariantArray{Variant{rand() % 40}})
+				   .ReqTotal(),
+			   false);
+		verify(Query(default_namespace)
+				   .Where(ArithmeticExpression(std::string(kFieldNameYear) + "-2000"), CondLt, VariantArray{Variant{rand() % 60}})
+				   .CachedTotal(),
+			   false);
 	}
 
 	void CheckGeomQueries() {
@@ -912,7 +967,7 @@ protected:
 				{CondSet, {}},
 				{CondSet, RandVariantArray(rand() % 4, rand() % 1000, rand() % 100 + 1)},
 				{CondRange, (tmp = rand() % 1000, VariantArray::Create(tmp, rand() % 1000 + tmp))},
-				{CondRange, (tmp = rand() % 1000, VariantArray::Create(tmp, (rand() % 2) * 100 + tmp))},
+				{CondRange, (tmp = rand() % 1000, VariantArray::Create(tmp, int64_t(rand() % 2) * 100 + tmp))},
 			};
 			testData[1].values.insert(testData[1].values.end(), testData[0].values.begin(), testData[0].values.begin() + 100);
 

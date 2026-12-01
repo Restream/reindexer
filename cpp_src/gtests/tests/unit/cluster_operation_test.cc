@@ -1,8 +1,10 @@
 #include "cluster/consts.h"
 #include "cluster_operation_api.h"
+#include "core/cjson/jsonbuilder.h"
 #include "estl/mutex.h"
 #include "gtests/tests/gtest_cout.h"
 #include "gtests/tools.h"
+#include "vendor/gason/gason.h"
 #include "yaml-cpp/yaml.h"
 
 namespace reindexer_tests {
@@ -420,6 +422,54 @@ static bool ValidateStatsOnTestEnding(int leaderId, int kTransitionServer, const
 	return true;
 }
 
+template <typename StatsT>
+static std::string statsJSON(const StatsT& stats) {
+	WrSerializer ser;
+	{
+		JsonBuilder builder(ser);
+		stats.GetJSON(builder);
+	}
+	return std::string(ser.Slice());
+}
+
+template <typename StatsT>
+static StatsT parseStats(std::string_view json) {
+	StatsT stats{};
+	gason::JsonParser parser;
+	stats.FromJSON(parser.Parse(json));
+	return stats;
+}
+
+TEST(NodeStats, AsyncReplicationConfigJSON) {
+	// Async replication config of the RAFT cluster's node is serialized and parsed in the documented format: the unknown source is absent,
+	// the node without the source has -1. The node's stats keep the object's absence and its last error
+	// Above 2^53 a JSON number is no longer exact for every integer: it is an IEEE-754 double with a 53-bit mantissa.
+	// The round-trip checks that the full int64 is kept
+	constexpr int64_t kSourceId = 10767111600419893;
+	const std::pair<cluster::AsyncReplConfigStats, std::string> cases[] = {
+		{{}, R"json({"apply_error":{"code":0,"message":""}})json"},
+		{{.sourceId = ShardingSourceId::NotSet}, R"json({"source_id":-1,"apply_error":{"code":0,"message":""}})json"},
+		{{.sourceId = kSourceId}, fmt::format(R"json({{"source_id":{},"apply_error":{{"code":0,"message":""}}}})json", kSourceId)},
+		{{.applyError = Error(errTimeout, "Apply timeout")},
+		 fmt::format(R"json({{"apply_error":{{"code":{},"message":"Apply timeout"}}}})json", int(errTimeout))},
+	};
+	for (const auto& [stats, json] : cases) {
+		EXPECT_EQ(statsJSON(stats), json);
+		EXPECT_EQ(parseStats<cluster::AsyncReplConfigStats>(json), stats) << json;
+	}
+
+	for (const auto& asyncReplConfig :
+		 {std::optional<cluster::AsyncReplConfigStats>(), std::optional<cluster::AsyncReplConfigStats>({.sourceId = kSourceId})}) {
+		cluster::NodeStats stats{};
+		stats.lastError = Error(errNetwork, "Network error");
+		stats.asyncReplConfig = asyncReplConfig;
+		const auto json = statsJSON(stats);
+		const auto parsed = parseStats<cluster::NodeStats>(json);
+		EXPECT_EQ(parsed.asyncReplConfig, asyncReplConfig) << json;
+		EXPECT_EQ(parsed.lastError, stats.lastError) << json;
+	}
+}
+
 static cluster::ReplicationStats& nullifyUpdatesStats(cluster::ReplicationStats& stats) {
 	stats.pendingUpdatesCount = 0;
 	stats.allocatedUpdatesCount = 0;
@@ -483,7 +533,7 @@ TEST_F(ClusterOperationApi, InitialLeaderSync) {
 		cluster.WaitSync(kNsSome);
 
 		// Make sure, that our cluster didn't miss it's data in process
-		auto state = cluster.GetNode(kClusterSize - 1)->GetState(std::string(kNsSome));
+		auto state = cluster.GetNode(kClusterSize - 1)->GetState(kNsSome);
 		ASSERT_EQ(state.lsn.Counter(), kDataPortion + 4);
 
 		// Check WAL initial sync for nodes from the first group
@@ -512,7 +562,7 @@ TEST_F(ClusterOperationApi, InitialLeaderSync) {
 		TestCout() << "Wait sync 3" << std::endl;
 		cluster.WaitSync(kNsSome);
 
-		state = cluster.GetNode(0)->GetState(std::string(kNsSome));
+		state = cluster.GetNode(0)->GetState(kNsSome);
 		ASSERT_EQ(state.lsn.Counter(), 3 * kDataPortion + 4 + 2);  // Data + indexes + tx records
 
 		// Validate stats
@@ -892,7 +942,7 @@ TEST_F(ClusterOperationApi, NamespaceVersioning) {
 			cluster.FillData(leaderId, kNsName, 0, dataCount);
 			TestCout() << "Wait sync" << std::endl;
 			cluster.WaitSync(kNsName);
-			latestNsState = cluster.GetNode(leaderId)->GetState(std::string(kNsName));
+			latestNsState = cluster.GetNode(leaderId)->GetState(kNsName);
 			// Stop one of the nodes
 			TestCout() << "Stopping " << stopId << std::endl;
 			EXPECT_TRUE(cluster.StopServer(stopId));
@@ -926,7 +976,7 @@ TEST_F(ClusterOperationApi, NamespaceVersioning) {
 		ASSERT_NE(leaderId, -1);
 		TestCout() << "Wait final sync" << std::endl;
 		cluster.WaitSync(kNsName);
-		const auto state = cluster.GetNode(leaderId)->GetState(std::string(kNsName));
+		const auto state = cluster.GetNode(leaderId)->GetState(kNsName);
 		ASSERT_EQ(latestNsState.lsn, state.lsn);
 		ASSERT_EQ(latestNsState.nsVersion, state.nsVersion);
 		ASSERT_EQ(latestNsState.checksum, state.checksum);

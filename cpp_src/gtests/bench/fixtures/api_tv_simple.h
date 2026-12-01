@@ -120,6 +120,13 @@ private:
 	void SubQueryAggregate(State&);
 
 	void QueryForcedSortHash(State&);
+	struct [[nodiscard]] OrBracket {};
+	struct [[nodiscard]] NotBracket {};
+	struct [[nodiscard]] OrLeaf {};
+	struct [[nodiscard]] ColdIdset {};
+	struct [[nodiscard]] CachedIdset {};
+	template <typename Condition, typename Cache>
+	void QueryForcedSortSelectiveId(State&);
 	void QueryForcedSortTree(State&);
 	void QueryForcedSortDistinctHash(State&);
 	void QueryForcedSortDistinctLowSelectivityHash(State&);

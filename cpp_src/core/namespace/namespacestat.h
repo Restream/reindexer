@@ -57,6 +57,8 @@ struct [[nodiscard]] TextIndexMemoryStats {
 
 struct [[nodiscard]] TextIndexStats {
 	void GetJSON(JsonBuilder& builder) const;
+	// Items represented by live virtual documents, counted before text deduplication.
+	size_t indexedItemsCount = 0;
 	// Live virtual documents (present in the dedup set).
 	size_t totalVdocs = 0;
 	// Removed slots waiting for reuse (free list).
@@ -110,12 +112,8 @@ struct [[nodiscard]] EmbeddersCacheMemStat {
 	uint64_t storageSize = 0;
 };
 
-struct [[nodiscard]] ClusterOperationStatus {
-	void GetJSON(WrSerializer& ser) const;
-	void GetJSON(JsonBuilder& builder) const;
-	Error FromJSON(std::span<char> json);
-	void FromJSON(const gason::JsonNode& root);
-
+// Role inside the RAFT cluster or the async replication setup. Database's status consists of this part only
+struct [[nodiscard]] ClusterRoleStatus {
 	enum class [[nodiscard]] Role { None, ClusterReplica, SimpleReplica };
 
 	std::string_view RoleStr() const noexcept {
@@ -133,6 +131,19 @@ struct [[nodiscard]] ClusterOperationStatus {
 
 	int leaderId = -1;
 	Role role = Role::None;
+};
+
+struct [[nodiscard]] ClusterOperationStatus : ClusterRoleStatus {
+	void GetJSON(WrSerializer& ser) const;
+	void GetJSON(JsonBuilder& builder) const;
+	Error FromJSON(std::span<char> json);
+	void FromJSON(const gason::JsonNode& root);
+
+	// Data is owned by another node: RAFT/async leader or the external primary cluster
+	bool IsReplica() const noexcept { return role != Role::None || !isPrimary; }
+
+	// false: data is replicated from the external primary cluster (cluster-to-cluster async replication)
+	bool isPrimary = true;
 };
 
 struct [[nodiscard]] ReplicationState {

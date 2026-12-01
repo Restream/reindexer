@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cmath>
 #include <variant>
 
 #include "comparator_indexed_distinct.h"
@@ -7,8 +8,10 @@
 #include "core/id_type.h"
 #include "core/index/payload_map.h"
 #include "core/index/string_map.h"
+#include "core/keyvalue/allset_match_state.h"
 #include "core/keyvalue/geometry.h"
 #include "core/keyvalue/variant.h"
+#include "core/payload/condition_comparison.h"
 #include "core/payload/payload_access.h"
 #include "core/payload/payloadfieldvalue.h"
 #include "core/payload/payloadtype.h"
@@ -92,7 +95,8 @@ template <typename T>
 struct [[nodiscard]] ValuesHolder<T, CondAllSet> {
 	struct [[nodiscard]] Type {
 		fast_hash_map<T, int> values_;
-		fast_hash_set<int> allSetValues_;
+		AllSetMatchState allSetValues_;
+		bool canMatch_{true};
 	};
 };
 
@@ -100,7 +104,7 @@ template <>
 struct [[nodiscard]] ValuesHolder<key_string, CondAllSet> {
 	struct [[nodiscard]] Type {
 		key_string_map<int> values_;
-		fast_hash_set<int> allSetValues_;
+		AllSetMatchState allSetValues_;
 	};
 };
 
@@ -108,7 +112,8 @@ template <>
 struct [[nodiscard]] ValuesHolder<PayloadValue, CondAllSet> {
 	struct [[nodiscard]] Type {
 		unordered_payload_map_fast<int> values_;
-		fast_hash_set<int> allSetValues_;
+		AllSetMatchState allSetValues_;
+		bool canMatch_{true};
 	};
 };
 
@@ -141,6 +146,28 @@ struct [[nodiscard]] DataHolder {
 	AllSetPtrType allSetPtr_{};
 };
 
+template <typename Set, typename T>
+RX_ALWAYS_INLINE auto FindWithoutNaN(const Set& values, const T& value) {
+	if constexpr (std::is_floating_point_v<T>) {
+		if (std::isnan(value)) [[unlikely]] {
+			return values.cend();
+		}
+	}
+	return values.find(value);
+}
+
+template <typename T>
+inline constexpr bool kKeyMayHaveNaN = std::is_floating_point_v<T> || std::is_same_v<T, PayloadValue>;
+
+template <typename T>
+RX_ALWAYS_INLINE bool CanMatchAllSet(const typename ValuesHolder<T, CondAllSet>::Type& values) noexcept {
+	if constexpr (kKeyMayHaveNaN<T>) {
+		return values.canMatch_;
+	} else {
+		return true;
+	}
+}
+
 template <typename T>
 RX_ALWAYS_INLINE bool SafeEqualWithFP(const T& left, const T& right) {
 	if constexpr (std::is_floating_point_v<T>) {
@@ -171,10 +198,11 @@ public:
 				return this->value_ <= value && value <= this->value2_;
 			case CondSet:
 				assertrx_dbg(this->setPtr_);
-				return this->setPtr_->find(value) != this->setPtr_->cend();
+				return FindWithoutNaN(*this->setPtr_, value) != this->setPtr_->cend();
 			case CondAllSet:
 				assertrx_dbg(this->allSetPtr_);
-				return this->allSetPtr_->values_.size() == 1 && this->allSetPtr_->values_.find(value) != this->allSetPtr_->values_.cend();
+				return CanMatchAllSet<T>(*this->allSetPtr_) && this->allSetPtr_->values_.size() == 1 &&
+					   FindWithoutNaN(this->allSetPtr_->values_, value) != this->allSetPtr_->values_.cend();
 			case CondAny:
 			case CondEmpty:
 			case CondLike:
@@ -214,10 +242,11 @@ public:
 				return this->value_ <= v && v <= this->value2_;
 			case CondSet:
 				assertrx_dbg(this->setPtr_);
-				return this->setPtr_->find(v) != this->setPtr_->cend();
+				return FindWithoutNaN(*this->setPtr_, v) != this->setPtr_->cend();
 			case CondAllSet:
 				assertrx_dbg(this->allSetPtr_);
-				return this->allSetPtr_->values_.size() == 1 && this->allSetPtr_->values_.find(v) != this->allSetPtr_->values_.cend();
+				return CanMatchAllSet<T>(*this->allSetPtr_) && this->allSetPtr_->values_.size() == 1 &&
+					   FindWithoutNaN(this->allSetPtr_->values_, v) != this->allSetPtr_->values_.cend();
 			case CondAny:
 			case CondEmpty:
 			case CondLike:
@@ -257,11 +286,11 @@ public:
 				return this->value_ <= value && value <= this->value2_ && distinct_.Compare(value);
 			case CondSet:
 				assertrx_dbg(this->setPtr_);
-				return this->setPtr_->find(value) != this->setPtr_->cend() && distinct_.Compare(value);
+				return FindWithoutNaN(*this->setPtr_, value) != this->setPtr_->cend() && distinct_.Compare(value);
 			case CondAllSet:
 				assertrx_dbg(this->allSetPtr_);
-				return this->allSetPtr_->values_.size() == 1 && this->allSetPtr_->values_.find(value) != this->allSetPtr_->values_.cend() &&
-					   distinct_.Compare(value);
+				return CanMatchAllSet<T>(*this->allSetPtr_) && this->allSetPtr_->values_.size() == 1 &&
+					   FindWithoutNaN(this->allSetPtr_->values_, value) != this->allSetPtr_->values_.cend() && distinct_.Compare(value);
 			case CondAny:
 			case CondEmpty:
 			case CondLike:
@@ -304,11 +333,11 @@ public:
 				return this->value_ <= value && value <= this->value2_ && distinct_.Compare(value);
 			case CondSet:
 				assertrx_dbg(this->setPtr_);
-				return this->setPtr_->find(value) != this->setPtr_->cend() && distinct_.Compare(value);
+				return FindWithoutNaN(*this->setPtr_, value) != this->setPtr_->cend() && distinct_.Compare(value);
 			case CondAllSet:
 				assertrx_dbg(this->allSetPtr_);
-				return this->allSetPtr_->values_.size() == 1 && this->allSetPtr_->values_.find(value) != this->allSetPtr_->values_.cend() &&
-					   distinct_.Compare(value);
+				return CanMatchAllSet<T>(*this->allSetPtr_) && this->allSetPtr_->values_.size() == 1 &&
+					   FindWithoutNaN(this->allSetPtr_->values_, value) != this->allSetPtr_->values_.cend() && distinct_.Compare(value);
 			case CondAny:
 			case CondEmpty:
 			case CondLike:
@@ -335,7 +364,10 @@ public:
 	RX_ALWAYS_INLINE bool Compare(const PayloadValue& item, IdType /*rowId*/) {
 		if (this->cond_ == CondAllSet) {
 			assertrx_dbg(this->allSetPtr_);
-			this->allSetPtr_->allSetValues_.clear();
+			if (!CanMatchAllSet<T>(*this->allSetPtr_)) {
+				return false;
+			}
+			this->allSetPtr_->allSetValues_.Reset(this->allSetPtr_->values_.size());
 		}
 		for (const T elem : payload_access::arrayElems<T>(item.Ptr(), offset_)) {
 			switch (this->cond_) {
@@ -371,16 +403,15 @@ public:
 					continue;
 				case CondSet:
 					assertrx_dbg(this->setPtr_);
-					if (this->setPtr_->find(elem) != this->setPtr_->cend()) {
+					if (FindWithoutNaN(*this->setPtr_, elem) != this->setPtr_->cend()) {
 						return true;
 					}
 					continue;
 				case CondAllSet: {
 					assertrx_dbg(this->allSetPtr_);
-					const auto it = this->allSetPtr_->values_.find(elem);
+					const auto it = FindWithoutNaN(this->allSetPtr_->values_, elem);
 					if (it != this->allSetPtr_->values_.cend()) {
-						this->allSetPtr_->allSetValues_.insert(it->second);
-						if (this->allSetPtr_->allSetValues_.size() == this->allSetPtr_->values_.size()) {
+						if (this->allSetPtr_->allSetValues_.Mark(it->second)) {
 							return true;
 						}
 					}
@@ -413,7 +444,10 @@ public:
 	RX_ALWAYS_INLINE bool Compare(const PayloadValue& item, IdType /*rowId*/) {
 		if (this->cond_ == CondAllSet) {
 			assertrx_dbg(this->allSetPtr_);
-			this->allSetPtr_->allSetValues_.clear();
+			if (!CanMatchAllSet<T>(*this->allSetPtr_)) {
+				return false;
+			}
+			this->allSetPtr_->allSetValues_.Reset(this->allSetPtr_->values_.size());
 		}
 		for (const T elem : payload_access::arrayElems<T>(item.Ptr(), offset_)) {
 			switch (this->cond_) {
@@ -449,18 +483,18 @@ public:
 					continue;
 				case CondSet:
 					assertrx_dbg(this->setPtr_);
-					if (this->setPtr_->find(elem) != this->setPtr_->cend() && distinct_.Compare(elem)) {
+					if (FindWithoutNaN(*this->setPtr_, elem) != this->setPtr_->cend() && distinct_.Compare(elem)) {
 						return true;
 					}
 					continue;
 				case CondAllSet: {
 					assertrx_dbg(this->allSetPtr_);
 					bool haveDistinct = false;
-					const auto it = this->allSetPtr_->values_.find(elem);
+					const auto it = FindWithoutNaN(this->allSetPtr_->values_, elem);
 					if (it != this->allSetPtr_->values_.cend()) {
 						haveDistinct |= distinct_.Compare(elem);
-						this->allSetPtr_->allSetValues_.insert(it->second);
-						if (haveDistinct && this->allSetPtr_->allSetValues_.size() == this->allSetPtr_->values_.size()) {
+						const bool allMatched = this->allSetPtr_->allSetValues_.Mark(it->second);
+						if (haveDistinct && allMatched) {
 							return true;
 						}
 					}
@@ -501,7 +535,10 @@ public:
 	RX_ALWAYS_INLINE bool Compare(const PayloadValue& item, IdType /*rowId*/) {
 		if (this->cond_ == CondAllSet) {
 			assertrx_dbg(this->allSetPtr_);
-			this->allSetPtr_->allSetValues_.clear();
+			if (!CanMatchAllSet<T>(*this->allSetPtr_)) {
+				return false;
+			}
+			this->allSetPtr_->allSetValues_.Reset(this->allSetPtr_->values_.size());
 		}
 		buffer_.clear<false>();
 		ConstPayload(payloadType_, item).GetByJsonPath(tagsPath_, buffer_, KeyValueType::From<T>());
@@ -544,16 +581,15 @@ public:
 					continue;
 				case CondSet:
 					assertrx_dbg(this->setPtr_);
-					if (this->setPtr_->find(value.As<T>()) != this->setPtr_->cend()) {
+					if (FindWithoutNaN(*this->setPtr_, value.As<T>()) != this->setPtr_->cend()) {
 						return true;
 					}
 					continue;
 				case CondAllSet: {
 					assertrx_dbg(this->allSetPtr_);
-					const auto it = this->allSetPtr_->values_.find(value.As<T>());
+					const auto it = FindWithoutNaN(this->allSetPtr_->values_, value.As<T>());
 					if (it != this->allSetPtr_->values_.cend()) {
-						this->allSetPtr_->allSetValues_.insert(it->second);
-						if (this->allSetPtr_->allSetValues_.size() == this->allSetPtr_->values_.size()) {
+						if (this->allSetPtr_->allSetValues_.Mark(it->second)) {
 							return true;
 						}
 					}
@@ -591,7 +627,10 @@ public:
 	RX_ALWAYS_INLINE bool Compare(const PayloadValue& item, IdType /*rowId*/) {
 		if (this->cond_ == CondAllSet) {
 			assertrx_dbg(this->allSetPtr_);
-			this->allSetPtr_->allSetValues_.clear();
+			if (!CanMatchAllSet<T>(*this->allSetPtr_)) {
+				return false;
+			}
+			this->allSetPtr_->allSetValues_.Reset(this->allSetPtr_->values_.size());
 		}
 		buffer_.clear<false>();
 		ConstPayload(payloadType_, item).GetByJsonPath(tagsPath_, buffer_, KeyValueType::From<T>());
@@ -633,18 +672,18 @@ public:
 					continue;
 				case CondSet:
 					assertrx_dbg(this->setPtr_);
-					if (this->setPtr_->find(value) != this->setPtr_->cend() && distinct_.Compare(value)) {
+					if (FindWithoutNaN(*this->setPtr_, value) != this->setPtr_->cend() && distinct_.Compare(value)) {
 						return true;
 					}
 					continue;
 				case CondAllSet: {
 					assertrx_dbg(this->allSetPtr_);
 					bool haveDistinct = false;
-					const auto it = this->allSetPtr_->values_.find(value);
+					const auto it = FindWithoutNaN(this->allSetPtr_->values_, value);
 					if (it != this->allSetPtr_->values_.cend()) {
 						haveDistinct |= distinct_.Compare(value);
-						this->allSetPtr_->allSetValues_.insert(it->second);
-						if (haveDistinct && this->allSetPtr_->allSetValues_.size() == this->allSetPtr_->values_.size()) {
+						const bool allMatched = this->allSetPtr_->allSetValues_.Mark(it->second);
+						if (haveDistinct && allMatched) {
 							return true;
 						}
 					}
@@ -875,7 +914,7 @@ public:
 	RX_ALWAYS_INLINE bool Compare(const PayloadValue& item, IdType /*rowId*/) {
 		if (cond_ == CondAllSet) {
 			assertrx_dbg(this->allSetPtr_);
-			this->allSetPtr_->allSetValues_.clear();
+			this->allSetPtr_->allSetValues_.Reset(this->allSetPtr_->values_.size());
 		}
 		for (const p_string elem : payload_access::arrayElems<p_string>(item.Ptr(), offset_)) {
 			const std::string_view value = elem;
@@ -895,8 +934,7 @@ public:
 					assertrx_dbg(this->allSetPtr_);
 					const auto it = allSetPtr_->values_.find(value);
 					if (it != allSetPtr_->values_.cend()) {
-						allSetPtr_->allSetValues_.insert(it->second);
-						if (allSetPtr_->allSetValues_.size() == allSetPtr_->values_.size()) {
+						if (allSetPtr_->allSetValues_.Mark(it->second)) {
 							return true;
 						}
 					}
@@ -958,7 +996,7 @@ public:
 	RX_ALWAYS_INLINE bool Compare(const PayloadValue& item, IdType /*rowId*/) {
 		if (cond_ == CondAllSet) {
 			assertrx_dbg(this->allSetPtr_);
-			this->allSetPtr_->allSetValues_.clear();
+			this->allSetPtr_->allSetValues_.Reset(this->allSetPtr_->values_.size());
 		}
 		for (const p_string elem : payload_access::arrayElems<p_string>(item.Ptr(), offset_)) {
 			const std::string_view value = elem;
@@ -981,8 +1019,8 @@ public:
 					const auto it = allSetPtr_->values_.find(value);
 					if (it != allSetPtr_->values_.cend()) {
 						haveDistinct |= distinct_.Compare(value);
-						allSetPtr_->allSetValues_.insert(it->second);
-						if (haveDistinct && allSetPtr_->allSetValues_.size() == allSetPtr_->values_.size()) {
+						const bool allMatched = allSetPtr_->allSetValues_.Mark(it->second);
+						if (haveDistinct && allMatched) {
 							return true;
 						}
 					}
@@ -1051,7 +1089,7 @@ public:
 	RX_ALWAYS_INLINE bool Compare(const PayloadValue& item, IdType /*rowId*/) {
 		if (cond_ == CondAllSet) {
 			assertrx_dbg(this->allSetPtr_);
-			this->allSetPtr_->allSetValues_.clear();
+			this->allSetPtr_->allSetValues_.Reset(this->allSetPtr_->values_.size());
 		}
 		buffer_.clear<false>();
 		ConstPayload(payloadType_, item).GetByJsonPath(tagsPath_, buffer_, KeyValueType::String{});
@@ -1081,8 +1119,7 @@ public:
 					assertrx_dbg(this->allSetPtr_);
 					const auto it = allSetPtr_->values_.find(value);
 					if (it != allSetPtr_->values_.cend()) {
-						allSetPtr_->allSetValues_.insert(it->second);
-						if (allSetPtr_->allSetValues_.size() == allSetPtr_->values_.size()) {
+						if (allSetPtr_->allSetValues_.Mark(it->second)) {
 							return true;
 						}
 					}
@@ -1147,7 +1184,7 @@ public:
 	RX_ALWAYS_INLINE bool Compare(const PayloadValue& item, IdType /*rowId*/) {
 		if (cond_ == CondAllSet) {
 			assertrx_dbg(this->allSetPtr_);
-			this->allSetPtr_->allSetValues_.clear();
+			this->allSetPtr_->allSetValues_.Reset(this->allSetPtr_->values_.size());
 		}
 		buffer_.clear<false>();
 		ConstPayload(payloadType_, item).GetByJsonPath(tagsPath_, buffer_, KeyValueType::String{});
@@ -1179,8 +1216,8 @@ public:
 					const auto it = allSetPtr_->values_.find(value);
 					if (it != allSetPtr_->values_.cend()) {
 						haveDistinct |= distinct_.Compare(value);
-						allSetPtr_->allSetValues_.insert(it->second);
-						if (haveDistinct && allSetPtr_->allSetValues_.size() == allSetPtr_->values_.size()) {
+						const bool allMatched = allSetPtr_->allSetValues_.Mark(it->second);
+						if (haveDistinct && allMatched) {
 							return true;
 						}
 					}
@@ -1267,30 +1304,31 @@ public:
 		switch (cond_) {
 			case CondSet:
 				assertrx_dbg(this->setPtr_);
-				return setPtr_->find(pv) != setPtr_->cend();
+				return (!mayHaveNaN_ || !PayloadHasNaN(item, *fields_)) && setPtr_->find(pv) != setPtr_->cend();
 			case CondRange: {
-				return (item.Compare<WithString::Yes, NotComparable::Return, kWhereCompareNullHandling>(value_, *fields_, *collateOpts_) &
+				return (ComparePayloadsForCondition(item, ConstPayload{payloadType_, value_}, *fields_, *collateOpts_) &
 						ComparationResult::Ge) &&
-					   (item.Compare<WithString::Yes, NotComparable::Return, kWhereCompareNullHandling>(value2_, *fields_, *collateOpts_) &
+					   (ComparePayloadsForCondition(item, ConstPayload{payloadType_, value2_}, *fields_, *collateOpts_) &
 						ComparationResult::Le);
 			}
 			case CondAllSet:
 				assertrx_dbg(this->allSetPtr_);
-				return allSetPtr_->values_.size() == 1 && allSetPtr_->values_.find(pv) != allSetPtr_->values_.end();
+				return CanMatchAllSet<PayloadValue>(*allSetPtr_) && allSetPtr_->values_.size() == 1 &&
+					   (!mayHaveNaN_ || !PayloadHasNaN(item, *fields_)) && allSetPtr_->values_.find(pv) != allSetPtr_->values_.end();
 			case CondEq:
-				return item.Compare<WithString::Yes, NotComparable::Return, kWhereCompareNullHandling>(value_, *fields_, *collateOpts_) ==
+				return ComparePayloadsForCondition(item, ConstPayload{payloadType_, value_}, *fields_, *collateOpts_) ==
 					   ComparationResult::Eq;
 			case CondLt:
-				return item.Compare<WithString::Yes, NotComparable::Return, kWhereCompareNullHandling>(value_, *fields_, *collateOpts_) ==
+				return ComparePayloadsForCondition(item, ConstPayload{payloadType_, value_}, *fields_, *collateOpts_) ==
 					   ComparationResult::Lt;
 			case CondLe:
-				return item.Compare<WithString::Yes, NotComparable::Return, kWhereCompareNullHandling>(value_, *fields_, *collateOpts_) &
+				return ComparePayloadsForCondition(item, ConstPayload{payloadType_, value_}, *fields_, *collateOpts_) &
 					   ComparationResult::Le;
 			case CondGt:
-				return item.Compare<WithString::Yes, NotComparable::Return, kWhereCompareNullHandling>(value_, *fields_, *collateOpts_) ==
+				return ComparePayloadsForCondition(item, ConstPayload{payloadType_, value_}, *fields_, *collateOpts_) ==
 					   ComparationResult::Gt;
 			case CondGe:
-				return item.Compare<WithString::Yes, NotComparable::Return, kWhereCompareNullHandling>(value_, *fields_, *collateOpts_) &
+				return ComparePayloadsForCondition(item, ConstPayload{payloadType_, value_}, *fields_, *collateOpts_) &
 					   ComparationResult::Ge;
 			case CondAny:
 			case CondEmpty:
@@ -1309,6 +1347,7 @@ protected:
 	const CollateOpts* collateOpts_;
 	intrusive_ptr<FieldsSetWrp> fields_;
 	PayloadType payloadType_;
+	bool mayHaveNaN_{false};
 };
 
 class [[nodiscard]] ComparatorIndexedComposite : public ComparatorIndexedCompositeBase {
@@ -1764,9 +1803,8 @@ struct [[nodiscard]] ComparatorIndexedVariantHelper<PayloadValue> {
 
 template <>
 struct [[nodiscard]] ComparatorIndexedVariantHelper<Point> {
-	using type =
-		std::variant<ComparatorIndexedOffsetArrayDWithin, ComparatorIndexedJsonPathDWithin, ComparatorIndexedOffsetArrayAnyDistinct<Point>,
-					 ComparatorIndexedOffsetArrayDWithinDistinct, ComparatorIndexedJsonPathDWithinDistinct>;
+	using type = std::variant<ComparatorIndexedOffsetArrayDWithin, ComparatorIndexedJsonPathDWithin,
+							  ComparatorIndexedOffsetArrayDWithinDistinct, ComparatorIndexedJsonPathDWithinDistinct>;
 };
 
 template <>
@@ -2027,7 +2065,7 @@ RX_ALWAYS_INLINE double ComparatorIndexed<PayloadValue>::costMultiplier() const 
 
 template <>
 RX_ALWAYS_INLINE bool ComparatorIndexed<Point>::Compare(const PayloadValue& item, IdType rowId) {
-	static_assert(std::variant_size_v<comparators::ComparatorIndexedVariant<Point>> == 5);
+	static_assert(std::variant_size_v<comparators::ComparatorIndexedVariant<Point>> == 4);
 	bool res;
 	++totalCalls_;
 	switch (impl_.index()) {
@@ -2045,10 +2083,6 @@ RX_ALWAYS_INLINE bool ComparatorIndexed<Point>::Compare(const PayloadValue& item
 			return res;
 		case 3:
 			res = std::get_if<3>(&impl_)->Compare(item, rowId);
-			matchedCount_ += res;
-			return res;
-		case 4:
-			res = std::get_if<4>(&impl_)->Compare(item, rowId);
 			matchedCount_ += res;
 			return res;
 		default:

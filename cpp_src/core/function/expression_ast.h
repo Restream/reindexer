@@ -2,7 +2,6 @@
 
 #include "core/keyvalue/variant.h"
 #include "core/payload/fieldsset.h"
-#include "core/type_consts.h"
 #include "estl/h_vector.h"
 #include "estl/tokenizer.h"
 #include "tools/assertrx.h"
@@ -18,8 +17,10 @@ namespace reindexer {
 
 class NamespaceImpl;
 class NsContext;
+class PayloadFieldType;
 class BuiltinFunction;
 class IItemValuesExtractor;
+class WrSerializer;
 
 namespace functions {
 class FunctionInvoker;
@@ -86,14 +87,25 @@ struct [[nodiscard]] ExprScalar {
 };
 
 struct [[nodiscard]] ExprFieldBinding {
-	explicit ExprFieldBinding(int idx) : payloadFieldIdx{idx} {}
+	enum class [[nodiscard]] DirectRead : uint8_t { None, Int, Int64, Double };
+
+	ExprFieldBinding(int idx, const PayloadFieldType& fieldType) noexcept;
 	ExprFieldBinding(FieldsSet f, KeyValueType type, h_vector<KeyValueType, 4> compositeTypes)
 		: fields{std::move(f)}, fieldType{type}, compositeFieldsTypes{std::move(compositeTypes)} {}
 
 	std::optional<int> payloadFieldIdx;
+	DirectRead directRead{DirectRead::None};
+	uint32_t payloadOffset{0};
 	FieldsSet fields;
 	KeyValueType fieldType{KeyValueType::Undefined{}};
 	h_vector<KeyValueType, 4> compositeFieldsTypes;
+};
+
+struct ExprFunction;
+
+struct [[nodiscard]] ExprFunctionFieldBinding {
+	const ExprFunction* function{nullptr};
+	FieldsSet fields;
 };
 
 /// Evaluation context for arithmetic ExpressionAst (WHERE and UPDATE SET).
@@ -104,11 +116,16 @@ struct [[nodiscard]] ExprEvalContext {
 	std::string_view forField;
 	bool whereMode{false};
 	std::span<const ExprFieldBinding> fieldBindings;
+	std::span<const ExprFunctionFieldBinding> functionFieldBindings;
 	std::span<int> updateIndexBindings;
 	const NowTimes* nowTimes{nullptr};
 	VariantArray& fieldScratch;
 	IItemValuesExtractor& dataExtractor;
+	const uint8_t* payloadData{nullptr};
 };
+
+inline constexpr std::string_view kInt64MinAbs = "9223372036854775808";
+inline constexpr char kIntegerOverflowError[] = "Integer overflow in arithmetic expression";
 
 enum class [[nodiscard]] ExprBinOp : uint8_t { Add, Sub, Mul, Div, Concat };
 enum class [[nodiscard]] ExprNodeType : uint8_t { Number, Field, UnaryMinus, Binary, ArrayLiteral, Function };
@@ -123,7 +140,8 @@ struct [[nodiscard]] ExprNode {
 	virtual ~ExprNode() = default;
 	ExprNodeType Type() const noexcept { return type_; }
 	virtual VariantArray Evaluate(ExprEvalContext& ctx) const = 0;
-	virtual std::string Dump() const = 0;
+	std::string Dump() const;
+	virtual void Print(WrSerializer& ser) const = 0;
 	virtual bool UsesNow() const noexcept = 0;
 	virtual void CollectReferencedFields(ExprReferencedFields& fields) const = 0;
 
@@ -135,12 +153,13 @@ private:
 };
 
 struct [[nodiscard]] ExprNumber final : ExprNode {
-	explicit ExprNumber(Variant v) : ExprNode{ExprNodeType::Number}, value{std::move(v)} {}
+	explicit ExprNumber(Variant v) : ExprNode{ExprNodeType::Number}, value{std::move(v)}, scalar{ExprScalar::TryFromVariant(value)} {}
 	VariantArray Evaluate(ExprEvalContext& ctx) const override;
-	std::string Dump() const override;
+	void Print(WrSerializer& ser) const override;
 	bool UsesNow() const noexcept override { return false; }
 	void CollectReferencedFields(ExprReferencedFields&) const override {}
 	Variant value;
+	std::optional<ExprScalar> scalar;
 };
 
 struct [[nodiscard]] ExprField final : ExprNode {
@@ -148,7 +167,7 @@ struct [[nodiscard]] ExprField final : ExprNode {
 		: ExprNode{ExprNodeType::Field}, name{std::move(n)}, slot{slot}, quoted{quotedName} {}
 	VariantArray Evaluate(ExprEvalContext& ctx) const override;
 	ExprScalar EvaluateScalar(ExprEvalContext& ctx) const;
-	std::string Dump() const override;
+	void Print(WrSerializer& ser) const override;
 	bool UsesNow() const noexcept override { return false; }
 	void CollectReferencedFields(ExprReferencedFields& fields) const override { fields.emplace_back(name); }
 	std::string name;
@@ -166,7 +185,7 @@ private:
 struct [[nodiscard]] ExprUnaryMinus final : ExprNode {
 	explicit ExprUnaryMinus(ExprNodePtr c) : ExprNode{ExprNodeType::UnaryMinus}, child{std::move(c)} {}
 	VariantArray Evaluate(ExprEvalContext& ctx) const override;
-	std::string Dump() const override;
+	void Print(WrSerializer& ser) const override;
 	bool UsesNow() const noexcept override { return child && child->UsesNow(); }
 	void CollectReferencedFields(ExprReferencedFields& fields) const override {
 		if (child) {
@@ -180,7 +199,7 @@ struct [[nodiscard]] ExprBinary final : ExprNode {
 	ExprBinary(ExprBinOp o, ExprNodePtr l, ExprNodePtr r)
 		: ExprNode{ExprNodeType::Binary}, op{o}, left{std::move(l)}, right{std::move(r)} {}
 	VariantArray Evaluate(ExprEvalContext& ctx) const override;
-	std::string Dump() const override;
+	void Print(WrSerializer& ser) const override;
 	bool UsesNow() const noexcept override { return (left && left->UsesNow()) || (right && right->UsesNow()); }
 	void CollectReferencedFields(ExprReferencedFields& fields) const override {
 		if (left) {
@@ -198,7 +217,7 @@ struct [[nodiscard]] ExprBinary final : ExprNode {
 struct [[nodiscard]] ExprArrayLiteral final : ExprNode {
 	explicit ExprArrayLiteral(VariantArray vs) : ExprNode{ExprNodeType::ArrayLiteral}, values{std::move(vs)} {}
 	VariantArray Evaluate(ExprEvalContext& ctx) const override;
-	std::string Dump() const override;
+	void Print(WrSerializer& ser) const override;
 	bool UsesNow() const noexcept override { return false; }
 	void CollectReferencedFields(ExprReferencedFields&) const override {}
 	VariantArray values;
@@ -207,7 +226,7 @@ struct [[nodiscard]] ExprArrayLiteral final : ExprNode {
 struct [[nodiscard]] ExprFunctionArg {
 	enum class [[nodiscard]] Kind : uint8_t { Name, QuotedName, String };
 
-	std::string Dump() const;
+	void Print(WrSerializer& ser) const;
 
 	std::string value;
 	Kind kind;
@@ -222,7 +241,7 @@ struct [[nodiscard]] ExprFunction final : ExprNode {
 
 	VariantArray Evaluate(ExprEvalContext& ctx) const override;
 	ExprScalar EvaluateScalar(ExprEvalContext& ctx) const;
-	std::string Dump() const override;
+	void Print(WrSerializer& ser) const override;
 	bool UsesNow() const noexcept override;
 	void CollectReferencedFields(ExprReferencedFields& fields) const override;
 	bool ReturnsArray() const noexcept;
@@ -272,15 +291,18 @@ struct [[nodiscard]] ExprParseContext {
 	explicit ExprParseContext(std::string_view expr, bool whereMode);
 
 	Tokenizer& Tok() noexcept { return tokenizer_; }
-	void SetResult(ExprNodePtr root) { result_ = std::move(root); }
+	void SetResult(ExprNodePtr root);
 	ExprNodePtr TakeResult() { return std::move(result_); }
 	ExprNodePtr MakeField(std::string name, bool quoted = false);
+	ExprNodePtr MakeInt64MinAbs();
+	ExprNodePtr MakeUnaryMinus(ExprNodePtr child);
 	ExprNodePtr MakeFunction(std::string_view name, ExprNodeArgs args);
 	void PushFunctionCall(std::string_view name);
 	bool InternFieldNames() const noexcept { return internFieldArgs_.empty() || internFieldArgs_.back() != 0; }
 	ExprFieldNames TakeFieldNames() { return std::move(fieldNames_); }
 	bool WhereMode() const noexcept { return whereMode_; }
 	[[noreturn]] void ThrowError(std::string_view msg) const;
+	[[noreturn]] void ThrowNumberOutOfRange(std::string_view literal) const;
 
 	std::string_view input;
 	bool whereMode_{false};
@@ -292,6 +314,7 @@ private:
 	ExprNodePtr result_;
 	ExprFieldNames fieldNames_;
 	h_vector<uint8_t, 4> internFieldArgs_;
+	h_vector<const ExprNode*, 1> int64MinAbs_;
 };
 
 }  // namespace reindexer

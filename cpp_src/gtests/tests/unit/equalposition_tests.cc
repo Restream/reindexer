@@ -1,3 +1,4 @@
+#include "core/keyvalue/condition_comparison.h"
 #include "equalpositionapi.h"
 #include "gtests/tests/gtest_cout.h"
 
@@ -11,7 +12,8 @@ using reindexer::Variant;
 using reindexer::VariantArray;
 
 static bool Compare(const Variant& key1, const Variant& key2, CondType condType) {
-	const auto res = key1.Compare<reindexer::NotComparable::Return, reindexer::NullsHandling::NotComparable>(key2);
+	const auto res = reindexer::CompareForCondition<reindexer::WithString::No, reindexer::NotComparable::Return,
+													reindexer::NullsHandling::NotComparable>(key1, key2);
 	switch (condType) {
 		case CondEq:
 			return res == reindexer::ComparationResult::Eq;
@@ -299,9 +301,9 @@ TEST_F(EqualPositionApi, EqualPositionBrackets) {
 	const std::string_view ns{"ns2"};
 	rt.OpenNamespace(ns, StorageOpts().Enabled(false));
 	rt.AddIndex(ns, {"id", "hash", "int", IndexOpts().PK()});
-	rt.UpsertJSON(ns, R"#({"id": 0, "id1":11, "id2":21 "a1": [10, 20, 30], "a2": [20, 30, 40]}})#");
-	rt.UpsertJSON(ns, R"#({"id": 1, "id1":11, "id2":21 "a1": [20, 10, 30], "a2": [10, 30, 40]}})#");
-	rt.UpsertJSON(ns, R"#({"id": 2, "id1":11, "id2":21 "a1": [30, 10, 30], "a2": [30, 60, 40]}})#");
+	rt.UpsertJSON(ns, R"#({"id": 0, "id1":11, "id2":21, "a1": [10, 20, 30], "a2": [20, 30, 40]})#");
+	rt.UpsertJSON(ns, R"#({"id": 1, "id1":11, "id2":21, "a1": [20, 10, 30], "a2": [10, 30, 40]})#");
+	rt.UpsertJSON(ns, R"#({"id": 2, "id1":11, "id2":21, "a1": [30, 10, 30], "a2": [30, 60, 40]})#");
 
 	auto check = [this](std::string_view sql, std::string_view resJson) {
 		try {

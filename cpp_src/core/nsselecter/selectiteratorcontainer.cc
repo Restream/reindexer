@@ -11,6 +11,7 @@
 #include "core/namespace/namespaceimpl.h"
 #include "core/nsselecter/comparator/equalposition_comparator.h"
 #include "core/nsselecter/joins/helpers.h"
+#include "core/query/condition_inversion.h"
 #include "core/rdxcontext.h"
 #include "core/sorting/reranker.h"
 #include "core/type_consts_helpers.h"
@@ -22,7 +23,6 @@
 #include "querypreprocessor.h"
 #include "sorting_heuristics.h"
 #include "tools/logger.h"
-#include "tools/timetools.h"
 #include "tools/use_pmr.h"
 
 #ifdef USE_PMR
@@ -335,11 +335,9 @@ void SelectIteratorContainer::processJoinEntry(const JoinQueryEntry& jqe, OpType
 		throw Error(errLogic, "Not INNER JOIN in QueryEntry");
 	}
 	if (js.Type() == OrInnerJoin) {
-		if (op == OpNot) {
-			throw Error(errQueryExec, "NOT operator with or_inner_join");
-		}
+		// Query construction validates ORINNER. Preprocessing may change its OR to AND after removing false,
+		// then to NOT when an enclosing bracket is collapsed.
 		js.SetType(InnerJoin);
-		op = OpOr;
 	}
 	assertrx_throw(op != OpOr || lastAppendedOrClosed() != this->end());
 	std::ignore = Append(op, JoinSelectIterator{static_cast<size_t>(jqe.joinIndex)});
@@ -356,6 +354,9 @@ void SelectIteratorContainer::processQueryEntryResults(SelectKeyResults&& select
 						zeroScan.emplace_back(IdType::Zero(), IdType::Zero());
 						std::ignore = Append(OpAnd, SelectIterator{std::move(zeroScan), IsDistinct_False, "always_false",
 																   IndexValueType::NotSet, ForcedFirst_True});
+					} else if (op == OpNot && nextOp == OpOr) {
+						// 'NOT <empty>' is true and must remain the left operand of the following OR
+						std::ignore = Append(OpAnd, AlwaysTrue{});
 					}
 					return;
 				}
@@ -383,7 +384,10 @@ void SelectIteratorContainer::processQueryEntryResults(SelectKeyResults&& select
 							// last appended is always a SelectIterator
 							SelectIterator& lastAppended = lastAppendedOrClosed()->Value<SelectIterator>();
 							lastAppended.SetNotOperationFlag(op == OpNot);
-							if (!nextOp.has_value() || nextOp.value() != OpOr) {
+							// With OR before or after this condition the entire query
+							// may match more rows than this condition alone,
+							// so we keep the estimate we had before this condition.
+							if (op != OpOr && (!nextOp.has_value() || nextOp.value() != OpOr)) {
 								// Planning must not trigger a potentially wide index scan
 								auto estimate = lastAppended.GetPlanningEstimate();
 								if (op == OpNot) {
@@ -541,10 +545,9 @@ h_vector<SelectIteratorContainer::EqualPositions, 2> SelectIteratorContainer::pr
 		const auto getEpFieldsStr = [&eqPosFunctions, i, &ns]() {
 			return getFieldsStr(eqPosFunctions[i].cbegin(), eqPosFunctions[i].cend(), [&ns](auto& it) {
 				std::string res(*it);
-				int indNo = 0;
-				if (ns.tryGetIndexByJsonPath(*it, indNo, EnableMultiJsonPath_True)) {
+				if (const auto indNo = ns.tryGetIndexByJsonPath(*it, EnableMultiJsonPath_True)) {
 					res += '(';
-					res += ns.indexes()[indNo]->Name();
+					res += ns.indexes()[*indNo]->Name();
 					res += ')';
 				}
 				return res;
@@ -594,15 +597,14 @@ h_vector<SelectIteratorContainer::EqualPositions, 2> SelectIteratorContainer::pr
 				}
 			}
 
-			int indNo = IndexValueType::NotSet;
-			if (ns.tryGetIndexByName(simplePath, indNo)) {	// index name
-				if (epFieldsIndexed.find(indNo) != epFieldsIndexed.end()) {
+			if (const auto indNo = ns.tryGetIndexByName(simplePath)) {	// index name
+				if (epFieldsIndexed.find(*indNo) != epFieldsIndexed.end()) {
 					throw Error(errParams, "equal positions fields should be unique: [{}]", getEpFieldsStr());
 				}
-				epFieldsIndexed.emplace(indNo, j);
+				epFieldsIndexed.emplace(*indNo, j);
 			} else {  // json
-				if (ns.tryGetIndexByJsonPath(simplePath, indNo, EnableMultiJsonPath_True)) {
-					epFieldsIndexed.emplace(indNo, j);
+				if (const auto pathIndex = ns.tryGetIndexByJsonPath(simplePath, EnableMultiJsonPath_True)) {
+					epFieldsIndexed.emplace(*pathIndex, j);
 				}
 				if (epFieldsJson.find(simplePath) != epFieldsJson.end()) {
 					throw Error(errParams, "equal positions fields should be unique: [{}]", getEpFieldsStr());
@@ -638,7 +640,7 @@ h_vector<SelectIteratorContainer::EqualPositions, 2> SelectIteratorContainer::pr
 				j,
 				Skip<QueryEntriesBracket, JoinQueryEntry, AlwaysFalse, AlwaysTrue, MultiDistinctQueryEntry, QueryFunctionEntry,
 					 QueryArithmeticEntry>{},
-				[](const concepts::OneOf<SubQueryEntry, SubQueryFieldEntry, SubQueryFunctionEntry> auto&) { throw_as_assert; },
+				[](const AnySubQueryEntry auto&) { throw_as_assert; },
 				[](const KnnQueryEntry&) { throw Error(errQueryExec, kForbiddenCondsErrorMsg); },
 				[&](const QueryEntry& qEntry) {
 					if (qEntry.IsFieldIndexed()) {
@@ -767,7 +769,7 @@ void SelectIteratorContainer::Clear(bool preserveDistincts) {
 					for (size_t bracketEnd = i + bracket.Size(); i < bracketEnd; ++i) {
 						Visit(i,
 							  Skip<SelectIteratorsBracket, JoinSelectIterator, AlwaysFalse, AlwaysTrue, KnnRawSelectResult,
-								   FunctionsComparator, ArithmeticComparator>{},
+								   ArithmeticComparator>{},
 							  [](const concepts::OneOf<SelectIterator, ComparatorsPackT> auto& e) {
 								  if (e.IsDistinct()) [[unlikely]] {
 									  throw Error(errLogic, "Unexpected distinct inside bracket");
@@ -834,9 +836,9 @@ ContainRanked SelectIteratorContainer::prepareIteratorsForSelectLoop(QueryPrepro
 		next = queries.Next(i);
 		const OpType op = queries.GetOperation(i);
 		containRanked |= queries.Visit(
-			i,
-			[](const concepts::OneOf<SubQueryEntry, SubQueryFieldEntry, SubQueryFunctionEntry> auto&) -> ContainRanked { throw_as_assert; },
+			i, [](const AnySubQueryEntry auto&) -> ContainRanked { throw_as_assert; },
 			[&](const QueryEntriesBracket&) {
+				const int outerPlanningBudget{planningBudget_};
 				OpenBracket(op);
 				const ContainRanked contRanked = prepareIteratorsForSelectLoop(qPreproc, i + 1, next, sortId, queryRankType, rankSortType,
 																			   ns, ftFunc, ranks, rdxCtx, nowNsec);
@@ -844,6 +846,11 @@ ContainRanked SelectIteratorContainer::prepareIteratorsForSelectLoop(QueryPrepro
 					throw Error(errLogic, "OR and NOT operations are not allowed with bracket containing fulltext or knn condition");
 				}
 				CloseBracket();
+				// With OR or NOT the entire query may match more rows than the condition in parentheses.
+				// So we keep the estimate we had before the parentheses.
+				if ((op == OpNot) || (op == OpOr) || (next < end && queries.GetOperation(next) == OpOr)) {
+					planningBudget_ = outerPlanningBudget;
+				}
 				return contRanked;
 			},
 			[&](const MultiDistinctQueryEntry& qe) {
@@ -988,25 +995,21 @@ ContainRanked SelectIteratorContainer::prepareIteratorsForSelectLoop(QueryPrepro
 						}
 					}
 				};
-				FunctionFieldsInfo fieldsInfo;
 				for (size_t i = 0; i < qe.Fields(); ++i) {
 					if (qe.FieldData(i).IsFieldIndexed()) {
 						verifyIndexField(qe.FieldData(i));
 					}
-					fieldsInfo.fields.emplace_back(qe.FieldData(i).Fields());
 				}
-				if (qe.HasComparisonField()) {
-					if (qe.ComparisonField().IsFieldIndexed()) {
-						verifyIndexField(qe.ComparisonField());
-					}
-					fieldsInfo.comparisonField = qe.ComparisonField().Fields();
+				if (qe.HasComparisonField() && qe.ComparisonField().IsFieldIndexed()) {
+					verifyIndexField(qe.ComparisonField());
 				}
-				FunctionsComparator comparator{std::move(fieldsInfo), qe.Condition(), qe.Values(), qe.FunctionVariant(), ns.payloadType()};
+				ArithmeticComparator comparator{qe, ns.payloadType(), ns, ns.metadataView(), ns.tagsMatcher()};
 				std::ignore = Append(op, std::move(comparator));
 				return ContainRanked_False;
 			},
 			[&](const QueryArithmeticEntry& qe) {
-				ArithmeticComparator comparator{QueryArithmeticEntry{qe}, ns.payloadType(), ns, ns.tagsMatcher(), nowNsec};
+				ArithmeticComparator comparator{QueryArithmeticEntry{qe}, ns.payloadType(), ns,
+												ns.metadataView(),		  ns.tagsMatcher(), nowNsec};
 				std::ignore = Append(op, std::move(comparator));
 				return ContainRanked_False;
 			},
@@ -1638,7 +1641,7 @@ void JoinSelectIterator::Dump(WrSerializer& ser, std::span<const joins::ItemsPro
 		} else {
 			assertrx_throw(jqe.Operation() == OpAnd);
 		}
-		ser << q.RightNsName() << '.' << jqe.RightFieldName() << ' ' << jqe.Condition() << ' ' << jqe.LeftFieldName();
+		ser << q.RightNsName() << '.' << jqe.RightFieldName() << ' ' << InvertCondition(jqe.Condition()) << ' ' << jqe.LeftFieldName();
 	}
 	ser << ')';
 }

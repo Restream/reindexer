@@ -30,8 +30,28 @@ static constexpr auto kDefaultSSLKeyFile = "key.pem";
 
 AsyncReplicationConfigTest::Node::Node(DSN _dsn, std::optional<NsSet> _nsList) : dsn(std::move(_dsn)), nsList(std::move(_nsList)) {}
 
+AsyncReplicationConfigTest::Node::Node(std::vector<DSN> _dsns, std::optional<NsSet> _nsList)
+	: dsns(std::move(_dsns)), clusterTarget(true), nsList(std::move(_nsList)) {}
+
+bool AsyncReplicationConfigTest::Node::operator==(const Node& node) const {
+	if (clusterTarget != node.clusterTarget || nsList != node.nsList) {
+		return false;
+	}
+	if (clusterTarget) {
+		return dsns == node.dsns;
+	}
+	return dsn == node.dsn;
+}
+
 void AsyncReplicationConfigTest::Node::GetJSON(JsonBuilder& jb) const {
-	jb.Put("dsn", dsn);
+	if (clusterTarget) {
+		auto arrNode = jb.Array("dsns");
+		for (const auto& d : dsns) {
+			arrNode.Put(TagName::Empty(), d);
+		}
+	} else {
+		jb.Put("dsn", dsn);
+	}
 	auto arrNode = jb.Array("namespaces");
 	if (nsList) {
 		for (const auto& ns : *nsList) {
@@ -40,10 +60,11 @@ void AsyncReplicationConfigTest::Node::GetJSON(JsonBuilder& jb) const {
 	}
 }
 
-AsyncReplicationConfigTest::AsyncReplicationConfigTest(std::string _role, std::vector<Node> _followers, std::string _appName,
-													   std::string _mode)
+AsyncReplicationConfigTest::AsyncReplicationConfigTest(std::vector<Node> _nodes, std::string _appName)
+	: AsyncReplicationConfigTest("none", std::move(_nodes), std::move(_appName)) {}
+
+AsyncReplicationConfigTest::AsyncReplicationConfigTest(std::string _role, std::vector<Node> _followers, std::string _appName)
 	: role(std::move(_role)),
-	  mode(std::move(_mode)),
 	  nodes(std::move(_followers)),
 	  forceSyncOnLogicError(false),
 	  forceSyncOnWrongDataHash(true),
@@ -52,10 +73,8 @@ AsyncReplicationConfigTest::AsyncReplicationConfigTest(std::string _role, std::v
 
 AsyncReplicationConfigTest::AsyncReplicationConfigTest(std::string _role, std::vector<Node> _followers, bool _forceSyncOnLogicError,
 													   bool _forceSyncOnWrongDataHash, int _serverId, std::string _appName,
-													   NsSet _namespaces, std::string _mode, int _onlineUpdatesDelayMSec,
-													   int _retrySyncIntervalMSec)
+													   NsSet _namespaces, int _onlineUpdatesDelayMSec, int _retrySyncIntervalMSec)
 	: role(std::move(_role)),
-	  mode(std::move(_mode)),
 	  nodes(std::move(_followers)),
 	  forceSyncOnLogicError(_forceSyncOnLogicError),
 	  forceSyncOnWrongDataHash(_forceSyncOnWrongDataHash),
@@ -66,7 +85,7 @@ AsyncReplicationConfigTest::AsyncReplicationConfigTest(std::string _role, std::v
 	  retrySyncIntervalMSec(_retrySyncIntervalMSec) {}
 
 bool AsyncReplicationConfigTest::operator==(const AsyncReplicationConfigTest& config) const {
-	return role == config.role && mode == config.mode && nodes == config.nodes && forceSyncOnLogicError == config.forceSyncOnLogicError &&
+	return role == config.role && nodes == config.nodes && forceSyncOnLogicError == config.forceSyncOnLogicError &&
 		   forceSyncOnWrongDataHash == config.forceSyncOnWrongDataHash && appName == config.appName && namespaces == config.namespaces &&
 		   serverId == config.serverId && syncThreads == config.syncThreads &&
 		   concurrentSyncsPerThread == config.concurrentSyncsPerThread && onlineUpdatesDelayMSec == config.onlineUpdatesDelayMSec &&
@@ -84,7 +103,6 @@ void AsyncReplicationConfigTest::GetJSON(JsonBuilder& jb) const {
 	jb.Put("app_name", appName);
 	jb.Put("server_id", serverId);
 	jb.Put("role", role);
-	jb.Put("mode", mode);
 	jb.Put("force_sync_on_logic_error", forceSyncOnLogicError);
 	jb.Put("force_sync_on_wrong_data_hash", forceSyncOnWrongDataHash);
 	jb.Put("sync_threads", syncThreads);
@@ -133,6 +151,15 @@ void ServerControl::Interface::Stop() {
 		}
 	} else {
 		srv.Stop();
+	}
+}
+
+void ServerControl::Interface::Kill() {
+	assertrx(config_.asServerProcess);
+	if (reindexerServerPID != -1) {
+		auto err = KillProcess(reindexerServerPID);
+		assertf(err.ok(), "KillProcess error: {}", err.what());
+		reindexerServerPID = -1;
 	}
 }
 
@@ -226,7 +253,11 @@ AsyncReplicationConfigTest ServerControl::Interface::GetServerConfig(ConfigType 
 	}
 	std::vector<AsyncReplicationConfigTest::Node> followers;
 	for (auto& node : asyncReplConf.nodes) {
-		followers.emplace_back(AsyncReplicationConfigTest::Node{node.GetRPCDsn()});
+		if (node.IsClusterTarget()) {
+			followers.emplace_back(node.GetDSNs());
+		} else {
+			followers.emplace_back(node.GetDSNs().front());
+		}
 		if (node.HasOwnNsList()) {
 			AsyncReplicationConfigTest::NsSet nss;
 			for (auto& ns : node.Namespaces()->data) {
@@ -235,11 +266,13 @@ AsyncReplicationConfigTest ServerControl::Interface::GetServerConfig(ConfigType 
 			followers.back().nsList.emplace(std::move(nss));
 		}
 	}
-	return AsyncReplicationConfigTest(cluster::AsyncReplConfigData::Role2str(asyncReplConf.role), std::move(followers),
+	AsyncReplicationConfigTest config(cluster::AsyncReplConfigData::Role2str(asyncReplConf.role), std::move(followers),
 									  asyncReplConf.forceSyncOnLogicError, asyncReplConf.forceSyncOnWrongDataHash, replConf.serverID,
-									  std::move(asyncReplConf.appName), std::move(namespaces),
-									  cluster::AsyncReplConfigData::Mode2str(asyncReplConf.mode), asyncReplConf.onlineUpdatesDelayMSec,
+									  std::move(asyncReplConf.appName), std::move(namespaces), asyncReplConf.onlineUpdatesDelayMSec,
 									  asyncReplConf.retrySyncIntervalMSec);
+	config.selfReplicationToken = std::move(asyncReplConf.selfReplToken);
+	config.admissibleTokens = std::move(replConf.admissibleTokens);
+	return config;
 }
 
 void ServerControl::Interface::WriteReplicationConfig(const std::string& configYaml) {
@@ -248,6 +281,14 @@ void ServerControl::Interface::WriteReplicationConfig(const std::string& configY
 
 void ServerControl::Interface::WriteAsyncReplicationConfig(const std::string& configYaml) {
 	WriteConfigFile(GetAsyncReplicationConfigFilePath(), configYaml);
+}
+
+void ServerControl::Interface::WriteAsyncReplicationConfig(const AsyncReplicationConfigTest& config) {
+	cluster::AsyncReplConfigData asyncReplConf;
+	fillAsyncReplConfigData(config, asyncReplConf);
+	WrSerializer ser;
+	asyncReplConf.GetYAML(ser);
+	WriteAsyncReplicationConfig(std::string(ser.Slice()));
 }
 
 void ServerControl::Interface::WriteClusterConfig(const std::string& configYaml) {
@@ -353,8 +394,15 @@ std::string ServerControl::Interface::getLogName(const std::string& log, bool co
 ServerControl::Interface::Interface(std::atomic_bool& stopped, ServerControlConfig config, const YAML::Node& ReplicationConfig,
 									const YAML::Node& ClusterConfig, const YAML::Node& ShardingConfig,
 									const YAML::Node& AsyncReplicationConfig)
-	: api(client::ReindexerConfig(10000, 0,
-								  config.disableNetworkTimeout ? std::chrono::milliseconds(100000000) : std::chrono::milliseconds(0))),
+	: api(client::ReindexerConfig{
+		  .FetchAmount = 10000,
+		  .ReconnectAttempts = 0,
+		  .NetTimeout = config.disableNetworkTimeout ? std::chrono::milliseconds(100000000) : std::chrono::milliseconds(0),
+		  .EnableCompression = false,
+		  .RequestDedicatedThread = false,
+		  .AppName = "CPP-client",
+		  .SyncRxCoroCount = 10,
+		  .ReplToken = {}}),
 	  stopped_(stopped),
 	  config_(std::move(config)),
 	  kRPCDsn(MakeDsn(reindexer_server::UserRole::kRoleDBAdmin, config_.id, config_.rpcPort, config_.dbName)) {
@@ -382,8 +430,15 @@ ServerControl::Interface::Interface(std::atomic_bool& stopped, ServerControlConf
 }
 
 ServerControl::Interface::Interface(std::atomic_bool& stopped, ServerControlConfig config)
-	: api(client::ReindexerConfig(10000, 0,
-								  config.disableNetworkTimeout ? std::chrono::milliseconds(100000000) : std::chrono::milliseconds(0))),
+	: api(client::ReindexerConfig{
+		  .FetchAmount = 10000,
+		  .ReconnectAttempts = 0,
+		  .NetTimeout = config.disableNetworkTimeout ? std::chrono::milliseconds(100000000) : std::chrono::milliseconds(0),
+		  .EnableCompression = false,
+		  .RequestDedicatedThread = false,
+		  .AppName = "CPP-client",
+		  .SyncRxCoroCount = 10,
+		  .ReplToken = {}}),
 	  stopped_(stopped),
 	  config_(std::move(config)),
 	  kRPCDsn(MakeDsn(reindexer_server::UserRole::kRoleDBAdmin, config_.id, config_.rpcPort, config_.dbName)) {
@@ -500,8 +555,8 @@ void ServerControl::Interface::OpenNamespaceOnServer(std::string_view ns, const 
 	ASSERT_TRUE(err.ok()) << err.what();
 }
 
-void ServerControl::Interface::SetReplicationConfig(const AsyncReplicationConfigTest& config) {
-	cluster::AsyncReplConfigData asyncReplConf;
+void ServerControl::Interface::fillAsyncReplConfigData(const AsyncReplicationConfigTest& config,
+													   cluster::AsyncReplConfigData& asyncReplConf) {
 	asyncReplConf.appName = config.appName;
 	asyncReplConf.role = cluster::AsyncReplConfigData::Str2role(config.role);
 	NsNamesHashSetT nss;
@@ -519,27 +574,69 @@ void ServerControl::Interface::SetReplicationConfig(const AsyncReplicationConfig
 	asyncReplConf.selfReplToken = config.selfReplicationToken;
 	auto err = checkSelfToken(asyncReplConf.selfReplToken);
 	ASSERT_TRUE(err.ok()) << err.what();
-	asyncReplConf.mode = cluster::AsyncReplConfigData::Str2mode(config.mode);
 	for (auto& node : config.nodes) {
-		asyncReplConf.nodes.emplace_back(cluster::AsyncReplNodeConfig{node.dsn});
-		if (node.nsList.has_value()) {
-			NsNamesHashSetT nss;
-			for (auto& ns : node.nsList.value()) {
-				nss.emplace(ns);
+		if (node.clusterTarget) {
+			YAML::Node yamlNode;
+			yamlNode["dsns"] = YAML::Node(YAML::NodeType::Sequence);
+			for (const auto& d : node.dsns) {
+				yamlNode["dsns"].push_back(d);
 			}
-			asyncReplConf.nodes.back().SetOwnNamespaceList(std::move(nss));
+			if (auto nsList = node.nsList) {
+				yamlNode["namespaces"] = YAML::Node(YAML::NodeType::Sequence);
+				for (const auto& ns : *nsList) {
+					yamlNode["namespaces"].push_back(ns);
+				}
+			}
+			cluster::AsyncReplNodeConfig cfg;
+			cfg.FromYAML(yamlNode);
+			ASSERT_TRUE(cfg.IsClusterTarget());
+			asyncReplConf.nodes.emplace_back(std::move(cfg));
+		} else {
+			asyncReplConf.nodes.emplace_back(node.dsn);
+			if (node.nsList.has_value()) {
+				NsNamesHashSetT nss;
+				for (auto& ns : node.nsList.value()) {
+					nss.emplace(ns);
+				}
+				asyncReplConf.nodes.back().SetOwnNamespaceList(std::move(nss));
+			}
 		}
 	}
+}
 
+void ServerControl::Interface::SetReplicationConfig(const AsyncReplicationConfigTest& config) {
 	ReplicationConfigData replConf;
 	replConf.serverID = config.serverId;
 	replConf.clusterID = 2;
 	replConf.admissibleTokens = config.admissibleTokens;
-	err = mergeAdmissibleTokens(replConf.admissibleTokens);
+	auto err = mergeAdmissibleTokens(replConf.admissibleTokens);
 	ASSERT_TRUE(err.ok()) << err.what();
 
 	upsertConfigItemFromObject(replConf);
+	SetAsyncReplicationConfig(config);
+}
+
+void ServerControl::Interface::SetAsyncReplicationConfig(const AsyncReplicationConfigTest& config) {
+	cluster::AsyncReplConfigData asyncReplConf;
+	fillAsyncReplConfigData(config, asyncReplConf);
 	upsertConfigItemFromObject(asyncReplConf);
+}
+
+void ServerControl::Interface::ApplyAsyncReplicationConfig(const AsyncReplicationConfigTest& config) {
+	api.UpsertJSON(kConfigNamespace, fmt::format(R"json({{"type":"action","action":{}}})json", AsyncReplicationActionJSON(config)));
+}
+
+std::string ServerControl::Interface::AsyncReplicationActionJSON(const AsyncReplicationConfigTest& config) {
+	cluster::AsyncReplConfigData asyncReplConf;
+	fillAsyncReplConfigData(config, asyncReplConf);
+	WrSerializer ser;
+	{
+		JsonBuilder jb(ser);
+		jb.Put("command", "apply_async_replication_config");
+		auto configObj = jb.Object("config");
+		asyncReplConf.GetJSON(configObj, cluster::MaskingDSN::Disabled);
+	}
+	return std::string(ser.Slice());
 }
 
 template <typename T>
@@ -607,20 +704,16 @@ Error ServerControl::Interface::checkSelfToken(const std::string& token) const {
 	return {};
 }
 
-void ServerControl::Interface::AddFollower(const ServerControl::Interface::Ptr& follower, std::optional<std::vector<std::string>>&& nsList,
-										   cluster::AsyncReplicationMode replMode) {
+void ServerControl::Interface::AddFollower(const ServerControl::Interface::Ptr& follower,
+										   std::optional<std::vector<std::string>>&& nsList) {
 	cluster::AsyncReplConfigData curConf = getConfigByType<cluster::AsyncReplConfigData>();
 	if (curConf.role != cluster::AsyncReplConfigData::Role::Leader) {
 		MakeLeader();
 		curConf = getConfigByType<cluster::AsyncReplConfigData>();
 	}
-	cluster::AsyncReplNodeConfig newNode;
-	newNode.SetRPCDsn(MakeDsn(reindexer_server::UserRole::kRoleReplication, follower));
-	if (replMode != cluster::AsyncReplicationMode::Default) {
-		newNode.SetReplicationMode(replMode);
-	}
+	cluster::AsyncReplNodeConfig newNode(MakeDsn(reindexer_server::UserRole::kRoleReplication, follower));
 	auto found = std::find_if(curConf.nodes.begin(), curConf.nodes.end(),
-							  [&newNode](const cluster::AsyncReplNodeConfig& node) { return node.GetRPCDsn() == newNode.GetRPCDsn(); });
+							  [&newNode](const cluster::AsyncReplNodeConfig& node) { return node.GetDSNs() == newNode.GetDSNs(); });
 	ASSERT_TRUE(found == curConf.nodes.end());
 	curConf.nodes.emplace_back(std::move(newNode));
 	if (nsList.has_value()) {
@@ -635,7 +728,6 @@ void ServerControl::Interface::AddFollower(const ServerControl::Interface::Ptr& 
 	curConf.replThreadsCount = 2;
 	curConf.retrySyncIntervalMSec = 1000;
 	curConf.logLevel = LogTrace;
-	curConf.mode = cluster::AsyncReplicationMode::Default;
 
 	upsertConfigItemFromObject(curConf);
 }
@@ -708,7 +800,8 @@ bool ServerControl::DropAndWaitStop() {
 	return true;
 }
 
-void ServerControl::WaitSync(const ServerControl::Interface::Ptr& s1, const ServerControl::Interface::Ptr& s2, const std::string& nsName) {
+void ServerControl::WaitSync(const ServerControl::Interface::Ptr& s1, const ServerControl::Interface::Ptr& s2, const std::string& nsName,
+							 std::chrono::seconds maxSyncTime) {
 	auto now = std::chrono::milliseconds(0);
 	const auto pause = std::chrono::milliseconds(50);
 	ReplicationTestState state1, state2;
@@ -718,7 +811,7 @@ void ServerControl::WaitSync(const ServerControl::Interface::Ptr& s1, const Serv
 		const std::string tmStateToken2 = state2.tmStatetoken.has_value() ? std::to_string(state2.tmStatetoken.value()) : "<none>";
 		const std::string tmVersion1 = state1.tmVersion.has_value() ? std::to_string(state1.tmVersion.value()) : "<none>";
 		const std::string tmVersion2 = state2.tmVersion.has_value() ? std::to_string(state2.tmVersion.value()) : "<none>";
-		ASSERT_TRUE(now < kMaxSyncTime) << fmt::format(
+		ASSERT_TRUE(now < maxSyncTime) << fmt::format(
 			"Wait sync is too long. s1 lsn: {}; s2 lsn: {}; s1 count: {}; s2 count: {}; s1 hash: {}; s2 hash: {}; s1 tm_token: {}; s2 "
 			"tm_token: {}; s1 tm_version: {}; s2 tm_version: {}",
 			state1.lsn, state2.lsn, state1.dataCount, state2.dataCount, state1.checksum, state2.checksum, tmStateToken1, tmStateToken2,
@@ -812,19 +905,19 @@ BaseApi::ItemType ServerControl::Interface::CreateClusterChangeLeaderItem(int le
 std::vector<std::string> ServerControl::Interface::getCLIParamArray(bool enableStats, size_t maxUpdatesSize) {
 	std::vector<std::string> paramArray;
 
-	paramArray.push_back("reindexer_server");
+	paramArray.emplace_back("reindexer_server");
 	paramArray.push_back("--db=" + config_.storagePath);
 
 	if (WithSecurity()) {
 		paramArray.push_back("--ssl-cert=" + fs::JoinPath(TLSPath(), kDefaultSSLCertFile));
 		paramArray.push_back("--ssl-key=" + fs::JoinPath(TLSPath(), kDefaultSSLKeyFile));
-		paramArray.push_back("--security");
+		paramArray.emplace_back("--security");
 	}
 
 	if (enableStats) {
-		paramArray.push_back("--clientsstats");
+		paramArray.emplace_back("--clientsstats");
 	}
-	paramArray.push_back("--loglevel=trace");
+	paramArray.emplace_back("--loglevel=trace");
 	paramArray.push_back("--rpclog=" + getLogName("rpc"));
 	paramArray.push_back("--serverlog=" + getLogName("server"));
 	// paramArray.push_back("--httplog");
@@ -834,7 +927,7 @@ std::vector<std::string> ServerControl::Interface::getCLIParamArray(bool enableS
 	paramArray.push_back(fmt::format("--http{}addr=none", WithSecurity() ? "" : "s"));
 	paramArray.push_back(fmt::format("--rpc{}addr=0.0.0.0:{}", WithSecurity() ? "s" : "", config_.rpcPort));
 	paramArray.push_back(fmt::format("--rpc{}addr=none", WithSecurity() ? "" : "s"));
-	paramArray.push_back("--enable-cluster");
+	paramArray.emplace_back("--enable-cluster");
 	if (maxUpdatesSize) {
 		paramArray.push_back("--updatessize=" + std::to_string(maxUpdatesSize));
 	}

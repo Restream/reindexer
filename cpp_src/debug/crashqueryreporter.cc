@@ -1,5 +1,6 @@
 #include "crashqueryreporter.h"
 #include <optional>
+#include "core/namespace/namespaceimpl.h"
 #include "core/nsselecter/nsselecter.h"
 #include "core/query/query_impl.h"
 #include "tools/logger.h"

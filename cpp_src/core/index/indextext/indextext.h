@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <span>
 #include "core/enums.h"
 #include "core/ft/config/ftconfig.h"
 #include "core/ft/ft_fast/dataholder.h"
@@ -34,9 +35,12 @@ public:
 	using DataType = h_vector<key_string, 1>;
 
 	size_t NumRows() const noexcept { return rowIds_.size(); }
-	bool Removed() const noexcept { return NumRows() == 0; }
+	size_t NumStoredRows() const noexcept { return storedRows_; }
+	bool Removed() const noexcept { return storedRows_ == 0; }
+	bool Active() const noexcept { return !rowIds_.empty(); }
 
-	const h_vector<IdType, 3>& RowIds() const noexcept { return rowIds_; }
+	const h_vector<IdType, 3>& RowIds() const& noexcept { return rowIds_; }
+	auto RowIds() const&& = delete;
 
 	DataType datas_;
 
@@ -52,30 +56,32 @@ public:
 
 	DataType& DataRef() noexcept { return datas_; }
 
-	void RemoveRow(IdType rowId, DataType& dataDetached) {
+	void ActivateRow(IdType rowId) { rowIds_.emplace_back(rowId); }
+	void ClearIndexedRows() noexcept { rowIds_.clear<false>(); }
+	void DeactivateRow(IdType rowId) noexcept {
 		for (size_t idx = 0; idx < rowIds_.size(); ++idx) {
 			if (rowIds_[idx] == rowId) {
 				std::swap(rowIds_[idx], rowIds_.back());
 				rowIds_.pop_back();
-				if (rowIds_.empty()) {
-					dataDetached.swap(datas_);
-					DataType().swap(datas_);
-					h_vector<IdType, 3>().swap(rowIds_);
-				} else {
-					dataDetached = datas_;
-				}
-
 				return;
 			}
 		}
 		assertrx(false);
 	}
+	void RemoveRow(IdType, DataType& retired) noexcept {
+		assertrx_dbg(storedRows_);
+		if (--storedRows_ == 0) {
+			retired.swap(datas_);
+			h_vector<IdType, 3>().swap(rowIds_);
+		}
+	}
 
-	void AddRow(IdType rowId, const DataType& datas) {
-		if (rowIds_.empty()) {
+	void AddRow(IdType, const DataType& datas) {
+		ensure_capacity_for_one_more(rowIds_);
+		if (storedRows_ == 0) {
 			datas_ = datas;
 		}
-		rowIds_.emplace_back(rowId);
+		++storedRows_;
 	}
 
 	size_t Hash(const PayloadType& /*type_*/, const FieldsSet& /*fields_*/) const noexcept {
@@ -102,16 +108,20 @@ public:
 
 private:
 	static constexpr uint64_t kHashMagic = 0x9e3779b97f4a7c15ull;
+	size_t storedRows_{0};
 	h_vector<IdType, 3> rowIds_;
 };
 
 template <>
 class [[nodiscard]] VDoc<PayloadValue> {
 public:
-	size_t NumRows() const noexcept { return rowIds_.size(); }
-	bool Removed() const noexcept { return NumRows() == 0; }
+	size_t NumRows() const noexcept { return activeRows_; }
+	size_t NumStoredRows() const noexcept { return rowIds_.size(); }
+	bool Removed() const noexcept { return rowIds_.empty(); }
+	bool Active() const noexcept { return activeRows_ != 0; }
 
-	const h_vector<IdType, 3>& RowIds() const noexcept { return rowIds_; }
+	std::span<const IdType> RowIds() const& noexcept { return {rowIds_.data(), activeRows_}; }
+	auto RowIds() const&& = delete;
 
 	h_vector<PayloadValue, 1> datas_;
 
@@ -123,13 +133,13 @@ public:
 		return datas_[0];
 	}
 
-	void RemoveRow(IdType rowId, PayloadValue& dataDetached) {
-		for (size_t idx = 0; idx < rowIds_.size(); ++idx) {
+	void RemoveRow(IdType rowId, PayloadValue& dataDetached) noexcept {
+		// The caller deactivates the row before removing its storage.
+		for (size_t idx = activeRows_; idx < rowIds_.size(); ++idx) {
 			if (rowIds_[idx] == rowId) {
 				dataDetached = std::move(datas_[idx]);
-				std::swap(rowIds_[idx], rowIds_.back());
+				swapRows(idx, rowIds_.size() - 1);
 				rowIds_.pop_back();
-				std::swap(datas_[idx], datas_.back());
 				datas_.pop_back();
 				if (rowIds_.empty()) {
 					h_vector<IdType, 3>().swap(rowIds_);
@@ -140,9 +150,37 @@ public:
 		}
 		assertrx(false);
 	}
+	void ActivateRow(IdType rowId) noexcept {
+		// Newly added rows are at the back, so their activation needs no scan.
+		for (size_t idx = rowIds_.size(); idx > activeRows_;) {
+			if (rowIds_[--idx] == rowId) {
+				swapRows(idx, activeRows_++);
+				return;
+			}
+		}
+		assertrx(false);
+	}
+	void DeactivateRow(IdType rowId) noexcept {
+		for (size_t idx = 0; idx < activeRows_; ++idx) {
+			if (rowIds_[idx] == rowId) {
+				swapRows(idx, --activeRows_);
+				return;
+			}
+		}
+		assertrx(false);
+	}
 
-	void UpdateRowData(IdType rowId, const PayloadValue& data) {
-		PayloadValue res;
+	template <typename Predicate>
+	void UpdateIndexedRows(Predicate&& matches) {
+		activeRows_ = 0;
+		for (size_t idx = 0; idx < rowIds_.size(); ++idx) {
+			if (matches(rowIds_[idx])) {
+				swapRows(idx, activeRows_++);
+			}
+		}
+	}
+
+	void UpdateRowData(IdType rowId, const PayloadValue& data) noexcept {
 		for (size_t idx = 0; idx < rowIds_.size(); ++idx) {
 			if (rowIds_[idx] == rowId) {
 				datas_[idx] = data;
@@ -159,23 +197,20 @@ public:
 		rowIds_.push_back(rowId);
 	}
 
-	size_t Hash(const PayloadType& type_, const FieldsSet& fields_) const noexcept {
-		if (datas_.empty()) {
-			return 0;
-		}
-		return ConstPayload(type_, datas_[0]).GetHash(fields_);
-	}
-
-	bool Equal(const VDoc& other, const PayloadType& type_, const FieldsSet& fields_) const noexcept {
-		if (datas_.empty()) {
-			return other.datas_.empty();
-		}
-
-		return ConstPayload(type_, datas_[0]).IsEQ(other.datas_[0], fields_);
-	}
+	size_t Hash(const PayloadType&, const FieldsSet&) const noexcept;
+	bool Equal(const VDoc&, const PayloadType&, const FieldsSet&) const noexcept;
 
 private:
+	void swapRows(size_t lhs, size_t rhs) noexcept {
+		if (lhs != rhs) {
+			std::swap(rowIds_[lhs], rowIds_[rhs]);
+			std::swap(datas_[lhs], datas_[rhs]);
+		}
+	}
+
+	// IDs and payloads have the same order; only the prefix passes indexing_condition.
 	h_vector<IdType, 3> rowIds_;
+	uint32_t activeRows_{0};
 };
 
 template <typename StoreType>
@@ -251,13 +286,17 @@ public:
 
 	void Delete(const Variant& key, IdType id, MustExist mustExist, StringsHolder&, bool& clearCache) override;
 	void Delete(const VariantArray& keys, IdType id, MustExist mustExist, StringsHolder& strHolder, bool& clearCache) override;
+	bool Reconcile(VariantArray& result, const VariantArray& keys, IdType id, MatchesCondition, StringsHolder&, bool& clearCache) override;
+	void Reconcile(const Variant& key, IdType id, MatchesCondition, StringsHolder&, bool& clearCache) override;
+	std::unique_ptr<Index> PrepareIndexingConditionUpdate(std::span<const MatchesCondition> verdicts) const override;
+	void CommitIndexingConditionUpdate(Index& source) noexcept override;
 
 	const void* ColumnData() const noexcept override final { return nullptr; }
 
 	void SetOpts(const IndexOpts& opts) override;
 	reindexer::FtPreselectT FtPreselect(const RdxContext& rdxCtx) override {
 		this->build(rdxCtx);
-		return FtMergeStatuses{.docsExcluded = {}, .rowIds = {}, .rowId2VdocId = &rowId2VdocId_, .vdocsCount = vdocs_.size()};
+		return FtMergeStatuses{.docsExcluded = {}, .rowIds = {}, .rowId2VdocId = &indexedRowId2VdocId_, .vdocsCount = vdocs_.size()};
 	}
 	bool EnablePreselectBeforeFt() const override { return cfg_->enablePreselectBeforeFt; }
 
@@ -270,7 +309,11 @@ public:
 		if (vdocId >= vdocMergeInfo_.size()) {
 			return true;
 		}
-		return vdocMergeInfo_[vdocId].version_ != version;
+		if (vdocMergeInfo_[vdocId].version_ != version) {
+			return true;
+		}
+		assertrx_dbg(vdocs_[vdocId].Active());
+		return false;
 	}
 	template <typename OccurenceT>
 	bool IsDeleted(const OccurenceT& occ) const noexcept {
@@ -281,7 +324,7 @@ public:
 		assertrx_dbg(fieldIdx < vdocMergeInfo_[vdocId].wordCounts_.size());
 		return vdocMergeInfo_[vdocId].wordCounts_[fieldIdx];
 	}
-	size_t NumLiveDocs() const noexcept { return vdocSet_.size(); }
+	size_t NumLiveDocs() const noexcept { return activeVdocs_; }
 	uint64_t NumDeletedDocs() const noexcept { return numDeletedDocs_; }
 
 	float AvgWordsCount(uint32_t fieldIdx) const noexcept {
@@ -292,6 +335,9 @@ public:
 		assertrx_dbg(fieldIdx < sumWordsCount_.size());
 		return float(sumWordsCount_[fieldIdx]) / float(n);
 	}
+
+protected:
+	void upsertConditional(VariantArray& result, const VariantArray& keys, IdType id, MatchesCondition, bool& clearCache) override;
 
 private:
 	class [[nodiscard]] hash_vdoc {
@@ -372,6 +418,16 @@ private:
 	uint32_t getVdocId(IdType rowId) const {
 		return static_cast<size_t>(rowId.ToNumber()) < rowId2VdocId_.size() ? rowId2VdocId_[rowId.ToNumber()] : kEmptyVDocId;
 	}
+	bool isRowIndexed(IdType rowId) const noexcept {
+		return static_cast<size_t>(rowId.ToNumber()) < indexedRowId2VdocId_.size() &&
+			   indexedRowId2VdocId_[rowId.ToNumber()] != kEmptyVDocId;
+	}
+	void setRowIndexed(IdType rowId, MatchesCondition matches, bool& clearCache);
+	void updateVdocActivity(uint32_t vdocId, bool wasActive);
+	void invalidateVdoc(uint32_t vdocId);
+	void resetSearch();
+	void upsertRow(VariantArray& result, const VariantArray& keys, IdType id, MatchesCondition, bool& clearCache);
+	void upsertRowData(VariantArray& result, const VariantArray& keys, IdType id, bool& clearCache);
 	void clearVdocSlot(uint32_t vdocId) {
 		vdocs_[vdocId] = {};
 		vdocMergeInfoHeapSize_ -= vdocMergeInfo_[vdocId].heap_size();
@@ -379,22 +435,8 @@ private:
 		VDocWordCounts{}.swap(vdocMergeInfo_[vdocId].wordCounts_);
 	}
 	void retireVdocSlot(uint32_t vdocId) {
-		// Word counts are populated only after successful indexing.
-		if (!vdocMergeInfo_[vdocId].wordCounts_.empty()) {
-			++numDeletedDocs_;
-			++deletedDocsSinceOptimization_;
-		}
-		const VDocVersion prev = vdocMergeInfo_[vdocId].version_;
 		clearVdocSlot(vdocId);
-		if (prev >= kMaxVDocVersion) {
-			vdocMergeInfo_[vdocId].version_ = kMaxVDocVersion;
-			return;
-		}
-		const VDocVersion next = prev + 1;
-		vdocMergeInfo_[vdocId].version_ = next;
-		if (next < kMaxVDocVersion) {
-			freeVdocIds_.push_back(vdocId);
-		}
+		freeVdocIds_.push_back(vdocId);
 	}
 
 	uint32_t appendVdocSlot() {
@@ -431,7 +473,7 @@ private:
 	void excludeFromVdoc(IdType rowId, DataType& dataDetached);
 
 	template <typename DataType>
-	bool setVdocId(IdType rowId, const DataType& data);
+	uint32_t setVdocId(IdType rowId, const DataType& data);
 
 	std::unique_ptr<IDataHolder> holder_;
 
@@ -445,7 +487,10 @@ private:
 	// Bumped by build() before Unique on mtx_ so background Clean (NonUnique) yields for incremental commit.
 	mutable std::atomic_int32_t cancelCleanCnt_{0};
 
+	// Storage includes excluded rows; preselection sees only the searchable mapping.
 	std::vector<uint32_t> rowId2VdocId_;
+	std::vector<uint32_t> indexedRowId2VdocId_;
+	size_t activeVdocs_{0};
 	size_t vdocsHeapSize_ = 0;
 
 	size_t stringsHeapSize_ = 0;
@@ -458,6 +503,8 @@ private:
 	std::vector<uint64_t> sumWordsCount_;
 	size_t deletedDocsSinceOptimization_ = 0;
 	uint64_t numDeletedDocs_ = 0;  // Monotonic across cleanup sweeps and full rebuilds.
+	// A condition-update clone can reuse source postings unless it resets VDoc versions.
+	bool reuseSourceHolder_{false};
 	VDocSetType vdocSet_;
 };
 

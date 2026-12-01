@@ -128,6 +128,21 @@ public:
 	void AddConditionSubQueryFunction(OpType op, Query&& query, CondType cond, functions::FunctionVariant&& function) {
 		q_->addConditionSubQueryFunction(op, std::move(query), cond, std::move(function));
 	}
+	void AddSubQueryArithmeticEntry(OpType op, expressions::ArithmeticExpression&& expression, CondType cond, Query&& query) {
+		q_->addConditionArithmeticSubQuery(op, std::move(expression), cond, std::move(query));
+	}
+	void AddSubQueryArithmeticEntry(OpType op, Query&& query, CondType cond, expressions::ArithmeticExpression&& expression) {
+		q_->addConditionSubQueryArithmetic(op, std::move(query), cond, std::move(expression));
+	}
+	void AddComparison(OpType op, comparison::Operand&& left, CondType cond, comparison::Operand&& right) {
+		q_->addComparison(op, std::move(left), cond, std::move(right));
+	}
+	void AddConditionSubQueryField(OpType op, Query&& query, CondType cond, std::string field) {
+		q_->addConditionSubQueryField(op, std::move(query), cond, std::move(field));
+	}
+	void AddConditionValuesSubQuery(OpType op, VariantArray values, CondType cond, Query&& query) {
+		q_->addConditionValuesSubQuery(op, std::move(values), cond, std::move(query));
+	}
 	void Join(OpType op, JoinedQuery&& query) { q_->join(op, std::move(query)); }
 	bool IsWALQuery() const noexcept { return q_->IsWALQuery(); }
 	void Serialize(WrSerializer& ser, uint8_t mode, QueryFormat format) const { q_->serialize(ser, mode, format); }
@@ -143,8 +158,8 @@ public:
 	template <JoinConditionInsertionDirection direction>
 	size_t InsertConditionsFromOnConditions(size_t position, const h_vector<QueryJoinEntry, 1>& joinEntries,
 											const QueryEntries& joinedQueryEntries, size_t joinedQueryNo,
-											const std::vector<std::unique_ptr<Index>>* indexesFrom) {
-		return q_->insertConditionsFromOnConditions<direction>(position, joinEntries, joinedQueryEntries, joinedQueryNo, indexesFrom);
+											const NamespaceMetadataView* metadataFrom) {
+		return q_->insertConditionsFromOnConditions<direction>(position, joinEntries, joinedQueryEntries, joinedQueryNo, metadataFrom);
 	}
 	void VerifyForUpdate() const { q_->verifyForUpdate(); }
 	void VerifyForUpdateTransaction() const { q_->verifyForUpdateTransaction(); }

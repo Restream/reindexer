@@ -1,14 +1,17 @@
 #include "sqlencoder.h"
 
+#include <algorithm>
 #include "core/keyvalue/geometry.h"
 #include "core/keyvalue/p_string.h"
-#include "core/nsselecter/joins/helpers.h"
+#include "core/query/condition_inversion.h"
 #include "core/queryresults/aggregationresult.h"
 #include "core/type_consts.h"
 #include "core/type_consts_helpers.h"
+#include "estl/tokenizer.h"
 #include "sql_formatters.h"
 #include "tools/logger.h"
 #include "tools/serilize/wrserializer.h"
+#include "tools/stringstools.h"
 
 enum class [[nodiscard]] NeedQuote : bool { No = false, Yes = true };
 enum class [[nodiscard]] FunctionAsString : bool { No = false, Yes = true };
@@ -16,48 +19,44 @@ constexpr static std::string_view kJoinNames[] = {"LEFT JOIN ", "INNER JOIN ", "
 
 template <NeedQuote needQuote>
 static void indexToSql(std::string_view index, reindexer::WrSerializer& ser) {
-	const bool needsQuotes = index.find('+') != std::string_view::npos || index.find(' ') != std::string_view::npos;
-	if (needQuote == NeedQuote::No || !needsQuotes) {
-		ser << index;
+	if constexpr (needQuote == NeedQuote::Yes) {
+		reindexer::PrintFieldName(ser, index);
 	} else {
-		ser << '"' << index << '"';
+		ser << index;
 	}
-}
-
-static reindexer::WrSerializer& stringToSql(std::string_view str, reindexer::WrSerializer& ser) {
-	ser << '\'';
-	for (auto c : str) {
-		switch (c) {
-			case '\'':
-				ser << "\\'";
-				break;
-			case '\"':
-				ser << "\\\"";
-				break;
-			case '\n':
-				ser << "\\n";
-				break;
-			case '\r':
-				ser << "\\r";
-				break;
-			case '\b':
-				ser << "\\b";
-				break;
-			case '\t':
-				ser << "\\t";
-				break;
-			case '\f':
-				ser << "\\f";
-				break;
-			default:
-				ser << c;
-		}
-	}
-	ser << '\'';
-	return ser;
 }
 
 namespace reindexer {
+
+static void selectFieldToSql(std::string_view field, WrSerializer& ser) {
+	constexpr std::string_view kConditionKeywords[]{"is", "in", "range", "like", "allset"};
+	if (std::ranges::any_of(kConditionKeywords, [field](std::string_view keyword) noexcept { return iequals(field, keyword); })) {
+		PrintQuotedFieldName(ser, field);
+	} else {
+		indexToSql<NeedQuote::Yes>(field, ser);
+	}
+}
+
+static void valueToSql(const Variant& v, WrSerializer& ser) {
+	v.Type().EvaluateOneOf(
+		[&](KeyValueType::String) { PrintQuotedString(ser, v.As<p_string>()); },
+		[&](KeyValueType::Uuid) { ser << '\'' << v.As<std::string>() << '\''; },
+		[&](KeyValueType::Tuple) {
+			const auto values = v.getCompositeValues();
+			ser << '{';
+			for (size_t i = 0; i < values.size(); ++i) {
+				if (i != 0) {
+					ser << ", ";
+				}
+				valueToSql(values[i], ser);
+			}
+			ser << '}';
+		},
+		[&](concepts::OneOf<KeyValueType::Bool, KeyValueType::Int, KeyValueType::Int64, KeyValueType::Double, KeyValueType::Float,
+							KeyValueType::Null, KeyValueType::Composite, KeyValueType::Undefined, KeyValueType::FloatVector> auto) {
+			ser << v.As<std::string>();
+		});
+}
 
 template <typename Formatter>
 void SQLEncoder<Formatter>::DumpSingleJoinQuery(size_t idx, bool stripArgs) const {
@@ -95,11 +94,13 @@ void SQLEncoder<Formatter>::DumpSingleJoinQuery(size_t idx, bool stripArgs) cons
 			const bool isNextOr = i + 1 < jq.JoinEntries().size() && jq.JoinEntries()[i + 1].Operation() == OpOr;
 			conditionsFormatter.AddCondition(e.Operation(), isNextOr);
 			if (e.ReverseNamespacesOrder()) {
-				ser << jqImpl.NsName() << '.' << e.RightFieldName() << ' ' << joins::InvertJoinCondition(e.Condition()) << ' '
-					<< query_.NsName() << '.' << e.LeftFieldName();
+				PrintFieldName(ser, jqImpl.NsName(), e.RightFieldName());
+				ser << ' ' << InvertCondition(e.Condition()) << ' ';
+				PrintFieldName(ser, query_.NsName(), e.LeftFieldName());
 			} else {
-				ser << query_.NsName() << '.' << e.LeftFieldName() << ' ' << e.Condition() << ' ' << jqImpl.NsName() << '.'
-					<< e.RightFieldName();
+				PrintFieldName(ser, query_.NsName(), e.LeftFieldName());
+				ser << ' ' << e.Condition() << ' ';
+				PrintFieldName(ser, jqImpl.NsName(), e.RightFieldName());
 			}
 		}
 	}
@@ -126,15 +127,6 @@ void SQLEncoder<Formatter>::dumpMerged(bool stripArgs) const {
 	}
 }
 
-static std::string escapeQuotes(std::string str) {
-	for (size_t i = 0; i < str.size(); ++i) {
-		if (str[i] == '\'' && (i == 0 || str[i - 1] != '\\')) {
-			str.insert(i++, 1, '\\');
-		}
-	}
-	return str;
-}
-
 template <typename Formatter>
 void SQLEncoder<Formatter>::dumpOrderBy(bool stripArgs) const {
 	WrSerializer& ser = formatter_.Serializer();
@@ -150,17 +142,17 @@ void SQLEncoder<Formatter>::dumpOrderBy(bool stripArgs) const {
 			formatter_.Comma();
 		}
 		if (query_.ForcedSortOrder().empty() || i != 0) {
-			ser << '\'' << escapeQuotes(sortingEntry.expression) << '\'';
+			PrintQuotedString(ser, sortingEntry.expression);
 		} else {
 			ser << "FIELD";
 			const auto parenthesisGuard = formatter_.OpenParenthesis();
-			ser << sortingEntry.expression;
+			indexToSql<NeedQuote::Yes>(sortingEntry.expression, ser);
 			if (stripArgs) {
 				ser << '?';
 			} else {
 				for (const auto& v : query_.ForcedSortOrder()) {
 					formatter_.Comma();
-					v.Dump(ser);
+					valueToSql(v, ser);
 				}
 			}
 		}
@@ -185,7 +177,7 @@ void SQLEncoder<Formatter>::dumpEqualPositions(const EqualPositions_t& equalPosi
 			if (i != 0) {
 				formatter_.Comma();
 			}
-			ser << ep[i];
+			indexToSql<NeedQuote::Yes>(ep[i], ser);
 		}
 	}
 }
@@ -229,11 +221,13 @@ void SQLEncoder<Formatter>::DumpSQL(bool stripArgs) const {
 							if (&f != &*a.Fields().begin()) {
 								formatter_.Comma();
 							}
-							ser << f;
+							indexToSql<NeedQuote::Yes>(f, ser);
 						}
 						for (const auto& se : a.Sorting()) {
 							formatter_.Next();
-							ser << "ORDER BY " << '\'' << escapeQuotes(se.expression) << '\'' << (se.desc ? " DESC" : " ASC");
+							ser << "ORDER BY ";
+							PrintQuotedString(ser, se.expression);
+							ser << (se.desc ? " DESC" : " ASC");
 						}
 
 						if (a.Offset() != QueryEntry::kDefaultOffset && !stripArgs) {
@@ -263,7 +257,11 @@ void SQLEncoder<Formatter>::DumpSQL(bool stripArgs) const {
 							printField(needComma, FieldsNamesFilter::kAllRegularFieldsName);
 						}
 						for (const auto& field : query_.SelectFilters().Fields()) {
-							printField(needComma, field);
+							if (needComma) {
+								formatter_.Comma();
+							}
+							needComma = true;
+							selectFieldToSql(field, ser);
 						}
 						if (query_.SelectFilters().AllVectorFields()) {
 							printField(needComma, FieldsNamesFilter::kAllVectorFieldsName);
@@ -319,7 +317,7 @@ void SQLEncoder<Formatter>::DumpSQL(bool stripArgs) const {
 					if (&field != &*query_.UpdateFields().begin()) {
 						formatter_.Comma();
 					}
-					ser << field.Column();
+					indexToSql<NeedQuote::Yes>(field.Column(), ser);
 					if (isUpdate) {
 						ser << " = ";
 						if (stripArgs) {
@@ -331,20 +329,11 @@ void SQLEncoder<Formatter>::DumpSQL(bool stripArgs) const {
 								if (&v != &*field.Values().begin()) {
 									formatter_.Comma();
 								}
-								v.Type().EvaluateOneOf(overloaded{
-									[&](KeyValueType::String) {
-										if (!field.IsExpression() && mode != FieldModeSetJson) {
-											stringToSql(v.As<p_string>(), ser);
-										} else {
-											ser << v.As<std::string>();
-										}
-									},
-									[&](KeyValueType::Uuid) { ser << '\'' << v.As<std::string>() << '\''; },
-									[&](concepts::OneOf<KeyValueType::Bool, KeyValueType::Int, KeyValueType::Int64, KeyValueType::Double,
-														KeyValueType::Float, KeyValueType::Null, KeyValueType::Composite,
-														KeyValueType::Tuple, KeyValueType::Undefined, KeyValueType::FloatVector> auto) {
-										ser << v.As<std::string>();
-									}});
+								if (v.Type().Is<KeyValueType::String>() && (field.IsExpression() || field.Mode() == FieldModeSetJson)) {
+									ser << std::string_view{v.As<p_string>()};
+								} else {
+									valueToSql(v, ser);
+								}
 							}
 						}
 					}
@@ -388,12 +377,7 @@ static void dumpSqlValues(WrSerializer& ser, auto& formatter, const VariantArray
 		if (functionAsString == FunctionAsString::Yes) {
 			ser << v.As<std::string>();
 		} else {
-			v.Type().EvaluateOneOf(
-				overloaded{[&](KeyValueType::String) { stringToSql(v.As<p_string>(), ser); },
-						   [&](KeyValueType::Uuid) { ser << '\'' << v.As<std::string>() << '\''; },
-						   [&](concepts::OneOf<KeyValueType::Bool, KeyValueType::Int, KeyValueType::Int64, KeyValueType::Double,
-											   KeyValueType::Float, KeyValueType::Null, KeyValueType::Composite, KeyValueType::Tuple,
-											   KeyValueType::Undefined, KeyValueType::FloatVector> auto) { ser << v.As<std::string>(); }});
+			valueToSql(v, ser);
 		}
 	}
 }
@@ -456,12 +440,27 @@ static void dumpArithmeticEntry(WrSerializer& ser, auto& formatter, const QueryA
 		case LeftKind::Arithmetic:
 			ser << entry.LeftExpr().Dump();
 			break;
+		case LeftKind::Values: {
+			const auto& values = entry.LeftValues();
+			const bool bareLiteral =
+				values.size() == 1 &&
+				!values[0].Type().IsOneOf<KeyValueType::Int, KeyValueType::Int64, KeyValueType::Double, KeyValueType::Float>();
+			const auto parenthesisGuard = formatter.ConditionallyOpenParenthesis(bareLiteral);
+			dumpSqlValues(ser, formatter, values, stripArgs);
+			break;
+		}
 	}
 	ser << ' ' << entry.Condition() << ' ';
 	switch (entry.GetRightKind()) {
-		case RightKind::Values:
-			dumpSqlValues(ser, formatter, entry.Values(), stripArgs);
+		case RightKind::Values: {
+			const auto& values = entry.Values();
+			const bool bareLiteral =
+				entry.GetLeftKind() == LeftKind::Values && values.size() == 1 &&
+				!values[0].Type().IsOneOf<KeyValueType::Int, KeyValueType::Int64, KeyValueType::Double, KeyValueType::Float>();
+			const auto parenthesisGuard = formatter.ConditionallyOpenParenthesis(bareLiteral);
+			dumpSqlValues(ser, formatter, values, stripArgs);
 			break;
+		}
 		case RightKind::Field:
 			indexToSql<NeedQuote::Yes>(entry.RightField().FieldName(), ser);
 			break;
@@ -484,6 +483,21 @@ void SQLEncoder<Formatter>::dumpWhereEntries(QueryEntries::const_iterator from, 
 		}
 	}
 	auto formatter = formatter_.StartConditions(needEncloseOR);
+	const auto dumpSubqueryAndSide = [&]<typename SubQueryEntryT>(const SubQueryEntryT& sqe, const auto& dumpSide) {
+		const bool subqueryOnTheLeft = sqe.GetSubqueryType() == SubQueryEntryT::SubQueryType::Left;
+		if (!subqueryOnTheLeft) {
+			dumpSide();
+			ser << ' ' << sqe.Condition() << ' ';
+		}
+		{
+			const auto parenthesisGuard = formatter_.OpenParenthesis();
+			SQLEncoder{Impl(query_.SubQueries()[sqe.QueryIndex()]), formatter_}.DumpSQL(stripArgs);
+		}
+		if (subqueryOnTheLeft) {
+			ser << ' ' << sqe.Condition() << ' ';
+			dumpSide();
+		}
+	};
 	for (auto it = from, next = from; it != to; it = next) {
 		++next;
 		const OpType op = it->operation;
@@ -505,24 +519,19 @@ void SQLEncoder<Formatter>::dumpWhereEntries(QueryEntries::const_iterator from, 
 				ser << "false"sv;
 			},
 			[&](const SubQueryEntry& sqe) {
+				if (sqe.GetSubqueryType() == SubQueryEntry::SubQueryType::Right) {
+					dumpSubqueryAndSide(sqe, [&] { dumpSqlValues(ser, formatter_, sqe.Values(), stripArgs); });
+					return;
+				}
 				{
 					const auto parenthesisGuard = formatter_.OpenParenthesis();
 					SQLEncoder{Impl(query_.SubQueries()[sqe.QueryIndex()]), formatter_}.DumpSQL(stripArgs);
 				}
 				dumpCondWithValues<NeedQuote::No>(ser, formatter_, "", sqe.Condition(), sqe.Values(), stripArgs);
 			},
-			[&](const SubQueryFieldEntry& sqe) {
-				ser << sqe.FieldName() << ' ' << sqe.Condition() << ' ';
-				const auto parenthesisGuard = formatter_.OpenParenthesis();
-				SQLEncoder{Impl(query_.SubQueries()[sqe.QueryIndex()]), formatter_}.DumpSQL(stripArgs);
-			},
-			[&](const SubQueryFunctionEntry& sqe) {
-				{
-					const auto parenthesisGuard = formatter_.OpenParenthesis();
-					SQLEncoder{Impl(query_.SubQueries()[sqe.QueryIndex()]), formatter_}.DumpSQL(stripArgs);
-				}
-				ser << ' ' << sqe.Condition() << ' ' << sqe.Function().ToString();
-			},
+			[&](const SubQueryFieldEntry& sqe) { dumpSubqueryAndSide(sqe, [&] { indexToSql<NeedQuote::Yes>(sqe.FieldName(), ser); }); },
+			[&](const SubQueryFunctionEntry& sqe) { dumpSubqueryAndSide(sqe, [&] { ser << sqe.Function().ToString(); }); },
+			[&](const SubQueryArithmeticEntry& sqe) { dumpSubqueryAndSide(sqe, [&] { ser << sqe.Expression().Dump(); }); },
 			[&](const QueryEntriesBracket& bracket) {
 				const auto parenthesisGuard = formatter_.OpenParenthesis();
 				dumpWhereEntries(it.cbegin(), it.cend(), stripArgs);
@@ -533,8 +542,8 @@ void SQLEncoder<Formatter>::dumpWhereEntries(QueryEntries::const_iterator from, 
 			},
 			[&](const QueryFunctionEntry& entry) {
 				std::visit(overloaded{[&](const functions::FlatArrayLen& f) {
-										  dumpCondWithValues<NeedQuote::Yes>(ser, formatter_, f.ToString(), entry.Condition(),
-																			 entry.Values(), stripArgs);
+										  dumpCondWithValues<NeedQuote::No>(ser, formatter_, f.ToString(), entry.Condition(),
+																			entry.Values(), stripArgs);
 									  },
 									  [&](const functions::Now& f) {
 										  dumpCondWithValues<NeedQuote::Yes, FunctionAsString::Yes>(
@@ -561,9 +570,7 @@ void SQLEncoder<Formatter>::dumpWhereEntries(QueryEntries::const_iterator from, 
 					ser << '?';
 				} else {
 					if (qe.Format() == KnnQueryEntry::DataFormatType::String) {
-						ser << '\'';
-						ser << qe.Data();
-						ser << '\'';
+						PrintQuotedString(ser, qe.Data());
 					} else {
 						const auto bracketGuard = formatter_.OpenBracket();
 						const auto values{qe.Value().Span()};

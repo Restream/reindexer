@@ -23,20 +23,24 @@ struct [[nodiscard]] AsyncReplicationConfigTest {
 
 	struct [[nodiscard]] Node {
 		Node(reindexer::DSN _dsn, std::optional<NsSet> _nsList = std::optional<NsSet>());
-		bool operator==(const Node& node) const { return dsn == node.dsn && nsList == node.nsList; }
+		Node(std::vector<reindexer::DSN> _dsns, std::optional<NsSet> _nsList = std::optional<NsSet>());
+		bool operator==(const Node& node) const;
 		bool operator!=(const Node& node) const { return !(*this == node); }
 
 		void GetJSON(reindexer::JsonBuilder& jb) const;
 
 		reindexer::DSN dsn;
+		std::vector<reindexer::DSN> dsns;
+		bool clusterTarget = false;
 		std::optional<NsSet> nsList;
 	};
 
-	AsyncReplicationConfigTest(std::string _role, std::vector<Node> _followers = std::vector<Node>(), std::string _appName = std::string(),
-							   std::string _mode = std::string());
+	// Role 'none' is the default one. The action ignores the role
+	explicit AsyncReplicationConfigTest(std::vector<Node> _nodes = std::vector<Node>(), std::string _appName = std::string());
+	AsyncReplicationConfigTest(std::string _role, std::vector<Node> _followers = std::vector<Node>(), std::string _appName = std::string());
 	AsyncReplicationConfigTest(std::string _role, std::vector<Node> _followers, bool _forceSyncOnLogicError, bool _forceSyncOnWrongDataHash,
 							   int _serverId = 0, std::string _appName = std::string(), NsSet _namespaces = NsSet(),
-							   std::string _mode = std::string(), int _onlineUpdatesDelayMSec = 100, int _retrySyncIntervalMSec = 1000);
+							   int _onlineUpdatesDelayMSec = 100, int _retrySyncIntervalMSec = 1000);
 
 	bool operator==(const AsyncReplicationConfigTest& config) const;
 	bool operator!=(const AsyncReplicationConfigTest& config) const { return !(this->operator==(config)); }
@@ -45,7 +49,6 @@ struct [[nodiscard]] AsyncReplicationConfigTest {
 	void GetJSON(reindexer::JsonBuilder& jb) const;
 
 	std::string role;
-	std::string mode;
 	std::vector<Node> nodes;
 	bool forceSyncOnLogicError;
 	bool forceSyncOnWrongDataHash;
@@ -113,18 +116,25 @@ public:
 		void Init();
 		// Stop server
 		void Stop();
+		// Kill the server process without the graceful shutdown
+		void Kill();
 
 		void MakeLeader(const AsyncReplicationConfigTest& config = AsyncReplicationConfigTest("leader"));
 		void MakeFollower();
 
 		void SetReplicationConfig(const AsyncReplicationConfigTest& config);
+		// Without the general replication config
+		void SetAsyncReplicationConfig(const AsyncReplicationConfigTest& config);
+		// Applies the config of the RAFT cluster via 'apply_async_replication_config' action
+		void ApplyAsyncReplicationConfig(const AsyncReplicationConfigTest& config);
+		// Object 'action' of the #config item, which is upserted by ApplyAsyncReplicationConfig
+		std::string AsyncReplicationActionJSON(const AsyncReplicationConfigTest& config);
 		// RPC CloseNamespace is a no-op. Use these on an in-process server
 		// (asServerProcess=false) to emit real Close/Open into the leader's updates queue.
 		void CloseNamespaceOnServer(std::string_view ns);
 		void OpenNamespaceOnServer(std::string_view ns, const StorageOpts& storage = StorageOpts().Enabled().CreateIfMissing());
 		void AddFollower(const ServerControl::Interface::Ptr& follower,
-						 std::optional<std::vector<std::string>>&& nsList = std::optional<std::vector<std::string>>(),
-						 reindexer::cluster::AsyncReplicationMode replMode = reindexer::cluster::AsyncReplicationMode::Default);
+						 std::optional<std::vector<std::string>>&& nsList = std::optional<std::vector<std::string>>());
 		// check with master or slave that sync complete
 		ReplicationTestState GetState(std::string_view ns) { return api.GetReplicationState(ns); }
 		// Force sync (restart leader's replicator)
@@ -142,6 +152,7 @@ public:
 		void WriteReplicationConfig(const std::string& configYaml);
 		// write async replication config to file
 		void WriteAsyncReplicationConfig(const std::string& configYaml);
+		void WriteAsyncReplicationConfig(const AsyncReplicationConfigTest& config);
 		// write cluster config to file
 		void WriteClusterConfig(const std::string& configYaml);
 		// write sharding config to file
@@ -178,6 +189,7 @@ public:
 		BaseApi api;
 
 	private:
+		void fillAsyncReplConfigData(const AsyncReplicationConfigTest& config, reindexer::cluster::AsyncReplConfigData& asyncReplConf);
 		template <typename ValueT>
 		void setNamespaceConfigItem(std::string_view nsName, std::string_view paramName, ValueT&& value);
 		template <typename ValueT>
@@ -214,7 +226,8 @@ public:
 	void Drop();
 	bool IsRunning();
 	bool DropAndWaitStop();
-	static void WaitSync(const Interface::Ptr& s1, const Interface::Ptr& s2, const std::string& nsName);
+	static void WaitSync(const Interface::Ptr& s1, const Interface::Ptr& s2, const std::string& nsName,
+						 std::chrono::seconds maxSyncTime = kMaxSyncTime);
 
 	static constexpr std::chrono::seconds kMaxSyncTime = std::chrono::seconds(15);
 

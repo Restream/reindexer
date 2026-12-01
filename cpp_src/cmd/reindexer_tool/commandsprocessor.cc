@@ -146,14 +146,14 @@ public:
 			if (addCommand_.first.empty() || numUpserts_ > 0) {
 				throw Error(errLogic, "Invalid dump file command: {}", commandStr);
 			}
-			metaCommands_.push_back({std::move(commandStr), lineNum});
+			metaCommands_.emplace_back(std::move(commandStr), lineNum);
 		} else if (iequals(command, "\\upsert")) {
 			if (addCommand_.first.empty()) {
 				throw Error(errLogic, "Invalid dump file command: {}", commandStr);
 			}
 			if (numUpserts_ == 0) {
 				nextUpsertPos_ = commandPos;
-				firstUpsertLineNum_ = lineNum;
+				nextUpsertLineNum_ = lineNum;
 			}
 			++numUpserts_;
 		} else {
@@ -162,16 +162,25 @@ public:
 	}
 
 	void GetUpserts(std::ifstream& file, std::vector<std::pair<std::string, uint64_t>>& commands, size_t maxNumUpserts) {
-		file.seekg(nextUpsertPos_);
 		commands.resize(0);
+		if (nextUpsertIdx_ == numUpserts_) {
+			return;
+		}
+		file.clear();
+		file.seekg(nextUpsertPos_);
 
 		while (commands.size() < maxNumUpserts && nextUpsertIdx_ < numUpserts_) {
 			std::string command;
 			if (!std::getline(file, command)) {
 				throw Error(errLogic, "Can't parse dump file: expected \\upsert command");
 			}
-			commands.emplace_back(std::move(command), nextUpsertIdx_ + firstUpsertLineNum_);
+			const size_t lineNum = nextUpsertLineNum_++;
 			nextUpsertPos_ = file.tellg();
+			const auto commandStart = command.find_first_not_of(" \t\r\n\f\v");
+			if (commandStart == std::string::npos || command.compare(commandStart, kHeadCommandPrefix.size(), kHeadCommandPrefix) == 0) {
+				continue;
+			}
+			commands.emplace_back(std::move(command), lineNum);
 			++nextUpsertIdx_;
 		}
 	}
@@ -183,7 +192,7 @@ private:
 	std::pair<std::string, uint64_t> addCommand_;
 	std::vector<std::pair<std::string, uint64_t>> metaCommands_;
 
-	size_t firstUpsertLineNum_ = 0;
+	size_t nextUpsertLineNum_ = 0;
 	size_t numUpserts_ = 0;
 	size_t processedUpserts_ = 0;
 
@@ -694,14 +703,12 @@ Error CommandsProcessor<DBInterface>::Run(const std::string& command, const std:
 }
 
 static std::string indexDefDiffDescription(const reindexer::IndexDef& dumpIdx, const reindexer::IndexDef& targetIdx) {
-	const auto diff = dumpIdx.Compare(targetIdx);
-	// Mirror ns_indexes::Validator::CheckIfSameIndexExists() — restore considers two indexes the same when only
-	// "non-structural" options differ (dense flag, sort_order_letters, FT config, etc.). Anything that
-	// would actually break re-creation of the index is reported below.
-	if (reindexer::IndexDef::IsBasicCompatibility(diff)) {
+	// Restore uses client AddIndex: omitted conditions and compatible options preserve the target's settings.
+	if (dumpIdx.IsAddIndexCompatible(targetIdx)) {
 		return {};
 	}
 
+	const auto diff = dumpIdx.Compare(targetIdx);
 	std::vector<std::string> parts;
 	if (diff.Get<reindexer::IndexDef::Diff>() & uint8_t(reindexer::IndexDef::Diff::JsonPaths)) {
 		WrSerializer dumpJP, targetJP;
@@ -1380,7 +1387,7 @@ void CommandsProcessor<DBInterface>::fromFile(std::istream& infile, std::optiona
 	while (std::getline(infile, nextCmd)) {
 		++lineNum;
 		if (reindexer::checkIfStartsWith("\\upsert ", nextCmd)) {
-			parallelCommands.push_back({nextCmd, lineNum});
+			parallelCommands.emplace_back(nextCmd, lineNum);
 			if (parallelCommands.size() >= maxCommands) {
 				throwIfError(parallelUpsertCommands(parallelCommands));
 				parallelCommands.resize(0);
@@ -1945,7 +1952,6 @@ Error CommandsProcessor<DBInterface>::parallelUpsertCommands(const std::vector<s
 		assertrx_throw(fromFile_);
 		Error lastErr;
 		WaitGroup<DBInterface> wg;
-		auto cleanup = reindexer::MakeScopeGuard([&wg]() { wg.Wait(); });
 
 		std::vector<typename DBInterface::ItemType> items(commands.size());
 		std::vector<std::string> nsNames(commands.size());
@@ -1957,12 +1963,20 @@ Error CommandsProcessor<DBInterface>::parallelUpsertCommands(const std::vector<s
 		size_t trSize = 0;
 		std::string cmdBody;
 
+		// Complete asynchronous requests before destroying their arguments.
+		auto cleanup = reindexer::MakeScopeGuard([&wg]() { wg.Wait(); });
 		for (size_t i = 0; i < commands.size(); ++i) {
 			const std::string& command = commands[i].first;
 			const size_t lineNum = commands[i].second;
 
 			bool needSkip = false;
-			parseCommand(command, nsNames[i], cmdBody, needSkip);
+			try {
+				parseCommand(command, nsNames[i], cmdBody, needSkip);
+			} catch (const std::exception& e) {
+				const Error err(e);
+				printError(err, lineNum);
+				return err;
+			}
 
 			if (needSkip) {
 				continue;

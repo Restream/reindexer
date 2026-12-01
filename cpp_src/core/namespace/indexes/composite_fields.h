@@ -21,8 +21,8 @@ template <typename NonCompositeIndexLookup>
 													 NonCompositeIndexLookup&& lookupNonComposite) {
 	FieldsSet fields;
 	for (const auto& jsonPath : indexDef.JsonPaths()) {
-		int idx = IndexValueType::SetByJsonPath;
-		if (!lookupNonComposite(jsonPath, idx)) {
+		const auto idx = lookupNonComposite(jsonPath);
+		if (!idx) {
 			TagsPath tagsPath = tm.path2tag(jsonPath, CanAddField_True);
 			if (tagsPath.empty()) {
 				throw Error(errLogic, "Unable to get or create json-path '{}' for composite index '{}'", jsonPath, indexDef.Name());
@@ -30,7 +30,7 @@ template <typename NonCompositeIndexLookup>
 			fields.push_back(std::move(tagsPath));
 			fields.push_back(jsonPath);
 		}
-		fields.push_back(idx);
+		fields.push_back(idx.value_or(IndexValueType::SetByJsonPath));
 	}
 	assertrx_throw(fields.getJsonPathsLength() == fields.getTagsPathsLength());
 	return fields;

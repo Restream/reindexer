@@ -38,18 +38,22 @@ public:
 	explicit ConnectorPool(PoolConfig&& config);
 	~ConnectorPool();
 
-	std::pair<Error, ConnectorProxy> GetConnector(const RdxContext& ctx) noexcept;
-	void ReleaseConnection(const ConnectorProxy& proxy);
+	std::pair<Error, ConnectorProxy> GetConnector(const RdxContext& ctx) noexcept RX_EXCLUDES(mtx_);
+	void ReleaseConnection(const ConnectorProxy& proxy) RX_EXCLUDES(mtx_);
 	size_t ConnectionInUse() const noexcept;
 
 private:
+	enum class [[nodiscard]] RecheckConnection { No, Yes };
+
+	void returnConnector(HttpConnector* connector, RecheckConnection recheck) RX_EXCLUDES(mtx_);
+
 	mutex mtx_;
 	std::atomic<uint64_t> busySize_{0};
-	contexted_cond_var cond_;
+	contexted_mutex_cond_var cond_;
 
 	const PoolConfig config_;
-	std::unordered_map<HttpConnector*, std::unique_ptr<HttpConnector>> idle_;
-	std::unordered_map<HttpConnector*, std::unique_ptr<HttpConnector>> busy_;
+	std::unordered_map<HttpConnector*, std::unique_ptr<HttpConnector>> idle_ RX_GUARDED_BY(mtx_);
+	std::unordered_map<HttpConnector*, std::unique_ptr<HttpConnector>> busy_ RX_GUARDED_BY(mtx_);
 };
 
 }  // namespace reindexer

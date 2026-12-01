@@ -87,7 +87,6 @@ INSTANTIATE_TEST_SUITE_P(
 		std::pair{"select * from ns where id > null", "Conditions CondGe|CondGt|CondLt|CondLe can't have null argument"},
 		std::pair{"select * from ns where id >= null", "Conditions CondGe|CondGt|CondLt|CondLe can't have null argument"},
 		std::pair{"select * from ns where id like null", "Condition CondLike must have string argument, but null argument was provided"},
-		std::pair{"select * from ns where id < not null", "Expected parameter, but found 'not' in query, line: 1 column: 28 31"},
-		std::pair{"select * from ns where id < empty", "Expected parameter, but found 'empty' in query, line: 1 column: 28 33"}));
+		std::pair{"select * from ns where id < not null", "Expected parameter, but found 'not' in query, line: 1 column: 28 31"}));
 
 }  // namespace reindexer_tests

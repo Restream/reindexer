@@ -26,6 +26,7 @@ This document describes the Go connector and its API. For information about the 
   - [Sharding](#sharding)
 - [Usage](#usage)
   - [SQL compatible interface](#sql-compatible-interface)
+    - [Escaping in strings and names](#escaping-in-strings-and-names)
 - [Installation](#installation)
   - [Installation for server mode](#installation-for-server-mode)
     - [Official docker image](#official-docker-image)
@@ -44,6 +45,10 @@ This document describes the Go connector and its API. For information about the 
   - [Functions](#functions)
     - [flat_array_len(field_name)](#flat_array_lenfield_name)
     - [now(unit)](#nowunit)
+  - [Arithmetic expressions in WHERE](#arithmetic-expressions-in-where)
+    - [Values on the left side](#values-on-the-left-side)
+    - [Comparison with a subquery](#comparison-with-a-subquery)
+    - [Names and quotes](#names-and-quotes)
   - [Counting](#counting)
   - [Text pattern search with LIKE condition](#text-pattern-search-with-like-condition)
   - [Update queries](#update-queries)
@@ -172,7 +177,7 @@ When a namespace is created, all its documents are stored into RAM, so the queri
 
 ### Replication
 
-Reindexer supports synchronous and asynchronous replication. Check replication documentation [here](replication.md)
+Reindexer supports synchronous RAFT replication and asynchronous replication between standalone nodes and RAFT clusters. See the [replication guide](replication.md) and the [cluster-to-cluster configuration example](replication.md#async-replication-and-raft-clusters).
 
 ### Sharding
 
@@ -316,20 +321,23 @@ As an alternative to the Query builder, Reindexer provides SQL-compatible query 
 
 Please note, that the Query Builder interface is preferred: it has more features and is faster than the SQL interface
 
-String literals should be enclosed in single quotes.
+String literals should be enclosed in single quotes. See [Escaping in strings and names](#escaping-in-strings-and-names) for quotes, backslashes and special characters inside them.
 
-Composite indexes should be enclosed in double quotes.
+Field and index names can be written as is when they start with a letter, `_`, `#` or `@` and contain only letters, digits, `_`, `#`, `@`, `.` and array brackets (`arr[0]`, `arr[*]`). Other names must be enclosed in double quotes. Inside the quotes any character is allowed, and `"` and `\` are escaped as described in [Escaping in strings and names](#escaping-in-strings-and-names):
+- a name that starts with a digit: unquoted, `123` is a number;
+- a name with `+`, `-`, `*`, `/`, spaces or parentheses: unquoted, `+` and `-` in `WHERE` are arithmetic operators, so `id+date` is an expression and `"id+date"` is the composite index. See [Arithmetic expressions in WHERE](#arithmetic-expressions-in-where);
+- the words `true`, `false` and `null`: unquoted, they are values;
+- the words `select`, `not` and `equal_position` inside an expression. See [Names and quotes](#names-and-quotes). Other keywords, such as `and`, `or` and `empty`, can be field names without quotes where a keyword is not expected.
+
+Quotes do not change how a name is resolved. A dot still separates nested fields: `"x.y"` is the field `y` inside `x`, so a top-level JSON key that contains a dot can't be selected. An index is found by its name, so `".a"` selects by an index named `.a`.
+
+Examples:
 ```sql
 SELECT * FROM items WHERE "field1+field2" = 'Vasya'
 ```
 
-If the field name does not start with alpha, '_' or '#' it must be enclosed in double quotes, examples:
 ```sql
 UPDATE items DROP "123"
-```
-
-```sql
-SELECT * FROM ns WHERE "123" = 'some_value'
 ```
 
 ```sql
@@ -337,7 +345,11 @@ SELECT * FROM ns WHERE "123abc" = 123
 ```
 
 ```sql
-DELETE FROM ns WHERE "123abc123" = 111
+DELETE FROM ns WHERE "-1" = 111 OR "a b" = 'some_value'
+```
+
+```sql
+SELECT * FROM ns WHERE "not" = 1 AND and = or
 ```
 
 Simple Joins may be done via default SQL syntax:
@@ -361,6 +373,81 @@ SELECT * FROM ns WHERE id = (SELECT id FROM ns2 WHERE id < 10)
 
 ```sql
 SELECT * FROM ns WHERE (SELECT COUNT(*) FROM ns2 WHERE id < 10) > 18
+```
+
+A subquery can be compared with an arithmetic expression on either side. See [Arithmetic expressions in WHERE](#arithmetic-expressions-in-where).
+
+```sql
+SELECT * FROM ns WHERE price * 2 > (SELECT max(price) FROM ns2)
+SELECT * FROM ns WHERE (SELECT updated_at FROM ns2 WHERE id = 1) < now() - 60
+```
+
+#### Escaping in strings and names
+
+Escaping works the same way in string literals (`'...'`) and in quoted names (`"..."`):
+- the enclosing quote is written twice or with a backslash: `'it''s'` and `'it\'s'` are the string `it's`, `"a""b"` and `"a\"b"` are the name `a"b`;
+- the other quote character is an ordinary character and needs no escaping: `'say "hi"'`, `"it's"`;
+- a backslash starts an escape sequence:
+
+| Sequence | Result | Byte, hex |
+| --- | --- | --- |
+| `\0` | NUL | `00` |
+| `\a` | Bell, BEL | `07` |
+| `\b` | Backspace, BS | `08` |
+| `\t` | Horizontal tab, HT | `09` |
+| `\n` | Line feed, LF | `0A` |
+| `\v` | Vertical tab, VT | `0B` |
+| `\f` | Form feed, FF | `0C` |
+| `\r` | Carriage return, CR | `0D` |
+| `\e` | Escape, ESC | `1B` |
+| `\'` | Single quote `'` | `27` |
+| `\"` | Double quote `"` | `22` |
+| `\\` | Backslash `\` | `5C` |
+
+Any other sequence `\c` is kept as is, together with the backslash. Sequences are decoded once, from left to right, and the result is not decoded again:
+
+```sql
+'\n'          -- 0A: line feed
+'\\n'         -- 5C 6E: backslash and the letter n
+'\q'          -- 5C 71: the backslash is kept
+```
+
+Sequences like `\xHH` or `\N` are not supported: they are kept as is too.
+
+SQL generated by Reindexer escapes `\`, the enclosing quote and the control characters from the table, so it is parsed back into the same query. This is `longest_query` in the `#queriesperfstats` namespace. [Slow actions logging](#slow-actions-logging) writes that SQL when `normalized` is false. In the normalized form (`query` in `#queriesperfstats`, and that log when `normalized` is true) values are replaced with `?`, so it does not reproduce the query.
+
+Field names and values that are passed as is are used literally, and their backslashes are not decoded again. These are SQL names and string literals after decoding, strings in JSON DSL after JSON decoding, and the names and values passed to the Go and C++ query builders. Expression text is parsed by the expression rules: quotes in it delimit names and string literals, and escape sequences inside them are decoded by the rules above. So a literal backslash inside a name or a string in an expression is written as `\\`. Whether a string is a name, a value or an expression text depends on the DSL operand type or on the API argument, not on the string content.
+
+In the DSL, a string in a position that holds expression text, such as `value` of an operand with `"type": "expression"` or `values` of an update field with `"type": "expression"`, is decoded by the JSON rules first and then parsed by the expression rules. In Go, the second argument of `SetExpression()` is expression text. In C++, `ArithmeticExpression` and update expressions are expression text. Escape sequences in Go and C++ string literals are processed by the compiler before that, except in raw literals.
+
+All of these refer to the same field `a"b`:
+
+| Context | Notation |
+| --- | --- |
+| SQL name | `"a""b"` or `"a\"b"` |
+| DSL, field name | `{"type":"field","value":"a\"b"}` |
+| DSL, name in an expression, doubled quote | `{"type":"expression","value":"\"a\"\"b\" + 1"}` |
+| DSL, name in an expression, backslash | `{"type":"expression","value":"\"a\\\"b\" + 1"}` |
+| Go, field name | ``Where("a\"b", reindexer.EQ, 10)`` or ``Where(`a"b`, reindexer.EQ, 10)`` |
+| Go, name in an expression, doubled quote | ``SetExpression("c", `"a""b" + 1`)`` |
+| Go, name in an expression, backslash | ``SetExpression("c", `"a\"b" + 1`)`` |
+| C++ builder, field name | `R"(a"b)"` or `"a\"b"` |
+| C++ `ArithmeticExpression`, doubled quote | `ArithmeticExpression{R"("a""b" + 1)"}` |
+| C++ `ArithmeticExpression`, backslash | `ArithmeticExpression{R"("a\"b" + 1)"}` |
+
+A backslash and the letter `n` between `a` and `b` is a different name from a line feed between them:
+
+| Context | `a`, backslash, `n`, `b` | `a`, line feed, `b` |
+| --- | --- | --- |
+| SQL name | `"a\\nb"` | `"a\nb"` |
+| DSL, field name | `{"type":"field","value":"a\\nb"}` | `{"type":"field","value":"a\nb"}` |
+| DSL, name in an expression | `{"type":"expression","value":"\"a\\\\nb\" + 1"}` | `{"type":"expression","value":"\"a\\nb\" + 1"}` |
+| Go, field name | ``Where(`a\nb`, reindexer.EQ, 10)`` | `Where("a\nb", reindexer.EQ, 10)` |
+| Go, name in an expression | ``SetExpression("c", `"a\\nb" + 1`)`` | ``SetExpression("c", `"a\nb" + 1`)`` |
+
+```sql
+SELECT * FROM ns WHERE "a\\nb" = 10 AND s = 'it''s "quoted"'
+UPDATE ns SET tags = tags || ['it\'s', 'C:\\dir']
 ```
 
 ## Installation
@@ -609,6 +696,8 @@ Sort expressions can contain:
 If a field name is followed by `+`, it must be separated by a space to distinguish a composite index name.
 Fields of the joined namespaces must be written like this: `joined_namespace.field`.
 
+In `WHERE`, `id+date` and `id + date` are the same arithmetic expression (see [Arithmetic expressions in WHERE](#arithmetic-expressions-in-where)). In a sort expression they differ: `'id+date'` is the composite index `id+date`, and `'id + date'` is the sum of `id` and `date`.
+
 `Abs()` means absolute value of an argument.
 
 `Rank()` means fulltext or KNN rank of match and is applicable only in fulltext and KNN queries.
@@ -817,6 +906,7 @@ Notes:
 - `flat_array_len` function operates efficiently on indexed fields
 - Returns 0 if the specified field does not exist in a document
 - Supports the following comparison operators: (=, >, >=, <, <=, Range, Set)
+- Compares with any number, as an arithmetic expression does: `flat_array_len(tags) > 1.5` matches arrays with 2 or more elements, and a subquery can return an aggregation such as `max()`: `flat_array_len(tags) >= (SELECT max(id) FROM other)`
 - Can be used in both SELECT and UPDATE queries
 
 #### now(unit)
@@ -865,6 +955,116 @@ Notes:
 - Time resolution depends on the specified unit - use nsec for maximum precision
 - All instances of Now() within a single query share the same value, which is computed at the start of the query execution
 - Useful for implementing TTL (Time-To-Live) functionality and audit logging
+- The time unit is a bare word or a single-quoted string: `now(msec)` and `now('msec')`. Double quotes name an identifier, so `now("msec")` is an error
+
+### Arithmetic expressions in WHERE
+
+A `WHERE` condition can compare an arithmetic expression. The expression can stand on the left, on the right, or on both sides. It can contain field names, numbers, brackets, the operators `+`, `-`, `*` and `/`, and the functions `now()` and `flat_array_len()`.
+
+```sql
+SELECT * FROM items WHERE price * 2 > 100
+SELECT * FROM items WHERE year + age = 2030
+SELECT * FROM items WHERE (price - discount) / 2 >= 10
+SELECT * FROM logs WHERE now(msec) - timestamp < 60000
+SELECT * FROM orders WHERE flat_array_len(items) + 1 = 3
+```
+
+Spaces around operators do not matter: `price*2` and `price * 2` are the same expression. A plain comparison `id = 10` is still a filter by the field `id`.
+
+Fields in an expression must be numeric and not arrays: a string or array field, a string literal or `NULL` is an error. Use `flat_array_len()` for the length of an array. `LIKE` and `IS NULL` are not supported for an arithmetic expression.
+
+#### Values on the left side
+
+A value or a list of values can stand on the left of a field, `flat_array_len()` or an expression. For `RANGE`, the first of the two values is the lower bound and the second is the upper bound. They are not reordered. A subquery on either side is described in [Comparison with a subquery](#comparison-with-a-subquery).
+
+| Condition | Left | Right | Result |
+|---|---|---|---|
+| `=`, `IN` | a value or a list | a field, `flat_array_len()` or an expression | Turned around. `(1, 2) = id` is `id IN (1, 2)` |
+| `<`, `<=`, `>`, `>=` | one value | a field, `flat_array_len()` or an expression | Turned around, and the operator is mirrored. `5 < price` is `price > 5` |
+| `<`, `<=`, `>`, `>=` | a list | a field or `flat_array_len()` | Error. `(10, 20) > price` |
+| `<`, `<=`, `>`, `>=` | a field or `flat_array_len()` | a list | Error. `price > (10, 20)` |
+| `<`, `<=`, `>`, `>=` | a list | an expression | True if any value matches. `(10, 20) > price * 2` is `price * 2 < (10, 20)` |
+| `<`, `<=`, `>`, `>=` | an expression | a list | True if any value matches. `price * 2 < (10, 20)` |
+| `ALLSET` | a value or a list | a field | Stays as written. True if every element of the field is one of the values. A field with no values, such as an empty array, does not match. `(1, 7) ALLSET tags` is not `tags ALLSET (1, 7)` |
+| `ALLSET` | a value or a list | an expression or `flat_array_len()` | Stays as written. True if that result is one of the values. `(1, 2) ALLSET flat_array_len(tags)` is true when the length is 1 or 2 |
+| `ALLSET` | `flat_array_len()` | a value or a list | Error. `flat_array_len(tags) ALLSET (1, 2)` |
+| `RANGE` | a value or a list | two values | True if at least one value on the left lies within the bounds. `5 RANGE (1, 10)` |
+| `RANGE` | a value or a list | a field, an expression or a function | Error. `5 RANGE price` |
+
+Values can also be compared with values, as in `3 > 1` or `5 RANGE (1, 10)`. The condition stays as written.
+
+- A string, `true`, `false` or `NULL` has to be written in brackets, on either side: `('a') = ('a')` works, `'a' = 'b'`, `'a' = 5` and `5 = 'a'` are errors.
+- A string compared with a number must hold a number: `5 = ('5')` is true, `5 = ('a')` is an error.
+
+```sql
+SELECT * FROM items WHERE 5 < price
+SELECT * FROM items WHERE (1, 7) ALLSET tags
+SELECT * FROM items WHERE 2 ALLSET price / 5
+SELECT * FROM items WHERE (10, 20) > price * 2
+```
+
+#### Comparison with a subquery
+
+An expression, a value or a list of values can be compared with a subquery on either side. The subquery is not an operand inside the expression, so `id + (SELECT ...)` and `(SELECT ...) - 50` are errors. Two subqueries cannot be compared with each other: `(SELECT ...) = (SELECT ...)` is an error with any condition.
+
+An expression is anything with arithmetic, such as `id + 0`, `price * 2` or `now() - 60`. A plain number and a `now()` call without arithmetic, such as `now()` or `now(msec)`, are values. Where the row says "either side", the sides can be swapped: `now() > (SELECT year FROM other)` is `(SELECT year FROM other) < now()`.
+
+For `RANGE`, the first value is the lower bound and the second is the upper bound. The bounds are not reordered. When a subquery returns them, use `ORDER BY` in it.
+
+| Condition | Left | Right | Result |
+|---|---|---|---|
+| `=`, `IN` | anything except a subquery, either side | a subquery | True if at least one returned value matches. Any number of values is allowed |
+| `<`, `<=`, `>`, `>=` | an expression, either side | a subquery | Exactly one returned value, as with a field. An empty result or several values is an error. Use an aggregation such as `max()` |
+| `<`, `<=`, `>`, `>=` | a number or `now()`, either side | a subquery | True if at least one returned value matches. False for an empty result |
+| `<`, `<=`, `>`, `>=` | a list of values, either side | a subquery | Error. `(1, 5) > (SELECT id FROM other)` |
+| `<`, `<=`, `>`, `>=` | `flat_array_len()`, either side | a subquery | Exactly one returned value, as with a field. An empty result or several values is an error. Use an aggregation such as `max()` |
+| `ALLSET` | an expression, a number or `now()` | a subquery | True if every returned value equals the left side, repeated values included. False for an empty result |
+| `ALLSET` | `flat_array_len()` | a subquery | Error. `flat_array_len(tags) ALLSET (SELECT id FROM other)` |
+| `ALLSET` | a value or a list | a subquery | True if every returned value is one of the listed values. False for an empty result |
+| `ALLSET` | a subquery | a field, an expression, `flat_array_len()` or values | True if the returned values contain every value of the right side. A field on the right with no values, such as an empty array, does not match. One value on the right is the same as `IN`. `(SELECT id FROM other) ALLSET flat_array_len(tags)` works |
+| `RANGE` | an expression, `flat_array_len()`, a number or `now()` | a subquery | Exactly two returned values. True if the left side lies within them |
+| `RANGE` | a value or a list | a subquery | Exactly two returned values. True if at least one listed value lies within them |
+| `RANGE` | a subquery | two values | True if at least one returned value lies within the bounds. False when none does |
+| `RANGE` | a subquery | a field, an expression or a function | Error. `(SELECT ...) RANGE age` and `(SELECT ...) RANGE now()` |
+
+```sql
+SELECT * FROM items WHERE price * 2 > (SELECT max(price) FROM other)
+SELECT * FROM items WHERE (SELECT updated_at FROM other WHERE id = 1) < now() - 60
+SELECT * FROM items WHERE 5 > (SELECT price FROM other)
+SELECT * FROM items WHERE price * 2 IN (SELECT price FROM other)
+SELECT * FROM items WHERE (1, 2, 3) ALLSET (SELECT id FROM other)
+SELECT * FROM items WHERE (SELECT id FROM other) ALLSET tags
+SELECT * FROM items WHERE price * 2 RANGE (SELECT price FROM other ORDER BY price)
+SELECT * FROM items WHERE (SELECT price FROM other) RANGE (10, 30)
+```
+
+#### Names and quotes
+
+`+` and `-` in `WHERE` are operators. An unquoted name that contains them is an expression.
+
+| SQL | Meaning |
+| --- | --- |
+| `id = 10` | filter by the field `id` |
+| `id + date = 10` | expression: `id` plus `date` |
+| `id+date = 10` | the same expression |
+| `"id+date" = {1, '2025-07-01'}` | filter by the composite index `id+date` |
+| `name = 'id + date'` | filter by the field `name` equal to the string `id + date` |
+
+Double quotes are an identifier. Single quotes are a string literal.
+
+The words `select`, `not` and `equal_position` start other constructs in `WHERE`: at the start of a condition `not` is a logical `NOT` and `equal_position(...)` is a clause, and `(select` opens a subquery. So that one rule holds in every position, an operand of more than one token, such as an expression or a name in parentheses, must double-quote these words wherever they appear in it, even after an operator: `1 + "not"`, not `1 + not`. An operand that is a single name (`id = not`, `id = select`) and a function argument (`flat_array_len(not)`) need no quotes.
+
+```sql
+SELECT * FROM ns WHERE "not" + 1 > 5
+SELECT * FROM ns WHERE "equal_position" * 2 = 1
+SELECT * FROM ns WHERE ("select" * price) > id / 2
+SELECT * FROM ns WHERE (SELECT max(id) FROM other) > id + 1
+SELECT * FROM ns WHERE id = not AND flat_array_len(select) > 0
+```
+
+In `ORDER BY`, a sort expression is written in single quotes and spaces matter: `'id+date'` is the composite index, `'id + date'` is an expression. See [Sort](#sort).
+
+In Go, arithmetic expressions are available through SQL (`db.ExecSQL`). The field argument of `Where` is always a field name, `WhereExpressions` has no arithmetic operand, and `db.QueryFrom` does not read `left_expression` or `right_expression`. In the HTTP API DSL, a computed expression is `left_expression` or `right_expression` with `"type": "expression"`.
 
 ### Update queries
 

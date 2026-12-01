@@ -1,6 +1,10 @@
 #include "expression_ast.h"
 
 #include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstring>
+#include <limits>
 
 #ifndef _MSC_VER
 #pragma GCC diagnostic push
@@ -14,10 +18,11 @@
 #include "core/function/builtin_function.h"
 #include "core/item_tree/data_extractor.h"
 #include "core/namespace/namespaceimpl.h"
-#include "core/payload/payloadiface.h"
+#include "core/payload/payloadfieldtype.h"
 #include "core/type_consts_helpers.h"
 #include "tools/float_comparison.h"
 #include "tools/overflow.h"
+#include "tools/serilize/wrserializer.h"
 
 namespace reindexer {
 
@@ -26,12 +31,33 @@ using namespace std::string_view_literals;
 namespace {
 constexpr char kWrongFieldTypeError[] = "Only integral type non-array fields are supported in arithmetical expressions: {}";
 constexpr char kScalarsInConcatenationError[] = "Unable to use scalar values in the arrays concatenation expressions: {}";
-constexpr char kIntegerOverflowError[] = "Integer overflow in arithmetic expression";
 constexpr char kArrayNullOutsideConcatError[] = "Unable to use array and null values outside of the arrays concatenation";
 constexpr char kArrayInArithmeticError[] = "Array result is not allowed in arithmetic expression";
 constexpr char kMixConcatArithmeticError[] = "Unable to mix arrays concatenation and arithmetic operations. Got token: '{}'";
 
 [[noreturn]] void throwWrongFieldType(std::string_view name) { throw Error(errParams, kWrongFieldTypeError, name); }
+
+template <typename T>
+T loadPayloadValue(const uint8_t* data) noexcept {
+	T value;
+	std::memcpy(&value, data, sizeof(value));
+	return value;
+}
+
+ExprScalar readPayloadScalar(const ExprFieldBinding& binding, const uint8_t* payloadData) noexcept {
+	const uint8_t* data = payloadData + binding.payloadOffset;
+	switch (binding.directRead) {
+		case ExprFieldBinding::DirectRead::Int:
+			return ExprScalar::FromInt(loadPayloadValue<int>(data));
+		case ExprFieldBinding::DirectRead::Int64:
+			return ExprScalar::FromInt(loadPayloadValue<int64_t>(data));
+		case ExprFieldBinding::DirectRead::Double:
+			return ExprScalar::FromDouble(loadPayloadValue<double>(data));
+		case ExprFieldBinding::DirectRead::None:
+			break;
+	}
+	return {};
+}
 
 [[noreturn]] void throwMultidimensionalArray(std::string_view name) {
 	throw Error(errParams, "Concatenation and remove are not supported for multidimensional arrays: '{}'", name);
@@ -114,9 +140,116 @@ std::string literalToken(const Variant& v) {
 	return v.Dump();
 }
 
+void printDouble(WrSerializer& ser, double value) {
+	if (std::isinf(value)) {
+		ser << (value < 0 ? "-1e999"sv : "1e999"sv);
+		return;
+	}
+	const auto text = fmt::format("{}", value);
+	if (text.find_first_of(".e"sv) != std::string::npos) {
+		ser << text;
+		return;
+	}
+	std::string_view digits{text};
+	size_t exponent = 0;
+	while (digits.size() > 1 && digits.back() == '0' && std::isdigit(static_cast<unsigned char>(digits[digits.size() - 2]))) {
+		digits.remove_suffix(1);
+		++exponent;
+	}
+	ser << digits << 'e' << exponent;
+}
+
+void printLiteral(WrSerializer& ser, const Variant& v) {
+	if (v.Type().IsOneOf<KeyValueType::Int, KeyValueType::Int64>()) {
+		ser << v.As<int64_t>();
+	} else if (v.Type().IsOneOf<KeyValueType::Double, KeyValueType::Float>()) {
+		printDouble(ser, v.As<double>());
+	} else if (v.Type().Is<KeyValueType::String>()) {
+		PrintQuotedString(ser, v.As<p_string>());
+	} else {
+		ser << literalToken(v);
+	}
+}
+
+bool isNegativeNumber(const ExprNode& node) noexcept {
+	if (node.Type() != ExprNodeType::Number) {
+		return false;
+	}
+	const Variant& value = static_cast<const ExprNumber&>(node).value;
+	if (value.Type().IsOneOf<KeyValueType::Int, KeyValueType::Int64>()) {
+		return value.As<int64_t>() < 0;
+	}
+	if (value.Type().IsOneOf<KeyValueType::Double, KeyValueType::Float>()) {
+		return std::signbit(value.As<double>());
+	}
+	return false;
+}
+
+enum class [[nodiscard]] ExprPrecedence : uint8_t { Additive, Multiplicative, Concat, Unary, Primary };
+
+ExprPrecedence precedence(ExprBinOp op) noexcept {
+	switch (op) {
+		case ExprBinOp::Add:
+		case ExprBinOp::Sub:
+			return ExprPrecedence::Additive;
+		case ExprBinOp::Mul:
+		case ExprBinOp::Div:
+			return ExprPrecedence::Multiplicative;
+		case ExprBinOp::Concat:
+			return ExprPrecedence::Concat;
+	}
+	return ExprPrecedence::Primary;
+}
+
+ExprPrecedence precedence(const ExprNode& node) noexcept {
+	switch (node.Type()) {
+		case ExprNodeType::Binary:
+			return precedence(static_cast<const ExprBinary&>(node).op);
+		case ExprNodeType::UnaryMinus:
+			return ExprPrecedence::Unary;
+		case ExprNodeType::Number:
+			return isNegativeNumber(node) ? ExprPrecedence::Unary : ExprPrecedence::Primary;
+		case ExprNodeType::Field:
+		case ExprNodeType::ArrayLiteral:
+		case ExprNodeType::Function:
+			return ExprPrecedence::Primary;
+	}
+	return ExprPrecedence::Primary;
+}
+
+bool leftOperandNeedsBrackets(const ExprBinary& node) noexcept { return precedence(*node.left) < precedence(node.op); }
+
+bool startsWithMinus(const ExprNode& node) noexcept {
+	switch (node.Type()) {
+		case ExprNodeType::UnaryMinus:
+			return true;
+		case ExprNodeType::Number:
+			return isNegativeNumber(node);
+		case ExprNodeType::Binary: {
+			const auto& binary = static_cast<const ExprBinary&>(node);
+			return !leftOperandNeedsBrackets(binary) && startsWithMinus(*binary.left);
+		}
+		case ExprNodeType::Field:
+		case ExprNodeType::ArrayLiteral:
+		case ExprNodeType::Function:
+			return false;
+	}
+	return false;
+}
+
+void printOperand(WrSerializer& ser, const ExprNode& node, bool brackets) {
+	if (brackets) {
+		ser << '(';
+	}
+	node.Print(ser);
+	if (brackets) {
+		ser << ')';
+	}
+}
+
 ExprScalar evaluateScalarNumber(const ExprNumber& node) {
-	if (auto scalar = ExprScalar::TryFromVariant(node.value)) {
-		return *scalar;
+	if (node.scalar) {
+		return *node.scalar;
 	}
 	throwWrongFieldType(literalToken(node.value));
 }
@@ -195,8 +328,15 @@ ExprScalar evaluateScalar(const ExprNode& node, ExprEvalContext& ctx) {
 	switch (node.Type()) {
 		case ExprNodeType::Number:
 			return evaluateScalarNumber(static_cast<const ExprNumber&>(node));
-		case ExprNodeType::Field:
-			return static_cast<const ExprField&>(node).EvaluateScalar(ctx);
+		case ExprNodeType::Field: {
+			const auto& field = static_cast<const ExprField&>(node);
+			if (ctx.payloadData && field.slot < ctx.fieldBindings.size()) {
+				if (const auto& binding = ctx.fieldBindings[field.slot]; binding.directRead != ExprFieldBinding::DirectRead::None) {
+					return readPayloadScalar(binding, ctx.payloadData);
+				}
+			}
+			return field.EvaluateScalar(ctx);
+		}
 		case ExprNodeType::UnaryMinus:
 			return evaluateScalarUnary(static_cast<const ExprUnaryMinus&>(node), ctx);
 		case ExprNodeType::Binary:
@@ -266,6 +406,31 @@ ExprNodePtr ExprParseContext::MakeFunction(std::string_view name, ExprNodeArgs a
 
 void ExprParseContext::ThrowError(std::string_view msg) const { throw Error(errParams, "{} (expression: '{}')", msg, input); }
 
+void ExprParseContext::ThrowNumberOutOfRange(std::string_view literal) const {
+	ThrowError(fmt::format("Can't convert '{}' to number", literal));
+}
+
+void ExprParseContext::SetResult(ExprNodePtr root) {
+	if (!int64MinAbs_.empty()) {
+		ThrowNumberOutOfRange(kInt64MinAbs);
+	}
+	result_ = std::move(root);
+}
+
+ExprNodePtr ExprParseContext::MakeInt64MinAbs() {
+	auto node = std::make_unique<ExprNumber>(Variant{std::numeric_limits<int64_t>::min()});
+	int64MinAbs_.emplace_back(node.get());
+	return node;
+}
+
+ExprNodePtr ExprParseContext::MakeUnaryMinus(ExprNodePtr child) {
+	if (const auto it = std::ranges::find(int64MinAbs_, child.get()); it != int64MinAbs_.end()) {
+		int64MinAbs_.erase(it);
+		return child;
+	}
+	return std::make_unique<ExprUnaryMinus>(std::move(child));
+}
+
 ExpressionAst ExpressionAst::Parse(std::string_view expr, bool whereMode) {
 	if (expr.empty()) {
 		throw Error(errParams, whereMode ? "Empty WHERE arithmetic expression" : "Empty expression");
@@ -295,7 +460,27 @@ ExprScalar ExpressionAst::EvaluateScalar(ExprEvalContext& ctx) const {
 
 VariantArray ExprNumber::Evaluate(ExprEvalContext&) const { return VariantArray{value}; }
 
-std::string ExprNumber::Dump() const { return literalToken(value); }
+std::string ExprNode::Dump() const {
+	WrSerializer ser;
+	Print(ser);
+	return std::string{ser.Slice()};
+}
+
+void ExprNumber::Print(WrSerializer& ser) const { printLiteral(ser, value); }
+
+ExprFieldBinding::ExprFieldBinding(int idx, const PayloadFieldType& fieldType) noexcept
+	: payloadFieldIdx{idx}, payloadOffset{static_cast<uint32_t>(fieldType.Offset())} {
+	if (fieldType.IsArray()) {
+		return;
+	}
+	directRead = fieldType.Type().EvaluateOneOf(
+		[](KeyValueType::Int) noexcept { return DirectRead::Int; }, [](KeyValueType::Int64) noexcept { return DirectRead::Int64; },
+		[](KeyValueType::Double) noexcept { return DirectRead::Double; },
+		[](concepts::OneOf<KeyValueType::Bool, KeyValueType::String, KeyValueType::Uuid, KeyValueType::FloatVector, KeyValueType::Float,
+						   KeyValueType::Tuple, KeyValueType::Undefined, KeyValueType::Composite, KeyValueType::Null> auto) noexcept {
+			return DirectRead::None;
+		});
+}
 
 ExprField::FieldAccess ExprField::resolveAccess(ExprEvalContext& ctx, int& fieldIdx, const ExprFieldBinding*& binding) const {
 	binding = nullptr;
@@ -338,9 +523,8 @@ std::string_view ExprField::jsonPathForEval(const NamespaceImpl& ns) const {
 	if (name.find('[') != std::string::npos) {
 		return jsonPath;
 	}
-	int fieldIdx = 0;
-	if (ns.tryGetIndexByNameOrJsonPath(jsonPath, fieldIdx)) {
-		const auto& index{ns.indexes()[fieldIdx]};
+	if (const auto fieldIdx = ns.tryGetIndexByNameOrJsonPath(jsonPath)) {
+		const auto& index{ns.indexes()[*fieldIdx]};
 		if (IsComposite(index->Type())) {
 			throwWrongFieldType(name);
 		}
@@ -439,7 +623,13 @@ VariantArray ExprField::Evaluate(ExprEvalContext& ctx) const {
 	return VariantArray{};
 }
 
-std::string ExprField::Dump() const { return quoted ? std::string("\"") + name + "\"" : name; }
+void ExprField::Print(WrSerializer& ser) const {
+	if (quoted) {
+		PrintQuotedFieldName(ser, name);
+	} else {
+		PrintFieldName(ser, name);
+	}
+}
 
 ExprScalar ExprField::EvaluateScalar(ExprEvalContext& ctx) const {
 	int fieldIdx = 0;
@@ -496,12 +686,10 @@ ExprScalar ExprField::EvaluateScalar(ExprEvalContext& ctx) const {
 	return scalarFromNumeric(fieldValues.front(), name);
 }
 
-std::string ExprUnaryMinus::Dump() const {
+void ExprUnaryMinus::Print(WrSerializer& ser) const {
 	assertrx_throw(child);
-	if (child->Type() == ExprNodeType::Binary) {
-		return std::string("-(") + child->Dump() + ")";
-	}
-	return std::string("-") + child->Dump();
+	ser << '-';
+	printOperand(ser, *child, precedence(*child) < ExprPrecedence::Unary || startsWithMinus(*child));
 }
 
 VariantArray ExprUnaryMinus::Evaluate(ExprEvalContext& ctx) const {
@@ -512,9 +700,11 @@ VariantArray ExprUnaryMinus::Evaluate(ExprEvalContext& ctx) const {
 	return VariantArray{result.ToVariant()};
 }
 
-std::string ExprBinary::Dump() const {
+void ExprBinary::Print(WrSerializer& ser) const {
 	assertrx_throw(left && right);
-	return left->Dump() + std::string{tokenForOp(op)} + right->Dump();
+	printOperand(ser, *left, leftOperandNeedsBrackets(*this));
+	ser << tokenForOp(op);
+	printOperand(ser, *right, precedence(*right) <= precedence(op) || (op == ExprBinOp::Sub && startsWithMinus(*right)));
 }
 
 VariantArray ExprBinary::Evaluate(ExprEvalContext& ctx) const {
@@ -533,15 +723,15 @@ VariantArray ExprBinary::Evaluate(ExprEvalContext& ctx) const {
 	return out;
 }
 
-std::string ExprArrayLiteral::Dump() const {
-	std::string out = "[";
+void ExprArrayLiteral::Print(WrSerializer& ser) const {
+	ser << '[';
 	for (size_t i = 0; i < values.size(); ++i) {
 		if (i != 0) {
-			out += ",";
+			ser << ',';
 		}
-		out += literalToken(values[i]);
+		printLiteral(ser, values[i]);
 	}
-	return out + "]";
+	ser << ']';
 }
 
 VariantArray ExprArrayLiteral::Evaluate(ExprEvalContext&) const {
@@ -550,16 +740,18 @@ VariantArray ExprArrayLiteral::Evaluate(ExprEvalContext&) const {
 	return out;
 }
 
-std::string ExprFunctionArg::Dump() const {
+void ExprFunctionArg::Print(WrSerializer& ser) const {
 	switch (kind) {
-		case Kind::QuotedName:
-			return "\"" + value + "\"";
-		case Kind::String:
-			return Variant{value}.Dump();
 		case Kind::Name:
-			return value;
+			PrintFieldName(ser, value);
+			return;
+		case Kind::QuotedName:
+			PrintQuotedFieldName(ser, value);
+			return;
+		case Kind::String:
+			PrintQuotedString(ser, value);
+			return;
 	}
-	return value;
 }
 
 ExprFunction::ExprFunction(const BuiltinFunction& fn, Kind functionKind, ExprFunctionArgs stringArguments, TimeUnit unit)
@@ -568,27 +760,27 @@ ExprFunction::ExprFunction(const BuiltinFunction& fn, Kind functionKind, ExprFun
 ExprFunction::ExprFunction(const BuiltinFunction& fn, Kind functionKind, ExprNodeArgs expressionArguments)
 	: ExprNode{ExprNodeType::Function}, kind{functionKind}, exprArgs{std::move(expressionArguments)}, fn_{&fn} {}
 
-std::string ExprFunction::Dump() const {
+void ExprFunction::Print(WrSerializer& ser) const {
 	assertrx_throw(fn_);
-	std::string out = std::string{fn_->Name()} + "(";
+	ser << fn_->Name() << '(';
 	if (!stringArgs.empty()) {
 		for (size_t i = 0; i < stringArgs.size(); ++i) {
 			if (i != 0) {
-				out += ",";
+				ser << ',';
 			}
-			out += stringArgs[i].Dump();
+			stringArgs[i].Print(ser);
 		}
 	} else {
 		for (size_t i = 0; i < exprArgs.size(); ++i) {
 			if (i != 0) {
-				out += ",";
+				ser << ',';
 			}
 			if (exprArgs[i]) {
-				out += exprArgs[i]->Dump();
+				exprArgs[i]->Print(ser);
 			}
 		}
 	}
-	return out + ")";
+	ser << ')';
 }
 
 VariantArray ExprFunction::Evaluate(ExprEvalContext& ctx) const { return fn_->Execute(ctx, *this); }

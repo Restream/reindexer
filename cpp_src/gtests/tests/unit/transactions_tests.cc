@@ -1,9 +1,7 @@
+#include <latch>
 #include <thread>
 #include "core/id_type.h"
 #include "core/system_ns_names.h"
-#include "estl/condition_variable.h"
-#include "estl/lock.h"
-#include "estl/mutex.h"
 #include "tools/fsops.h"
 #include "transaction_api.h"
 
@@ -58,8 +56,9 @@ TEST_F(TransactionApi, ConcurrencyTest) {
 	const int selectLimit = 6000;
 #endif	// RX_WITH_SLOW_RUNTIME
 
-	reindexer::condition_variable cond;
-	reindexer::mutex mtx;
+	constexpr int kWriterCount = 4;
+	constexpr int kReaderCount = 2;
+	std::latch startWriting(kWriterCount + kReaderCount);
 	std::atomic<unsigned> totalTxs{0}, expectedTotalItems{unsigned(ranges[0].till - ranges[0].from)};
 
 	AddDataToNsTx(*rx, ranges[0].from, ranges[0].till, ranges[0].data);
@@ -69,21 +68,26 @@ TEST_F(TransactionApi, ConcurrencyTest) {
 	std::atomic<bool> stop{false};
 
 	auto selectFn = [&] {
+		bool firstRead = true;
 		while (!stop.load()) {
 			SelectData(*rx, GetItemsCount(*rx), selectLimit);
+			if (firstRead) {
+				startWriting.count_down();
+				firstRead = false;
+			}
 			std::this_thread::sleep_for(std::chrono::milliseconds(50));
 		}
 	};
 
-	readThreads.emplace_back(selectFn);
-	readThreads.emplace_back(selectFn);
+	readThreads.reserve(kReaderCount);
+	for (int i = 0; i < kReaderCount; ++i) {
+		readThreads.emplace_back(selectFn);
+	}
 
 	writeThreads.emplace_back(
 		[&](int id) {
-			reindexer::unique_lock lck(mtx);
-			cond.wait(lck);
-			lck.unlock();
 			size_t from = ranges[id].from;
+			startWriting.arrive_and_wait();
 			for (size_t i = 0; i < 3; ++i) {
 				size_t portion = GetPortion(from, bigPortion, ranges[id].till);
 				AddDataToNsTx(*rx, from, bigPortion, ranges[id].data);
@@ -102,12 +106,10 @@ TEST_F(TransactionApi, ConcurrencyTest) {
 		1);
 	writeThreads.emplace_back(
 		[&](int id) {
-			reindexer::unique_lock lck(mtx);
-			cond.wait(lck);
-			lck.unlock();
 			size_t from = ranges[id].from;
 			size_t till = ranges[id].till;
 			size_t portion = 0;
+			startWriting.arrive_and_wait();
 			for (size_t pos = from; pos < till; pos += portion) {
 				portion = GetPortion(from, smallPortion, till);
 				AddDataToNsTx(*rx, pos, portion, ranges[id].data);
@@ -119,10 +121,8 @@ TEST_F(TransactionApi, ConcurrencyTest) {
 		2);
 	writeThreads.emplace_back(
 		[&](int id) {
-			reindexer::unique_lock lck(mtx);
-			cond.wait(lck);
-			lck.unlock();
 			size_t from = ranges[id].from;
+			startWriting.arrive_and_wait();
 			for (size_t i = 0; i < 5; ++i) {
 				size_t portion = GetPortion(from, bigPortion, ranges[id].till);
 				AddDataToNsTx(*rx, from, portion, ranges[id].data);
@@ -135,10 +135,8 @@ TEST_F(TransactionApi, ConcurrencyTest) {
 		3);
 	writeThreads.emplace_back(
 		[&](int id) {
-			reindexer::unique_lock lck(mtx);
-			cond.wait(lck);
-			lck.unlock();
 			size_t from = ranges[id].from;
+			startWriting.arrive_and_wait();
 			for (size_t i = 0; i < 2; ++i) {
 				size_t portion = GetPortion(from, hugePortion, ranges[id].till);
 				AddDataToNsTx(*rx, from, portion, ranges[id].data);
@@ -150,8 +148,6 @@ TEST_F(TransactionApi, ConcurrencyTest) {
 		},
 		4);
 
-	std::this_thread::sleep_for(std::chrono::milliseconds(200));
-	cond.notify_all();
 	for (auto& it : writeThreads) {
 		it.join();
 	}

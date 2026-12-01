@@ -1,9 +1,11 @@
 #include "sortexpression.h"
 #include <charconv>
-#include "core/namespace/namespaceimpl.h"
+#include <optional>
+#include "core/namespace/namespace_metadata_view.h"
 #include "core/nsselecter/joins/items_processor.h"
 #include "core/nsselecter/joins/items_processor_mock.h"
 #include "core/nsselecter/joins/iterators.h"
+#include "core/type_consts_helpers.h"
 #include "estl/charset.h"
 #include "reranker.h"
 #include "tools/stringstools.h"
@@ -67,21 +69,11 @@ VariantArray SortExpression::GetJoinedFieldValues(IdType rowId, const joins::Nam
 												  std::span<const joins::ItemsProcessor> joinItemsProcessors, size_t nsIdx,
 												  std::string_view column, int index) {
 	const auto& js = joinItemsProcessors[nsIdx];
-	std::reference_wrapper<const PayloadType> pt =
-		std::visit(overloaded{[](const joins::PreSelect::Values& values) noexcept { return std::cref(values.payloadType); },
-							  [&js]<concepts::OneOf<IdSetPlain, SelectIteratorContainer> T>(const T&) noexcept {
-								  return std::cref(js.rightNs_->payloadType());
-							  }},
-				   js.PreSelectResults().payload);
-	const ConstPayload pv{pt, getJoinedValue(rowId, joinResults, joinItemsProcessors, nsIdx)};
+	const auto metadata = js.ResultMetadata();
+	const ConstPayload pv{metadata.payloadType, getJoinedValue(rowId, joinResults, joinItemsProcessors, nsIdx)};
 	VariantArray values;
 	if (index == IndexValueType::SetByJsonPath) {
-		TagsMatcher tm =
-			std::visit(overloaded{[](const joins::PreSelect::Values& values) noexcept { return std::cref(values.tagsMatcher); },
-								  [&js]<concepts::OneOf<IdSetPlain, SelectIteratorContainer> T>(const T&) noexcept {
-									  return std::cref(js.rightNs_->tagsMatcher());
-								  }},
-					   js.PreSelectResults().payload);
+		TagsMatcher tm = metadata.tagsMatcher;
 		pv.GetByJsonPath(column, tm, values, KeyValueType::Undefined{});
 	} else {
 		pv.Get(index, values);
@@ -186,18 +178,9 @@ double DistanceBetweenJoinedIndexes::GetValue(IdType rowId, const joins::Namespa
 double DistanceBetweenJoinedIndexesSameNs::GetValue(IdType rowId, const joins::NamespaceResults& joinResults,
 													std::span<const joins::ItemsProcessor> joinItemsProcessors) const {
 	const auto& js = joinItemsProcessors[nsIdx];
-	std::reference_wrapper<const PayloadType> pt =
-		std::visit(overloaded{[](const joins::PreSelect::Values& values) noexcept { return std::cref(values.payloadType); },
-							  [&js]<concepts::OneOf<IdSetPlain, SelectIteratorContainer> T>(const T&) noexcept {
-								  return std::cref(js.rightNs_->payloadType());
-							  }},
-				   js.PreSelectResults().payload);
-	const ConstPayload pv{pt, SortExpression::getJoinedValue(rowId, joinResults, joinItemsProcessors, nsIdx)};
-	TagsMatcher tm = std::visit(overloaded{[](const joins::PreSelect::Values& values) noexcept { return std::cref(values.tagsMatcher); },
-										   [&js]<concepts::OneOf<IdSetPlain, SelectIteratorContainer> T>(const T&) noexcept {
-											   return std::cref(js.rightNs_->tagsMatcher());
-										   }},
-								js.PreSelectResults().payload);
+	const auto metadata = js.ResultMetadata();
+	const ConstPayload pv{metadata.payloadType, SortExpression::getJoinedValue(rowId, joinResults, joinItemsProcessors, nsIdx)};
+	TagsMatcher tm = metadata.tagsMatcher;
 	VariantArray values1;
 	if (index1 == IndexValueType::SetByJsonPath) {
 		pv.GetByJsonPath(column1, tm, values1, KeyValueType::Undefined{});
@@ -824,12 +807,12 @@ double ProxiedSortExpression::calculate(const_iterator it, const_iterator end, I
 	return totalResult + multResult;
 }
 
-std::string ProxiedSortExpression::getJsonPath(std::string_view columnName, int idxNo, const NamespaceImpl& ns) {
+std::string ProxiedSortExpression::getJsonPath(std::string_view columnName, int idxNo, const PayloadType& pt) {
 	if (idxNo == SetByJsonPath) {
 		return std::string(columnName);
 	} else {
 		assertrx_throw(idxNo >= 0);
-		const auto& payloadType = *ns.payloadType();
+		const auto& payloadType = *pt;
 		assertrx_throw(idxNo < payloadType.NumFields());
 		const auto& jsons = payloadType.Field(idxNo).JsonPaths();
 		assertrx_throw(jsons.size() == 1);
@@ -837,60 +820,61 @@ std::string ProxiedSortExpression::getJsonPath(std::string_view columnName, int 
 	}
 }
 
-void ProxiedSortExpression::fill(SortExpression::const_iterator it, SortExpression::const_iterator endIt, const NamespaceImpl& ns) {
+void ProxiedSortExpression::fill(SortExpression::const_iterator it, SortExpression::const_iterator endIt, const PayloadType& pt) {
 	for (; it != endIt; ++it) {
 		it->Visit(
 			[](const auto&) { throw Error{errQueryExec, "JOIN is unsupported in proxied query"sv}; },
 			[&](const SortExpressionBracket& b) {
 				OpenBracket(it->operation, b.IsAbs());
-				fill(it.cbegin(), it.cend(), ns);
+				fill(it.cbegin(), it.cend(), pt);
 				CloseBracket();
 			},
 			[&](const Value& v) { std::ignore = Append(it->operation, v); },
-			[&](const SortExprFuncs::Index& i) { std::ignore = Append<ProxiedField>(it->operation, getJsonPath(i.column, i.index, ns)); },
+			[&](const SortExprFuncs::Index& i) { std::ignore = Append<ProxiedField>(it->operation, getJsonPath(i.column, i.index, pt)); },
 			[&](const Rank&) { std::ignore = Append<Rank>(it->operation); },
 			[&](const MergedQueryId& id) { std::ignore = Append(it->operation, id); },
 			[&](const RankNamed& r) { std::ignore = Append(it->operation, r); },
 			[&](const SortExprFuncs::SortHash& sh) { std::ignore = Append(it->operation, sh); },
 			[&](const DistanceFromPoint& i) {
-				std::ignore = Append<ProxiedDistanceFromPoint>(it->operation, getJsonPath(i.column, i.index, ns), i.point);
+				std::ignore = Append<ProxiedDistanceFromPoint>(it->operation, getJsonPath(i.column, i.index, pt), i.point);
 			},
 			[&](const DistanceBetweenIndexes& i) {
-				std::ignore = Append<ProxiedDistanceBetweenFields>(it->operation, getJsonPath(i.column1, i.index1, ns),
-																   getJsonPath(i.column2, i.index2, ns));
+				std::ignore = Append<ProxiedDistanceBetweenFields>(it->operation, getJsonPath(i.column1, i.index1, pt),
+																   getJsonPath(i.column2, i.index2, pt));
 			});
 	}
 }
 
-void SortExpression::PrepareIndexes(const NamespaceImpl& ns) {
+void SortExpression::PrepareIndexes(const NamespaceMetadataView& metadata) {
 	VisitForEach(
 		Skip<SortExpressionOperation, SortExpressionBracket, SortExprFuncs::Value, JoinedIndex, Rank, MergedQueryId, Rrf,
 			 SortExprFuncs::SortHash, DistanceJoinedIndexFromPoint, DistanceBetweenIndexAndJoinedIndex, DistanceBetweenJoinedIndexes,
 			 DistanceBetweenJoinedIndexesSameNs>{},
-		[&ns](SortExprFuncs::Index& exprIndex) { PrepareSortIndex(exprIndex.column, exprIndex.index, ns, IsRanked_False); },
-		[&ns](DistanceFromPoint& exprIndex) { PrepareSortIndex(exprIndex.column, exprIndex.index, ns, IsRanked_False); },
-		[&ns](RankNamed& exprRank) { PrepareSortIndex(exprRank.IndexName(), exprRank.IndexNoRef(), ns, IsRanked_True); },
-		[&ns](DistanceBetweenIndexes& exprIndex) {
-			PrepareSortIndex(exprIndex.column1, exprIndex.index1, ns, IsRanked_False);
-			PrepareSortIndex(exprIndex.column2, exprIndex.index2, ns, IsRanked_False);
+		[&metadata](SortExprFuncs::Index& exprIndex) { PrepareSortIndex(exprIndex.column, exprIndex.index, metadata, IsRanked_False); },
+		[&metadata](DistanceFromPoint& exprIndex) { PrepareSortIndex(exprIndex.column, exprIndex.index, metadata, IsRanked_False); },
+		[&metadata](RankNamed& exprRank) { PrepareSortIndex(exprRank.IndexName(), exprRank.IndexNoRef(), metadata, IsRanked_True); },
+		[&metadata](DistanceBetweenIndexes& exprIndex) {
+			PrepareSortIndex(exprIndex.column1, exprIndex.index1, metadata, IsRanked_False);
+			PrepareSortIndex(exprIndex.column2, exprIndex.index2, metadata, IsRanked_False);
 		});
 }
 
-void SortExpression::PrepareSortIndex(std::string& column, int& indexNo, const NamespaceImpl& ns, IsRanked isRanked) {
+void SortExpression::PrepareSortIndex(std::string& column, int& indexNo, const NamespaceMetadataView& metadata, IsRanked isRanked) {
 	assertrx_throw(indexNo == IndexValueType::NotSet);
 	assertrx_throw(!column.empty());
-	indexNo = IndexValueType::SetByJsonPath;
-	if (ns.tryGetIndexByNameOrJsonPath(column, indexNo)) {
-		const auto& index = *ns.indexes()[indexNo];
+	indexNo = metadata.TryGetIndexPosByNameOrJsonPath(column).value_or(IndexValueType::SetByJsonPath);
+	if (indexNo != IndexValueType::SetByJsonPath) {
+		const auto index = metadata.GetIndexMetadata(indexNo);
 		if (isRanked) {
-			if (!index.IsFloatVector() && !IsFullText(index.Type())) {
+			if (!metadata.IsFloatVectorIndex(indexNo) && !IsFullText(index.Type())) {
 				throw Error(errQueryExec, "Ordering by rank allowed by fulltext or float vector index only: '{}'", column);
 			}
-		} else if (index.IsFloatVector()) {
+		} else if (metadata.IsFloatVectorIndex(indexNo)) {
 			throw Error(errQueryExec, "Ordering by float vector index is not allowed: '{}'", column);
 		}
-		if (index.Opts().IsSparse()) {
-			assertrx_dbg(indexNo < ns.indexes().firstCompositePos());
+		// rank() is resolved by the index number, only ordering by value has to read sparse fields by json path
+		if (!isRanked && metadata.IsSparseIndex(indexNo)) {
+			assertrx_dbg(indexNo < metadata.GetCompositeIndexesRange().begin);
 			const auto& fields = index.Fields();
 			assertrx_dbg(fields.getJsonPathsLength() == 1);
 			column = fields.getJsonPath(0);
@@ -1183,7 +1167,7 @@ void SortExpression::initRerankerConst(size_t pos, double& c) const {
 	c = ((op.op == OpMinus) != op.negative) ? -Get<Value>(pos).value : Get<Value>(pos).value;
 }
 
-Reranker SortExpression::ToReranker(const NamespaceImpl& ns, Desc desc) const {
+Reranker SortExpression::ToReranker(const NamespaceMetadataView& metadata, Desc desc) const {
 	if (Size() == 1 && Is<Rrf>(0)) {
 		return {RerankerRRF{Get<Rrf>(0).RankConst()}, desc};
 	}
@@ -1314,15 +1298,18 @@ Reranker SortExpression::ToReranker(const NamespaceImpl& ns, Desc desc) const {
 			}
 		}
 	}
-	assertrx_throw(size_t(idxNo1) < ns.indexes().size());
-	assertrx_throw(size_t(idxNo2) < ns.indexes().size());
-	if (ns.indexes()[idxNo1]->IsFloatVector()) {
-		if (!ns.indexes()[idxNo2]->IsFulltext()) {
+	if (idxNo1 < 0 || idxNo2 < 0) {
+		ThrowNonReranker();
+	}
+	assertrx_throw(idxNo1 < metadata.IndexesCount());
+	assertrx_throw(idxNo2 < metadata.IndexesCount());
+	if (metadata.IsFloatVectorIndex(idxNo1)) {
+		if (!metadata.IsFulltextIndex(idxNo2)) {
 			ThrowNonReranker();
 		}
 		return {RerankerLinear{k1, default1, k2, default2, c}, desc};
 	} else {
-		if (!ns.indexes()[idxNo1]->IsFulltext() || !ns.indexes()[idxNo2]->IsFloatVector()) {
+		if (!metadata.IsFulltextIndex(idxNo1) || !metadata.IsFloatVectorIndex(idxNo2)) {
 			ThrowNonReranker();
 		}
 		return {RerankerLinear{k2, default2, k1, default1, c}, desc};

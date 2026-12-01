@@ -203,8 +203,15 @@ private:
 		~Impl();
 		void InitLazyData() {
 			if (!lazyMode_) {
+#if !defined(__clang__) && !defined(_MSC_VER)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
+#endif
 				queryParams_.aggResults.emplace();
 				queryParams_.explainResults.emplace();
+#if !defined(__clang__) && !defined(_MSC_VER)
+#pragma GCC diagnostic pop
+#endif
 			}
 		}
 

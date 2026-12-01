@@ -12,7 +12,7 @@ void ClusterOperationProxyApi::ItemTracker::AddCommited(std::string&& json, Item
 	ASSERT_EQ(commitedItems_.count(json), 0) << json;
 	info.serialCounter = counter;
 	counter++;
-	commitedItems_.emplace(std::make_pair(std::move(json), std::move(info)));
+	commitedItems_.emplace(std::move(json), std::move(info));
 }
 
 void ClusterOperationProxyApi::ItemTracker::AddTxData(std::unordered_map<std::string, ItemInfo>& into,
@@ -20,7 +20,7 @@ void ClusterOperationProxyApi::ItemTracker::AddTxData(std::unordered_map<std::st
 	lock_guard lck(mtx_);
 	txInfo.serialCounter = counter;
 	counter++;
-	into.emplace(std::make_pair("TxBefore_" + std::to_string(txNum), std::move(txInfo)));
+	into.emplace("TxBefore_" + std::to_string(txNum), std::move(txInfo));
 	for (auto&& it : items) {
 		ASSERT_EQ(commitedItems_.count(it.first), 0) << it.first;
 		it.second.serialCounter = counter;
@@ -33,7 +33,7 @@ void ClusterOperationProxyApi::ItemTracker::AddError(std::string&& json, ItemInf
 	lock_guard lck(mtx_);
 	ASSERT_EQ(errorItems_.count(json), 0) << json;
 	info.serialCounter = counter;
-	errorItems_.emplace(std::make_pair(std::move(json), std::move(info)));
+	errorItems_.emplace(std::move(json), std::move(info));
 	counter++;
 }
 
@@ -41,7 +41,7 @@ void ClusterOperationProxyApi::ItemTracker::AddUnknown(std::string&& json, ItemI
 	lock_guard lck(mtx_);
 	ASSERT_EQ(unknownItems_.count(json), 0) << json;
 	info.serialCounter = counter;
-	unknownItems_.emplace(std::make_pair(std::move(json), std::move(info)));
+	unknownItems_.emplace(std::move(json), std::move(info));
 	counter++;
 }
 

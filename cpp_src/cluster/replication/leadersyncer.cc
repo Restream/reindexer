@@ -109,8 +109,7 @@ void LeaderSyncThread::actualizeShardingConfig() {
 					return;
 				}
 
-				if ((nodeConfig.sourceId & ~cluster::ShardingConfig::serverIdMask) >
-					(config.sourceId & ~cluster::ShardingConfig::serverIdMask)) {
+				if (ConfigSourceId::IsNewer(nodeConfig.sourceId, config.sourceId)) {
 					config = std::move(nodeConfig);
 					updated = true;
 				}
@@ -139,7 +138,14 @@ LeaderSyncThread::LeaderSyncThread(const Config& cfg, LeaderSyncQueue& syncQueue
 	  sharedSyncState_(sharedSyncState),
 	  thisNode_(thisNode),
 	  statsCollector_(statsCollector),
-	  client_(client::ReindexerConfig{10000, 0, cfg_.netTimeout, cfg_.enableCompression, true, "cluster_leader_syncer"}),
+	  client_(client::ReindexerConfig{.FetchAmount = 10000,
+									  .ReconnectAttempts = 0,
+									  .NetTimeout = cfg_.netTimeout,
+									  .EnableCompression = cfg_.enableCompression,
+									  .RequestDedicatedThread = true,
+									  .AppName = "cluster_leader_syncer",
+									  .SyncRxCoroCount = 10,
+									  .ReplToken = {}}),
 	  log_(l),
 	  actShardingCfg_(actShardingCfg) {
 	terminateAsync_.set(loop_);
@@ -249,7 +255,8 @@ void LeaderSyncThread::syncNamespaceImpl(bool forced, const LeaderSyncQueue::Ent
 			if (!err.ok()) {
 				throw err;
 			}
-			if (const auto clStat = snapshot.ClusterOperationStat(); clStat.has_value()) {
+			const auto clStat = snapshot.ClusterOperationStat();
+			if (clStat.has_value()) {
 				if (clStat->role != ClusterOperationStatus::Role::ClusterReplica) {
 					throw Error(errReplParams,
 								"Unable to sync leader's namespace {} via snapshot - target namespace has unexpected role: '{}'",
@@ -284,6 +291,10 @@ void LeaderSyncThread::syncNamespaceImpl(bool forced, const LeaderSyncQueue::Ent
 					return;
 				}
 				ns->ApplySnapshotChunk(ch.Chunk(), true, ctx.WithCancelCtx(deadlineCtx));
+			}
+			if (clStat.has_value()) {
+				// Namespace, replicated from the primary cluster, has to stay read-only on the new leader
+				ns->SetIsPrimary(IsPrimary(clStat->isPrimary), ctx.WithCancelCtx(deadlineCtx));
 			}
 		} catch (std::exception& err) {
 			caught = Error(std::move(err));

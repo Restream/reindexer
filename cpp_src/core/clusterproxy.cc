@@ -3,11 +3,13 @@
 #include "cluster/clustercontrolrequest.h"
 #include "cluster/consts.h"
 #include "cluster/sharding/shardingcontrolrequest.h"
+#include "core/cjson/jsonbuilder.h"
 #include "core/definitions/namespacedef.h"
 #include "core/system_ns_names.h"
 #include "estl/shared_mutex.h"
 #include "tools/catch_and_return.h"
 #include "tools/clusterproxyloghelper.h"
+#include "tools/jsontools.h"
 
 namespace reindexer {
 
@@ -164,8 +166,49 @@ ClusterProxy::~ClusterProxy() {
 }
 
 ReindexerImpl::CallbackMap ClusterProxy::addCallbacks(ReindexerImpl::CallbackMap&& callbackMap) {
-	// TODO: add callbacks for actions of ClusterProxy level
+	using CallbackT = ReindexerImpl::CallbackT;
+	callbackMap.emplace(CallbackT::Key{"apply_async_replication_config", CallbackT::Type::User},
+						[this](const gason::JsonNode& action, const CallbackT::ExtrasT&, const RdxContext& ctx) {
+							applyAsyncReplicationConfig(action, ctx);
+						});
 	return std::move(callbackMap);
+}
+
+// The follower proxies the action to the leader as the data writes, so the response comes after the follower applies the config
+void ClusterProxy::applyAsyncReplicationConfig(const gason::JsonNode& action, const RdxContext& ctx) {
+	// The config's update is not cancelable, so the role is awaited for the limited time
+	constexpr auto kRoleAwaitTimeout = std::chrono::seconds(10);
+	const RdxDeadlineContext roleAwaitCtx(kRoleAwaitTimeout);
+	cluster::RaftInfo info;
+	if (auto err = impl_.GetRaftInfo(false, info, RdxContext(lsn_t(), &roleAwaitCtx)); !err.ok()) {
+		throw Error(err.code(), "Unable to get the RAFT cluster's leader: {}", err.what());
+	}
+	if (info.role != cluster::RaftInfo::Role::Follower) {
+		impl_.asyncReplConfig_.HandleAction(action, info.role, ctx);
+		return;
+	}
+	if (ctx.HasEmitterServer()) {
+		throw Error(errAlreadyProxied, "Request was proxied to follower node");
+	}
+	const auto leader = getLeader(info);
+	WrSerializer ser;
+	{
+		JsonBuilder jb(ser);
+		jb.Put("type", "action");
+		jb.Json("action", stringifyJson(action));
+	}
+	client::Reindexer l = leader->WithEmitterServerId(sId_);
+	client::Item item = l.NewItem(kConfigNamespace);
+	if (!item.Status().ok()) {
+		throw item.Status();
+	}
+	if (auto err = item.FromJSON(ser.Slice()); !err.ok()) {
+		throw err;
+	}
+	const auto ward = ctx.BeforeClusterProxy();
+	if (auto err = l.Upsert(kConfigNamespace, item); !err.ok()) {
+		throw err;
+	}
 }
 
 Error ClusterProxy::Connect(const std::string& dsn, ConnectOpts opts) {
@@ -352,7 +395,8 @@ Error ClusterProxy::Select(ConstQueryImpl q, LocalQueryResults& qr, const RdxCon
 	auto err = proxyCall<LocalQueryActionFT, &ReindexerImpl::Select, Error>(rdxDeadlineCtx, nsName, action, q, qr);
 	if (err.code() == errNetwork) {
 		// Force leader's check, if proxy returned errNetwork
-		const auto clusterErr = impl_.ClusterControlRequest(ClusterControlRequestData(ForceElectionsCommand{}));
+		ClusterControlResponseData response;
+		const auto clusterErr = impl_.ClusterControlRequest(ClusterControlRequestData(ForceElectionsCommand{}), response);
 		if (clusterErr.ok()) {
 			return proxyCall<LocalQueryActionFT, &ReindexerImpl::Select, Error>(rdxDeadlineCtx, nsName, action, q, qr);
 		}
@@ -755,7 +799,7 @@ R ClusterProxy::proxyCall(const RdxContext& ctx, std::string_view nsName, const 
 				setErrorCode(r, std::move(err));
 				return r;
 			}
-			if (info.role != cluster::RaftInfo::Role::Follower) {
+			if (info.role != cluster::RaftInfo::Role::Follower || ctx.IsClusterTargetReplication()) {
 				return r;
 			}
 			unique_lock lck(processPingEventMutex_);

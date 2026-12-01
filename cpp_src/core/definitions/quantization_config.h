@@ -7,7 +7,7 @@ namespace gason {
 struct JsonNode;
 }
 
-namespace reindexer ::builders {
+namespace reindexer::builders {
 class JsonBuilder;
 }  // namespace reindexer::builders
 

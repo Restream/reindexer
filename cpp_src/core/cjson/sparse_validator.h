@@ -115,6 +115,7 @@ public:
 	using SparseValidator::Object;
 	using SparseValidator::operator();
 
+	// NOLINTNEXTLINE(bugprone-unsafe-to-allow-exceptions) Validation errors propagate only outside stack unwinding.
 	~SparseArrayValidator() noexcept(false) {
 		if (std::uncaught_exceptions() == 0) {
 			validateArrayFieldRestrictions(Name(), IsArray_True, arrayDim_, elemsCount_, parserName_);

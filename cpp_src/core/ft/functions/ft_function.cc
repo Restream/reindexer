@@ -66,16 +66,17 @@ FtFunction::FtFunction(ConstQueryImpl q, NsFtFuncInterface nm)
 }
 
 void FtFunction::createFunc(NsFtFuncInterface nm, FtFuncStruct&& data) {
-	int indexNo = IndexValueType::NotSet;
-	if (data.indexNo == IndexValueType::NotSet) {
-		if (!nm.getIndexByName(data.field, indexNo)) {
+	int indexNo = data.indexNo;
+	if (indexNo == IndexValueType::NotSet) {
+		auto fieldIndex = nm.getIndexByName(data.field);
+		if (!fieldIndex) {
 			trim(data.field);
-			if (!nm.getIndexByName(data.field, indexNo)) {
+			fieldIndex = nm.getIndexByName(data.field);
+			if (!fieldIndex) {
 				throw Error(errParams, kErrorFullTextIndexRequired, data.field);
 			}
 		}
-	} else {
-		indexNo = data.indexNo;
+		indexNo = *fieldIndex;
 	}
 
 	if (!IsFullText(nm.getIndexType(indexNo))) {

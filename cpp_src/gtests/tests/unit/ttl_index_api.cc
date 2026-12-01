@@ -25,9 +25,9 @@ TEST_F(TtlIndexApi, ItemsVanishingAfterInsertRemove) {
 	std::vector<std::thread> threads;
 	threads.reserve(3);
 
-	threads.emplace_back(std::thread(&TtlIndexApi::InsertItemsSlowly, this));
-	threads.emplace_back(std::thread(&TtlIndexApi::RemoveItemsSlowly, this));
-	threads.emplace_back(std::thread(&TtlIndexApi::SelectData, this));
+	threads.emplace_back(&TtlIndexApi::InsertItemsSlowly, this);
+	threads.emplace_back(&TtlIndexApi::RemoveItemsSlowly, this);
+	threads.emplace_back(&TtlIndexApi::SelectData, this);
 
 	for (size_t i = 0; i < threads.size(); ++i) {
 		threads[i].join();

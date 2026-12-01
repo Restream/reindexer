@@ -1,5 +1,6 @@
 #include "ddl_transaction.h"
 
+#include <algorithm>
 #include "composite_fields.h"
 #include "core/cjson/cjsontools.h"
 #include "core/cjson/uuid_recoders.h"
@@ -7,6 +8,7 @@
 #include "core/index/float_vector/float_vector_index.h"
 #include "core/index/index.h"
 #include "core/index/indexfastupdate.h"
+#include "core/index/indexing_condition.h"
 #include "core/index/ttlindex.h"
 #include "core/itemimpl.h"
 #include "core/namespace/ann_storage_cache_helper.h"
@@ -16,6 +18,7 @@
 #include "core/payload/payloadfieldtype.h"
 #include "tools/logger.h"
 #include "tools/scope_guard.h"
+#include "tools/stringstools.h"
 #include "validator.h"
 
 namespace reindexer::ns_indexes {
@@ -26,9 +29,7 @@ void TransactionDDL::AddIndex(const IndexDef& indexDef, bool disableTmVersionInc
 	if (RequireTtlUpdate requireTtlUpdate = RequireTtlUpdate_False;
 		!skipEqualityCheck && Validator{registry_}.CheckIfSameIndexExists(indexDef, requireTtlUpdate)) {
 		if (requireTtlUpdate) {
-			int idxPos = 0;
-			[[maybe_unused]] const bool found = registry_.TryGetIndexPos(indexDef.Name(), idxPos);
-			assertrx(found);
+			const int idxPos = registry_.GetIndexPos(indexDef.Name());
 			UpdateExpireAfter(registry_.Indexes()[idxPos].get(), indexDef.ExpireAfter());
 		}
 		return;
@@ -42,14 +43,114 @@ void TransactionDDL::DropIndex(const IndexDef& indexDef, bool disableTmVersionIn
 
 bool TransactionDDL::UpdateIndex(const IndexDef& indexDef, bool disableTmVersionInc) {
 	const IndexDef foundIndex = registry_.GetIndexDefinition(indexDef.Name());
-	if (indexDef.Compare(foundIndex).Equal()) {
+	const auto indexDiff = foundIndex.Compare(indexDef);
+	if (indexDiff.Equal()) {
 		return false;
+	}
+	const bool conditionOnly = IndexDef::DiffResult{indexDiff}.Skip(IndexDef::Diff::IndexingCondition).Equal();
+	if (conditionOnly) {
+		updateIndexingCondition(indexDef);
+		return true;
+	}
+	const bool checkCollation = !registry_.Indexes().ConditionalIndexes().empty() &&
+								indexDiff.AnyOfIsDifferent(IndexOpts::ParamsDiff::CollateOpts) &&
+								IndexFastUpdate::RelaxedEqual(foundIndex, indexDef);
+	if (checkCollation) {
+		// Only collation can affect conditions among changes accepted by RelaxedEqual().
+		TargetState st{registry_};
+		if (!verifyIndexingConditions(st, indexDef, &foundIndex).empty()) {
+			updateIndexWithConditions(indexDef);
+			return true;
+		}
 	}
 
 	if (!IndexFastUpdate::Try(ns_, foundIndex, indexDef)) {
 		apply(Operation{.toDrop = &indexDef, .toAdd = &indexDef, .disableTmVersionInc = disableTmVersionInc});
 	}
 	return true;
+}
+
+void TransactionDDL::updateIndexingCondition(const IndexDef& indexDef) {
+	registry_.CheckConsistency<Registry::ConsistencyState::BeforeModification>();
+	const auto consistencyGuard = MakeScopeGuard([this] { registry_.CheckConsistency<Registry::ConsistencyState::AfterModification>(); });
+	Validator{registry_}.VerifyUpsertIndex("update", indexDef, ns_.itemsCount());
+
+	TargetState st{registry_};
+	auto condition = IndexingCondition::Parse(indexDef.IndexingCondition(), st);
+	if (!condition.has_value()) {
+		throw condition.error();
+	}
+	const int pos = registry_.GetIndexPos(indexDef.Name());
+	auto& current = *registry_.Indexes()[pos];
+	std::vector<MatchesCondition> verdicts(ns_.items_.size(), MatchesCondition_False);
+	for (size_t id = 0; id < ns_.items_.size(); ++id) {
+		const auto rowId = IdType::FromNumber(id);
+		if (ns_.items_[rowId].IsFree()) {
+			continue;
+		}
+		const ConstPayload pl{st.GetPayloadType(), ns_.items_[rowId]};
+		verdicts[id] = MatchesCondition{condition->Evaluate(pl)};
+	}
+	auto prepared = current.PrepareIndexingConditionUpdate(verdicts);
+	prepared->SetIndexingCondition(std::move(*condition), indexDef.IndexingCondition());
+	st.Replace(pos, std::move(prepared));
+	Validator{registry_}.VerifyCompositeIndexConditions(st);
+	prepareCommit(st);
+	st.created(pos).CommitIndexingConditionUpdate(current);
+	commit(st, -1);
+	ns_.clearNamespaceCaches();
+}
+
+void TransactionDDL::updateIndexWithConditions(const IndexDef& indexDef) {
+	registry_.CheckConsistency<Registry::ConsistencyState::BeforeModification>();
+	const auto consistencyGuard = MakeScopeGuard([this] { registry_.CheckConsistency<Registry::ConsistencyState::AfterModification>(); });
+	TargetState st{registry_};
+	Validator{registry_}.VerifyUpdateIndex(indexDef, st.GetTagsMatcher(), ns_.indexUpdateContext());
+	const int pos = registry_.GetIndexPos(indexDef.Name());
+	const auto previous = registry_.GetIndexDefinition(indexDef.Name());
+	auto newIndex =
+		Index::New(indexDef, PayloadType{st.GetPayloadType()}, FieldsSet{st.FieldsAt(pos)}, ns_.config_.cacheConfig, ns_.itemsCount());
+	ApplyIndexingConditionToIndex(*newIndex, indexDef, st);
+	st.Replace(pos, std::move(newIndex));
+	const auto affected = verifyIndexingConditions(st, indexDef, &previous);
+	Validator{registry_}.VerifyCompositeIndexConditions(st);
+	fillAddedIndex(
+		st, AddedIndex{.pos = pos,
+					   .sparse = static_cast<bool>(indexDef.Opts().IsSparse()),
+					   .jsonPath = indexDef.Opts().IsSparse() ? std::string_view{indexDef.JsonPaths().front()} : std::string_view{}});
+	prepareIndexingConditions(st, affected);
+	prepareCommit(st);
+	commitIndexingConditions(st);
+	commit(st, -1);
+	// The cleaner must refer to the index storage installed by commit().
+	auto indexesCacheCleaner{ns_.getIndexesCacheCleaner()};
+	indexesCacheCleaner.Add(*registry_.Indexes()[pos]);
+	ns_.indexOptimizer_.UpdateSortedIdxCount(registry_.Indexes(), ns_.name_);
+	ns_.markUpdated(IndexOptimization::Full);
+}
+
+std::vector<int> TransactionDDL::verifyIndexingConditions(TargetState& st, const IndexDef& indexDef, const IndexDef* previous) const {
+	std::vector<int> affected;
+	for (int pos = 1; pos < st.TotalSize(); ++pos) {
+		const auto& index = st.At(pos);
+		if (!index.HasIndexingCondition()) {
+			continue;
+		}
+		try {
+			if (iequals(index.Name(), indexDef.Name())) {
+				auto condition = IndexingCondition::Parse(index.IndexingConditionStr(), st);
+				if (!condition.has_value()) {
+					throw condition.error();
+				}
+			} else if (IndexingCondition::IsAffectedByIndexChange(index.IndexingConditionStr(), st, indexDef, previous)) {
+				affected.push_back(pos);
+			}
+		} catch (const Error& err) {
+			throw Error(err.code(), "Cannot {} index '{}' in namespace '{}': indexing_condition of fulltext index '{}': {}",
+						previous ? "update" : "add", indexDef.Name(), ns_.name_, index.Name(), err.what());
+		}
+	}
+	return affected;
 }
 
 void TransactionDDL::apply(const Operation& op) {
@@ -68,7 +169,7 @@ void TransactionDDL::apply(const Operation& op) {
 	int droppedSrcPos = -1;
 	std::optional<PayloadType> afterDropPlType;
 	if (op.toDrop) {
-		droppedSrcPos = prepareDrop(st, *op.toDrop, change);
+		droppedSrcPos = prepareDrop(st, op, change);
 		if (change.droppedPos >= 0) {
 			st.UpdateTagsMatcherPayloadType(op.disableTmVersionInc ? NeedChangeTmVersion::No : NeedChangeTmVersion::Increment);
 			afterDropPlType.emplace(st.GetPayloadType());
@@ -83,21 +184,46 @@ void TransactionDDL::apply(const Operation& op) {
 		}
 	}
 
+	if (op.toAdd) {
+		const auto previous = op.toDrop ? std::optional{registry_.GetIndexDefinition(op.toDrop->Name())} : std::nullopt;
+		std::ignore = verifyIndexingConditions(st, *op.toAdd, previous ? &*previous : nullptr);
+	}
 	if (change.Any()) {
 		prepareComposites(st, change);
+	}
+	Validator{registry_}.VerifyCompositeIndexConditions(st);
+	for (int pos = 1; pos < st.TotalSize(); ++pos) {
+		if (st.slots_[pos].created && st.At(pos).HasIndexingCondition()) {
+			auto condition = IndexingCondition::Parse(st.At(pos).IndexingConditionStr(), st);
+			if (!condition.has_value()) {
+				throw condition.error();
+			}
+			st.created(pos).SetIndexingCondition(std::move(*condition), st.At(pos).IndexingConditionStr());
+		}
+	}
+	if (ns_.itemsCount() != 0 && change.Any()) {
 		prepareItems(st, change, afterDropPlType ? *afterDropPlType : registry_.GetPayloadType(), added);
 	} else if (added.pos >= 0) {
 		fillAddedIndex(st, added);
 	}
+	// Adding/removing even a sparse index can renumber references in otherwise unaffected conditions.
+	std::vector<int> affected;
+	for (int pos = 1; pos < st.TotalSize(); ++pos) {
+		if (st.At(pos).HasIndexingCondition()) {
+			affected.push_back(pos);
+		}
+	}
+	prepareIndexingConditions(st, affected);
 
-	newIndexes_.reserve(st.TotalSize());
-	// commit() is noexcept: every container it grows has to be preallocated here. newIndexes_ takes at most
-	// st.TotalSize() indexes; replacedIndexes_ takes at most every index the source registry currently has (whatever
-	// commit() does not move into newIndexes_ and does not drop)
-	replacedIndexes_.reserve(registry_.Indexes().totalSize());
+	prepareCommit(st);
+	commitIndexingConditions(st);
 	commit(st, droppedSrcPos);
 
 	// Everything below is out of the registry scope: the registry, the metadata and the items are already consistent
+	if (!itemsRecoded_) {
+		// Sparse/composite index changes can alter query results without recoding items and calling markUpdated below.
+		ns_.clearNamespaceCaches();
+	}
 	if (rewriteStorage_) {
 		rewriteStorage();
 	}
@@ -115,9 +241,7 @@ void TransactionDDL::apply(const Operation& op) {
 		ns_.markUpdated(IndexOptimization::Partial);
 	}
 	if (op.toAdd && op.toAdd->Opts().IsPK()) {
-		int newPkPos = 0;
-		[[maybe_unused]] const bool found = registry_.TryGetIndexPos(op.toAdd->Name(), newPkPos);
-		assertrx(found);
+		const int newPkPos = registry_.GetIndexPos(op.toAdd->Name());
 		// PK migration is not rolled back by transactions - see the class comment for its crash-recovery guarantees
 		if (!migrations::PKMigrationService{ns_}.MigrateToNewPK(registry_.Indexes()[newPkPos]->Fields())) {
 			// The registry change is already committed and still needs replicating (same reasoning as
@@ -131,8 +255,12 @@ void TransactionDDL::apply(const Operation& op) {
 	}
 }
 
-int TransactionDDL::prepareDrop(TargetState& st, const IndexDef& indexDef, PayloadFieldsChange& change) {
+int TransactionDDL::prepareDrop(TargetState& st, const Operation& op, PayloadFieldsChange& change) {
+	const auto& indexDef = *op.toDrop;
 	const int pos = Validator{registry_}.VerifyDropIndex(indexDef, ns_.itemsCount());
+	if (!op.toAdd) {
+		Validator{registry_}.VerifyIndexingConditionIndexRemoval(registry_.GetIndexDefinition(indexDef.Name()));
+	}
 
 	for (int i = st.FirstCompositePos(), total = st.TotalSize(); i < total; ++i) {
 		if (st.FieldsAt(i).contains(pos)) [[unlikely]] {
@@ -161,11 +289,11 @@ TransactionDDL::AddedIndex TransactionDDL::prepareAdd(TargetState& st, const Ind
 
 	if (IsComposite(indexDef.IndexType())) {
 		Validator{registry_}.VerifyCompositeIndex(indexDef);
-		auto fields = CreateFieldsSetFromJsonPaths(indexDef, st.GetTagsMatcher(), [&st](std::string_view name, int& idx) noexcept {
-			return st.TryGetNonCompositeIndexPos(name, idx);
-		});
+		auto fields = CreateFieldsSetFromJsonPaths(indexDef, st.GetTagsMatcher(),
+												   [&st](std::string_view name) noexcept { return st.TryGetNonCompositeIndexPos(name); });
 		auto newIndex = Index::New(indexDef, PayloadType{st.GetPayloadType()}, std::move(fields), ns_.config_.cacheConfig, ns_.itemsCount(),
 								   LogCreation_True);
+		ApplyIndexingConditionToIndex(*newIndex, indexDef, st);
 		const int pos = st.TotalSize();
 		st.Insert(pos, std::move(newIndex), indexName, std::nullopt);
 		return AddedIndex{.pos = pos, .sparse = false, .jsonPath = {}};
@@ -184,6 +312,7 @@ TransactionDDL::AddedIndex TransactionDDL::prepareAdd(TargetState& st, const Ind
 		fields.push_back(std::move(tagsPath));
 		auto newIndex = Index::New(indexDef, PayloadType{st.GetPayloadType()}, std::move(fields), ns_.config_.cacheConfig, ns_.itemsCount(),
 								   LogCreation_True);
+		ApplyIndexingConditionToIndex(*newIndex, indexDef, st);
 		st.GetTagsMatcher().addSparseIndex(*newIndex);
 		const int pos = st.FirstSparsePos();
 		st.Insert(pos, std::move(newIndex), indexName, std::nullopt);
@@ -196,6 +325,7 @@ TransactionDDL::AddedIndex TransactionDDL::prepareAdd(TargetState& st, const Ind
 					ns_.name_, indexName, kMaxIndexes - 1);
 	}
 	auto newIndex = Index::New(indexDef, PayloadType(), FieldsSet(), ns_.config_.cacheConfig, ns_.itemsCount(), LogCreation_True);
+	ApplyIndexingConditionToIndex(*newIndex, indexDef, st);
 	PayloadFieldType payloadField(ns_.name_.ToLower(), *newIndex, indexDef, ns_.embeddersCache_, ns_.enablePerfCounters_);
 	newIndex->SetFields(FieldsSet{idxNo});
 	st.Insert(idxNo, std::move(newIndex), indexName, std::move(payloadField));
@@ -208,7 +338,7 @@ void TransactionDDL::prepareComposites(TargetState& st, const PayloadFieldsChang
 	for (int pos = st.FirstCompositePos(), total = st.TotalSize(); pos < total; ++pos) {
 		const Index& current = st.At(pos);
 		assertrx(IsComposite(current.Type()));
-		const IndexDef indexDef{current.Name(), {}, current.Type(), current.Opts()};
+		IndexDef indexDef{current.Name(), {}, current.Type(), current.Opts(), 0, current.IndexingConditionStr()};
 
 		FieldsSet fields;
 		const auto& curFields = st.FieldsAt(pos);
@@ -218,7 +348,9 @@ void TransactionDDL::prepareComposites(TargetState& st, const PayloadFieldsChang
 			for (int field : curFields) {
 				if (field == IndexValueType::SetByJsonPath) {
 					const auto& jsonPath = curFields.getJsonPath(jsonPathIdx);
-					if (!st.TryGetNonCompositeIndexPos(jsonPath, field)) {
+					if (const auto idx = st.TryGetNonCompositeIndexPos(jsonPath)) {
+						field = *idx;
+					} else {
 						fields.push_back(curFields.getTagsPath(jsonPathIdx));
 						fields.push_back(jsonPath);
 					}
@@ -231,8 +363,72 @@ void TransactionDDL::prepareComposites(TargetState& st, const PayloadFieldsChang
 			fields = curFields;
 		}
 
-		st.Replace(pos,
-				   Index::New(indexDef, PayloadType{st.GetPayloadType()}, std::move(fields), ns_.config_.cacheConfig, ns_.itemsCount()));
+		auto newIndex =
+			Index::New(indexDef, PayloadType{st.GetPayloadType()}, std::move(fields), ns_.config_.cacheConfig, ns_.itemsCount());
+		ApplyIndexingConditionToIndex(*newIndex, indexDef, st);
+		st.Replace(pos, std::move(newIndex));
+	}
+}
+
+void TransactionDDL::prepareIndexingConditions(TargetState& st, const std::vector<int>& affected) {
+	for (int pos = 1; pos < st.TotalSize(); ++pos) {
+		if (st.slots_[pos].created || std::find(affected.begin(), affected.end(), pos) == affected.end()) {
+			continue;
+		}
+		const int sourcePos = st.slots_[pos].reusedFrom;
+		const Index& current = *registry_.Indexes()[sourcePos];
+		auto condition = IndexingCondition::Parse(current.IndexingConditionStr(), st);
+		if (!condition.has_value()) {
+			throw condition.error();
+		}
+		std::vector<MatchesCondition> verdicts(ns_.items_.size(), MatchesCondition_False);
+		bool textChanged{false};
+		VariantArray oldKeys, newKeys;
+		auto recoded = newItems_.cbegin();
+		for (size_t id = 0; id < ns_.items_.size(); ++id) {
+			const auto rowId = IdType::FromNumber(id);
+			if (ns_.items_[rowId].IsFree()) {
+				continue;
+			}
+			// prepareItems() emits live rows in the same order, omitting free slots.
+			assertrx_dbg(!itemsRecoded_ || (recoded != newItems_.cend() && recoded->first == rowId));
+			const auto& pv = itemsRecoded_ ? (recoded++)->second : ns_.items_[rowId];
+			const ConstPayload newPayload{st.GetPayloadType(), pv};
+			verdicts[rowId.ToNumber()] = MatchesCondition{condition->Evaluate(newPayload)};
+			if (itemsRecoded_ && current.Opts().IsSparse() && !textChanged) {
+				// An overlapping schema conversion can also change text read from CJSON.
+				const ConstPayload oldPayload{registry_.GetPayloadType(), ns_.items_[rowId]};
+				oldPayload.GetByJsonPath(current.Fields().getTagsPath(0), oldKeys, current.KeyType());
+				newPayload.GetByJsonPath(st.FieldsAt(pos).getTagsPath(0), newKeys, current.KeyType());
+				textChanged = oldKeys != newKeys;
+			}
+		}
+		std::unique_ptr<Index> prepared;
+		if (textChanged) {
+			const IndexDef indexDef{current.Name(), {}, current.Type(), current.Opts(), 0, current.IndexingConditionStr()};
+			prepared = Index::New(indexDef, PayloadType{st.GetPayloadType()}, FieldsSet{st.FieldsAt(pos)}, ns_.config_.cacheConfig,
+								  ns_.itemsCount());
+			prepared->SetIndexingCondition(std::move(*condition), current.IndexingConditionStr());
+			VariantArray result;
+			for (const auto& [rowId, pv] : newItems_) {
+				ConstPayload{st.GetPayloadType(), pv}.GetByJsonPath(prepared->Fields().getTagsPath(0), newKeys, prepared->KeyType());
+				bool clearCache{false};
+				prepared->Upsert(result, newKeys, rowId, verdicts[rowId.ToNumber()], clearCache);
+			}
+		} else {
+			prepared = current.PrepareIndexingConditionUpdate(verdicts);
+			prepared->SetFields(FieldsSet{st.FieldsAt(pos)});
+			prepared->UpdatePayloadType(PayloadType{st.GetPayloadType()});
+			prepared->SetIndexingCondition(std::move(*condition), current.IndexingConditionStr());
+			updatedConditions_.emplace_back(pos, sourcePos);
+		}
+		st.Replace(pos, std::move(prepared));
+	}
+}
+
+void TransactionDDL::commitIndexingConditions(TargetState& st) noexcept {
+	for (const auto& [pos, sourcePos] : updatedConditions_) {
+		st.created(pos).CommitIndexingConditionUpdate(*registry_.Indexes()[sourcePos]);
 	}
 }
 
@@ -353,8 +549,11 @@ void TransactionDDL::prepareItems(TargetState& st, const PayloadFieldsChange& ch
 		newValue.Set(0, krefs);
 
 		if (change.addedPos >= 0) {
+			Index& addedIndex = st.created(change.addedPos);
+			const ConstPayload cpNew{newPlType, plNew};
 			newItem.GetPayload().Get(change.addedPos, skrefsUps);
-			st.created(change.addedPos).Upsert(krefs, skrefsUps, rowId, needClearCache);
+			krefs.resize(0);
+			addedIndex.Upsert(krefs, skrefsUps, rowId, addedIndex.EvaluateCondition(cpNew), needClearCache);
 			newValue.Set(change.addedPos, krefs);
 		}
 
@@ -363,11 +562,15 @@ void TransactionDDL::prepareItems(TargetState& st, const PayloadFieldsChange& ch
 			if (skrefsUps.IsObjectValue()) [[unlikely]] {
 				throwUnexpectedObjectInIndex(st.At(added.pos).Name(), "sparse index");
 			}
-			st.created(added.pos).Upsert(krefs, skrefsUps, rowId, needClearCache);
+			krefs.resize(0);
+			st.created(added.pos).Upsert(krefs, skrefsUps, rowId, st.At(added.pos).EvaluateCondition(ConstPayload{newPlType, plNew}),
+										 needClearCache);
 		}
 
 		for (int pos = firstComposite; pos < totalIndexes; ++pos) {
-			std::ignore = st.created(pos).Upsert(Variant(plNew), rowId, needClearCache);
+			Index& compositeIndex = st.created(pos);
+			std::ignore = compositeIndex.Upsert(Variant(plNew), rowId, compositeIndex.EvaluateCondition(ConstPayload{newPlType, plNew}),
+												needClearCache);
 		}
 
 		newChecksum_ ^= itemChecksum(st, newPlType, plNew, rowId);
@@ -389,19 +592,24 @@ void TransactionDDL::fillAddedIndex(TargetState& st, const AddedIndex& added) {
 		bool needClearCache{false};
 		if (added.sparse) {
 			try {
-				ConstPayload{plType, ns_.items_[rowId]}.GetByJsonPath(added.jsonPath, st.GetTagsMatcher(), skrefs, index.KeyType());
+				const ConstPayload cp{plType, ns_.items_[rowId]};
+				cp.GetByJsonPath(added.jsonPath, st.GetTagsMatcher(), skrefs, index.KeyType());
 				if (skrefs.IsObjectValue()) [[unlikely]] {
 					throwUnexpectedObjectInIndex(index.Name(), "sparse index");
 				}
-				index.Upsert(krefs, skrefs, rowId, needClearCache);
+				krefs.resize(0);
+				index.Upsert(krefs, skrefs, rowId, index.EvaluateCondition(cp), needClearCache);
 			} catch (const std::exception& err) {
 				ns_.throwIndexUpsertErrorWithPKInfo(ConstPayload(plType, ns_.items_[rowId]), err);
 			}
+		} else if (IsComposite(index.Type())) {
+			std::ignore = index.Upsert(Variant(ns_.items_[rowId]), rowId, index.EvaluateCondition(ConstPayload{plType, ns_.items_[rowId]}),
+									   needClearCache);
 		} else {
-			// fillAddedIndex() is only reached for sparse or composite adds - a regular add always sets change.addedPos,
-			// which routes through prepareItems() instead. The sparse case is handled above, so this branch is composite
-			assertrx(IsComposite(index.Type()));
-			std::ignore = index.Upsert(Variant(ns_.items_[rowId]), rowId, needClearCache);
+			// A collation-only replacement preserves fields and payload references, as in IndexFastUpdate.
+			const ConstPayload pl{plType, ns_.items_[rowId]};
+			pl.Get(added.pos, skrefs);
+			index.Upsert(krefs, skrefs, rowId, index.EvaluateCondition(pl), needClearCache);
 		}
 	}
 }
@@ -429,11 +637,25 @@ void TransactionDDL::rewriteStorage() const {
 	ns_.storage_.Flush(StorageFlushOpts{});
 }
 
+void TransactionDDL::prepareCommit(TargetState& st) {
+	for (int pos = 1; pos < st.TotalSize(); ++pos) {
+		if (st.At(pos).HasIndexingCondition()) {
+			st.conditionalIndexes_.push_back(pos);
+		}
+	}
+	newIndexes_.reserve(st.TotalSize());
+	// commit() is noexcept: every container it grows has to be preallocated here. newIndexes_ takes at most
+	// st.TotalSize() indexes; replacedIndexes_ takes at most every index the source registry currently has (whatever
+	// commit() does not move into newIndexes_ and does not drop)
+	replacedIndexes_.reserve(registry_.Indexes().totalSize());
+}
+
 void TransactionDDL::commit(TargetState& st, int droppedSrcPos) noexcept {
 	auto& md = registry_.md_;
 	md.plType_ = std::move(st.plType_);
 	md.tagsMatcher_ = std::move(st.tm_);
 	registry_.indexes_.sparseIndexesCount_ = st.sparseIndexesCount_;
+	registry_.indexes_.conditionalIndexes_.swap(st.conditionalIndexes_);
 
 	auto& srcIndexes = registry_.indexes_;
 	for (auto& slot : st.slots_) {

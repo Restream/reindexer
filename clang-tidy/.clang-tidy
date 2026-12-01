@@ -2,13 +2,14 @@ Checks: 'clang-diagnostic-*,
          clang-analyzer-*,
          performance-*,
          bugprone-*,
+         modernize-use-emplace,
          rx-*,
          -bugprone-branch-clone,
          -bugprone-easily-swappable-parameters,
          -bugprone-macro-parentheses,
          -bugprone-signed-char-misuse,
+         -bugprone-signed-bitwise,
          -bugprone-reserved-identifier,
-         -bugprone-implicit-widening-of-multiplication-result,
          -bugprone-assignment-in-if-condition,
          -bugprone-parent-virtual-call,
          -bugprone-integer-division,
@@ -28,10 +29,13 @@ Checks: 'clang-diagnostic-*,
 # integer narrowing and float-to-float stay off (see CheckOptions below)
 # bugprone-std-namespace-modification - we have a lot of std::hash/operator>>. Consider fixing
 # bugprone-throwing-static-initialization - seems irrelevant
+# bugprone-signed-bitwise - intentional signed operations and integer promotions produce excessive noise
+# Keep h_vector out of modernize-use-emplace due to its emplace methods' limited exception safety.
 WarningsAsErrors: '*'
 HeaderFilterRegex: '.*/cpp_src/([^v]|v[^e]|ve[^n]|ven[^d]|vend[^o]|vendo[^r]).*$'
 FormatStyle:     none
 CheckOptions:
+    - { key: bugprone-implicit-widening-of-multiplication-result.IgnoreConstantIntExpr, value: 1 }
     - { key: performance-unnecessary-value-param.AllowedTypes, value: 'span;IdType;ReplicationStatsCollector;KeyValueType;reverse_iterator' }
     - { key: performance-move-const-arg.CheckTriviallyCopyableMove, value: 0 }
     - { key: bugprone-narrowing-conversions.WarnOnIntegerNarrowingConversion, value: 0 }

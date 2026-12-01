@@ -285,12 +285,19 @@ static void encodeFilter(const QueryArithmeticEntry& qentry, JsonBuilder& builde
 	builder.Put("cond"sv, get(kCondMap, CondType(qentry.Condition())));
 	{
 		auto expression = builder.Object("left_expression");
-		if (qentry.GetLeftKind() == QueryArithmeticEntry::LeftKind::Field) {
-			expression.Put("type"sv, get(kExpressionTypeMap, ExpressionTypeField));
-			expression.Put("value"sv, qentry.LeftField().FieldName());
-		} else {
-			expression.Put("type"sv, get(kExpressionTypeMap, ExpressionTypeExpression));
-			expression.Put("value"sv, qentry.LeftExpr().Dump());
+		switch (qentry.GetLeftKind()) {
+			case QueryArithmeticEntry::LeftKind::Field:
+				expression.Put("type"sv, get(kExpressionTypeMap, ExpressionTypeField));
+				expression.Put("value"sv, qentry.LeftField().FieldName());
+				break;
+			case QueryArithmeticEntry::LeftKind::Arithmetic:
+				expression.Put("type"sv, get(kExpressionTypeMap, ExpressionTypeExpression));
+				expression.Put("value"sv, qentry.LeftExpr().Dump());
+				break;
+			case QueryArithmeticEntry::LeftKind::Values:
+				expression.Put("type"sv, get(kExpressionTypeMap, ExpressionTypeValues));
+				putValues(expression, qentry.LeftValues());
+				break;
 		}
 	}
 	{
@@ -428,6 +435,27 @@ std::string toDsl(ConstQueryImpl query) {
 	return std::string(ser.Slice());
 }
 
+template <typename SubQueryEntryT>
+static void encodeSubqueryCondition(JsonBuilder& node, ConstQueryImpl parentQuery, const SubQueryEntryT& sqe, std::string_view expression) {
+	const bool subqueryOnTheLeft = sqe.GetSubqueryType() == SubQueryEntryT::SubQueryType::Left;
+	node.Put("cond"sv, get(kCondMap, CondType(sqe.Condition())));
+	const auto putExpression = [&](std::string_view side) {
+		auto expressionNode = node.Object(side);
+		expressionNode.Put("type"sv, "expression"sv);
+		expressionNode.Put("value"sv, expression);
+	};
+	if (!subqueryOnTheLeft) {
+		putExpression("left_expression"sv);
+	}
+	{
+		auto subquery = node.Object("subquery"sv);
+		toDsl(Impl(parentQuery.SubQueries()[sqe.QueryIndex()]), QueryScope::Subquery, subquery);
+	}
+	if (subqueryOnTheLeft) {
+		putExpression("right_expression"sv);
+	}
+}
+
 }  // namespace dsl
 
 void QueryEntries::toDsl(const_iterator it, const_iterator to, const Query& parentQuery, JsonBuilder& builder) {
@@ -439,27 +467,37 @@ void QueryEntries::toDsl(const_iterator it, const_iterator to, const Query& pare
 				  [](const AlwaysTrue&) { throw Error(errLogic, "Unexpected 'AlwaysTrue' query entry in DSL"); },
 				  [&node, parentQueryImpl](const SubQueryEntry& sqe) {
 					  node.Put("cond"sv, dsl::get(dsl::kCondMap, CondType(sqe.Condition())));
+					  if (sqe.GetSubqueryType() == SubQueryEntry::SubQueryType::Right) {
+						  auto expression = node.Object("left_expression"sv);
+						  expression.Put("type"sv, dsl::get(dsl::kExpressionTypeMap, ExpressionTypeValues));
+						  dsl::putValues(expression, sqe.Values());
+					  }
 					  {
 						  auto subquery = node.Object("subquery"sv);
 						  dsl::toDsl(Impl(parentQueryImpl.SubQueries()[sqe.QueryIndex()]), dsl::QueryScope::Subquery, subquery);
 					  }
-					  dsl::putValues(node, sqe.Values());
+					  if (sqe.GetSubqueryType() == SubQueryEntry::SubQueryType::Left) {
+						  dsl::putValues(node, sqe.Values());
+					  }
 				  },
 				  [&node, parentQueryImpl](const SubQueryFieldEntry& sqe) {
 					  node.Put("cond"sv, dsl::get(dsl::kCondMap, CondType(sqe.Condition())));
-					  dsl::encodeLeftExpression(ExpressionTypeField, sqe.FieldName(), node);
-					  auto subquery = node.Object("subquery"sv);
-					  dsl::toDsl(Impl(parentQueryImpl.SubQueries()[sqe.QueryIndex()]), dsl::QueryScope::Subquery, subquery);
+					  if (sqe.GetSubqueryType() == SubQueryFieldEntry::SubQueryType::Right) {
+						  dsl::encodeLeftExpression(ExpressionTypeField, sqe.FieldName(), node);
+					  }
+					  {
+						  auto subquery = node.Object("subquery"sv);
+						  dsl::toDsl(Impl(parentQueryImpl.SubQueries()[sqe.QueryIndex()]), dsl::QueryScope::Subquery, subquery);
+					  }
+					  if (sqe.GetSubqueryType() == SubQueryFieldEntry::SubQueryType::Left) {
+						  dsl::encodeRightExpression(ExpressionTypeField, sqe.FieldName(), node);
+					  }
 				  },
 				  [&node, parentQueryImpl](const SubQueryFunctionEntry& sqe) {
-					  node.Put("cond"sv, dsl::get(dsl::kCondMap, CondType(sqe.Condition())));
-					  auto fields = node.Array("fields");
-					  for (size_t i = 0; i < sqe.Fields(); ++i) {
-						  fields.Put(TagName::Empty(), sqe.FieldData(i).FieldName());
-					  }
-					  fields.End();
-					  auto subquery = node.Object("subquery"sv);
-					  dsl::toDsl(Impl(parentQueryImpl.SubQueries()[sqe.QueryIndex()]), dsl::QueryScope::Subquery, subquery);
+					  dsl::encodeSubqueryCondition(node, parentQueryImpl, sqe, sqe.Function().ToString());
+				  },
+				  [&node, parentQueryImpl](const SubQueryArithmeticEntry& sqe) {
+					  dsl::encodeSubqueryCondition(node, parentQueryImpl, sqe, sqe.Expression().Dump());
 				  },
 				  [&it, &node, &parentQuery](const QueryEntriesBracket& bracket) {
 					  auto arrNode = node.Array("filters"sv);

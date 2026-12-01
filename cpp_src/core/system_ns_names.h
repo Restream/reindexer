@@ -14,4 +14,11 @@ constexpr std::string_view kClusterConfigNamespace = "#clusterconfig";
 constexpr std::string_view kReplicationStatsNamespace = "#replicationstats";
 constexpr std::string_view kEmbeddersPseudoNamespace = "!embedders";
 
+constexpr std::string_view kConfigSourceMetaPrefix = "_CONFIG_SOURCE_";
+
+// Meta of the system namespaces, which is written by the core only
+constexpr bool isReservedSystemMetaKey(std::string_view nsName, std::string_view key) noexcept {
+	return nsName.starts_with('#') && key.starts_with(kConfigSourceMetaPrefix);
+}
+
 }  // namespace reindexer

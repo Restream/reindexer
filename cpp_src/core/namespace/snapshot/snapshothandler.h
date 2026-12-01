@@ -1,5 +1,6 @@
 #pragma once
 
+#include <span>
 #include "snapshot.h"
 #include "updates/updaterecord.h"
 
@@ -26,6 +27,7 @@ private:
 	void applyRecord(const SnapshotRecord& rec, const ChunkContext& ctx, UpdatesContainer& repl);
 	void applyShallowRecord(lsn_t lsn, WALRecType type, const PackedWALRecord& wrec, const ChunkContext& chCtx);
 	void applyRealRecord(lsn_t lsn, const SnapshotRecord& snRec, const ChunkContext& chCtx, UpdatesContainer& repl);
+	void applyRawIndexingConditions(std::span<const SnapshotRecord> records);
 
 	NamespaceImpl& ns_;
 	RdxContext dummyCtx_;

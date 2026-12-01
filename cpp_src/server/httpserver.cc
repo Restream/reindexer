@@ -1992,36 +1992,36 @@ template <typename Fn>
 int HTTPServer::msgpackStatus(http::Context& ctx, const http::HttpStatus& status, const Fn& additional) {
 	auto ser = makeRestrictedWrSerializer(ctx);
 	MsgPackBuilder msgpackBuilder(ser, ObjType::TypeObject, 3 + additional.FieldsCount());
-	msgpackBuilder.Put(kParamSuccess, status.code == http::StatusOK);
-	msgpackBuilder.Put(kParamResponseCode, status.code);
-	msgpackBuilder.Put(kParamDescription, status.what);
+	msgpackBuilder.Put(kParamSuccess, status.code() == http::StatusOK);
+	msgpackBuilder.Put(kParamResponseCode, status.code());
+	msgpackBuilder.Put(kParamDescription, status.whatStr());
 	additional(msgpackBuilder);
 	msgpackBuilder.End();
-	return ctx.MSGPACK(status.code, ser.DetachChunk());
+	return ctx.MSGPACK(status.code(), ser.DetachChunk());
 }
 
 template <typename Fn>
 int HTTPServer::jsonStatus(http::Context& ctx, const http::HttpStatus& status, const Fn& additional) {
 	auto ser = makeRestrictedWrSerializer(ctx);
 	JsonBuilder builder(ser);
-	builder.Put(kParamSuccess, status.code == http::StatusOK);
-	builder.Put(kParamResponseCode, int(status.code));
-	builder.Put(kParamDescription, status.what);
+	builder.Put(kParamSuccess, status.code() == http::StatusOK);
+	builder.Put(kParamResponseCode, int(status.code()));
+	builder.Put(kParamDescription, status.whatStr());
 	additional(builder);
 	builder.End();
-	return ctx.JSON(status.code, ser.DetachChunk());
+	return ctx.JSON(status.code(), ser.DetachChunk());
 }
 
 template <typename Fn>
 int HTTPServer::protobufStatus(http::Context& ctx, const http::HttpStatus& status, const Fn& additional) {
 	auto ser = makeRestrictedWrSerializer(ctx);
 	ProtobufBuilder builder(ser);
-	builder.Put(kProtoErrorResultsFields.at(kParamSuccess), status.code == http::StatusOK);
-	builder.Put(kProtoErrorResultsFields.at(kParamResponseCode), int(status.code));
-	builder.Put(kProtoErrorResultsFields.at(kParamDescription), status.what);
+	builder.Put(kProtoErrorResultsFields.at(kParamSuccess), status.code() == http::StatusOK);
+	builder.Put(kProtoErrorResultsFields.at(kParamResponseCode), int(status.code()));
+	builder.Put(kProtoErrorResultsFields.at(kParamDescription), status.whatStr());
 	additional(builder);
 	builder.End();
-	return ctx.Protobuf(status.code, ser.DetachChunk());
+	return ctx.Protobuf(status.code(), ser.DetachChunk());
 }
 
 unsigned HTTPServer::prepareLimit(std::string_view limitParam, int limitDefault) {
@@ -2225,7 +2225,7 @@ int HTTPServer::CheckAuth(http::Context& ctx) {
 	}
 
 	std::unique_ptr<HTTPClientData> clientData(new HTTPClientData);
-	clientData->auth = auth;
+	clientData->auth = std::move(auth);
 	ctx.clientData = std::move(clientData);
 	return 0;
 }

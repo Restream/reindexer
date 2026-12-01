@@ -1,7 +1,9 @@
 #include "itemcomparator.h"
-#include "core/namespace/namespaceimpl.h"
+#include "core/nsselecter/joins/items_processor.h"
 #include "core/nsselecter/joins/iterators.h"
-#include "nsselecter.h"
+#include "core/payload/payloadiface.h"
+#include "selectctx.h"
+#include "tools/float_comparison.h"
 
 namespace {
 
@@ -61,7 +63,7 @@ bool ItemComparator::operator()(const ItemRef& lhs, const ItemRef& rhs) const {
 								   throw Error(errQueryExec, "Found more than 1 value joined from ns {}", joinItemsProcessor.RightNsName());
 							   }
 							   joinedNsRes.fieldsCmpRes =
-								   ConstPayload{joinItemsProcessor.RightNs()->payloadType(), ljfIt[0].Value()}
+								   ConstPayload{*jNs.payloadType, ljfIt[0].Value()}
 									   .Compare<WithString::No, NotComparable::Throw, kDefaultNullsHandling>(
 										   rjfIt[0].Value(), jNs.fields, joinedNsRes.firstDifferentFieldIdx, jNs.collateOpts);
 						   }
@@ -93,9 +95,9 @@ public:
 		if (fieldIdx != SetByJsonPath && !comparator_.fields_.contains(fieldIdx)) {
 			comparator_.fields_.push_back(fieldIdx);
 			auto& rawDataRef = comparator_.rawData_.emplace_back();
-			if (auto rawData = comparator_.ns_.indexes()[fieldIdx]->ColumnData(); rawData) {
+			if (auto rawData = comparator_.columnData(fieldIdx); rawData) {
 				rawDataRef.ptr = rawData;
-				rawDataRef.type = comparator_.ns_.payloadType().Field(fieldIdx).Type();
+				rawDataRef.type = comparator_.payloadType_.Field(fieldIdx).Type();
 			}
 		}
 	}
@@ -119,9 +121,9 @@ public:
 		if (fieldIdx != SetByJsonPath && !comparator_.fields_.contains(fieldIdx)) {
 			comparator_.fields_.push_front(fieldIdx);
 			auto rawDataIt = comparator_.rawData_.insert(comparator_.rawData_.cbegin(), SortingContext::RawDataParams());
-			if (auto rawData = comparator_.ns_.indexes()[fieldIdx]->ColumnData(); rawData) {
+			if (auto rawData = comparator_.columnData(fieldIdx); rawData) {
 				rawDataIt->ptr = rawData;
-				rawDataIt->type = comparator_.ns_.payloadType().Field(fieldIdx).Type();
+				rawDataIt->type = comparator_.payloadType_.Field(fieldIdx).Type();
 			}
 		}
 	}
@@ -151,16 +153,17 @@ void ItemComparator::bindOne(const SortingContext::Entry& sortingEntry, Inserter
 						   assertrx_dbg(&ctx_.joinItemsProcessors[e.nsIdx] == jns.joinItemsProcessor);
 					   }
 					   assertrx_dbg(!std::holds_alternative<joins::PreSelect::Values>(jns.joinItemsProcessor->PreSelectResults().payload));
-					   const auto& ns = *jns.joinItemsProcessor->RightNs();
+					   const auto metadata = jns.joinItemsProcessor->RightNsMetadata();
+					   jns.payloadType = &metadata.GetPayloadType();
 					   const int fieldIdx = e.index;
-					   if (fieldIdx == IndexValueType::SetByJsonPath || ns.indexes()[fieldIdx]->Opts().IsSparse()) {
+					   if (fieldIdx == IndexValueType::SetByJsonPath || metadata.IsSparseIndex(fieldIdx)) {
 						   TagsPath tagsPath;
 						   if (fieldIdx != IndexValueType::SetByJsonPath) {
-							   const FieldsSet& fs = ns.indexes()[fieldIdx]->Fields();
+							   const FieldsSet& fs = metadata.GetIndexFields(fieldIdx);
 							   assertrx_throw(fs.getTagsPathsLength() > 0);
 							   tagsPath = fs.getTagsPath(0);
 						   } else {
-							   tagsPath = ns.tagsMatcher().path2tag(e.field);
+							   tagsPath = metadata.GetTagsPath(e.field);
 						   }
 						   if (jns.fields.contains(tagsPath)) [[unlikely]] {
 							   throw Error(errQueryExec, errMsgSameFieldOrdering, e.data.expression);
@@ -168,12 +171,11 @@ void ItemComparator::bindOne(const SortingContext::Entry& sortingEntry, Inserter
 						   insert.fields(jns, std::move(tagsPath));
 						   insert.joined(e.nsIdx, e.data.desc);
 						   insert.collateOpts(
-							   jns, (fieldIdx == IndexValueType::SetByJsonPath) ? nullptr : &ns.indexes()[fieldIdx]->Opts().collateOpts_);
+							   jns, (fieldIdx == IndexValueType::SetByJsonPath) ? nullptr : &metadata.GetIndexCollateOpts(fieldIdx));
 					   } else {
-						   const auto& idx = *ns.indexes()[fieldIdx];
-						   if (fieldIdx >= ns.indexes().firstCompositePos()) {
+						   if (fieldIdx >= metadata.GetCompositeIndexesRange().begin) {
 							   unsigned jsonPathsIndex = 0;
-							   const auto& fields = idx.Fields();
+							   const auto& fields = metadata.GetIndexFields(fieldIdx);
 							   for (unsigned i = 0, s = fields.size(); i < s; ++i) {
 								   const auto f = fields[i];
 								   if (f != IndexValueType::SetByJsonPath) {
@@ -182,14 +184,14 @@ void ItemComparator::bindOne(const SortingContext::Entry& sortingEntry, Inserter
 									   }
 									   insert.fields(jns, f);
 								   } else {
-									   TagsPath tagsPath = jns.fields.getTagsPath(jsonPathsIndex++);
+									   TagsPath tagsPath = fields.getTagsPath(jsonPathsIndex++);
 									   if (jns.fields.contains(tagsPath)) [[unlikely]] {
 										   throw Error(errQueryExec, errMsgSameFieldOrdering, e.data.expression);
 									   }
 									   insert.fields(jns, std::move(tagsPath));
 								   }
 								   insert.joined(e.nsIdx, e.data.desc);
-								   insert.collateOpts(jns, &idx.Opts().collateOpts_);
+								   insert.collateOpts(jns, &metadata.GetIndexCollateOpts(fieldIdx));
 							   }
 						   } else {
 							   if (jns.fields.contains(fieldIdx)) [[unlikely]] {
@@ -197,20 +199,21 @@ void ItemComparator::bindOne(const SortingContext::Entry& sortingEntry, Inserter
 							   }
 							   insert.fields(jns, fieldIdx);
 							   insert.joined(e.nsIdx, e.data.desc);
-							   insert.collateOpts(jns, &idx.Opts().collateOpts_);
+							   insert.collateOpts(jns, &metadata.GetIndexCollateOpts(fieldIdx));
 						   }
 					   }
 				   },
 				   [&](const SortingContext::FieldEntry& e) {
+					   const auto& metadata = data_.metadata;
 					   const int fieldIdx = e.data.index;
-					   if (fieldIdx == IndexValueType::SetByJsonPath || ns_.indexes()[fieldIdx]->Opts().IsSparse()) {
+					   if (fieldIdx == IndexValueType::SetByJsonPath || metadata.IsSparseIndex(fieldIdx)) {
 						   TagsPath tagsPath;
 						   if (fieldIdx != IndexValueType::SetByJsonPath) {
-							   const FieldsSet& fs = ns_.indexes()[fieldIdx]->Fields();
+							   const FieldsSet& fs = metadata.GetIndexFields(fieldIdx);
 							   assertrx_throw(fs.getTagsPathsLength() > 0);
 							   tagsPath = fs.getTagsPath(0);
 						   } else {
-							   tagsPath = ns_.tagsMatcher().path2tag(e.data.expression);
+							   tagsPath = metadata.GetTagsPath(e.data.expression);
 						   }
 						   if (fields_.contains(tagsPath)) [[unlikely]] {
 							   throw Error(errQueryExec, errMsgSameFieldOrdering, e.data.expression);
@@ -219,8 +222,8 @@ void ItemComparator::bindOne(const SortingContext::Entry& sortingEntry, Inserter
 						   insert.index(e.data.desc);
 						   insert.collateOpts(e.opts);
 					   } else {
-						   if (fieldIdx >= ns_.indexes().firstCompositePos()) {
-							   const auto& fields = ns_.indexes()[fieldIdx]->Fields();
+						   if (fieldIdx >= metadata.GetCompositeIndexesRange().begin) {
+							   const auto& fields = metadata.GetIndexFields(fieldIdx);
 							   unsigned jsonPathsIndex = 0;
 							   for (unsigned i = 0, s = fields.size(); i < s; ++i) {
 								   const auto field(fields[i]);
@@ -231,7 +234,7 @@ void ItemComparator::bindOne(const SortingContext::Entry& sortingEntry, Inserter
 									   insert.fields(field);
 								   } else {
 									   // For fulltext composites only
-									   assertrx_dbg(IsFullText(ns_.indexes()[fieldIdx]->Type()));
+									   assertrx_dbg(metadata.IsFulltextIndex(fieldIdx));
 									   TagsPath tagsPath = fields.getTagsPath(jsonPathsIndex++);
 									   if (fields_.contains(tagsPath)) [[unlikely]] {
 										   throw Error(errQueryExec, errMsgSameFieldOrdering, e.data.expression);
@@ -325,9 +328,9 @@ ComparationResult ItemComparator::compareFields(IdType lId, IdType rId, size_t& 
 			cmpRes =
 				values.first.template Compare<NotComparable::Throw, kDefaultNullsHandling>(values.second, opts ? *opts : CollateOpts());
 		} else {
-			cmpRes = ConstPayload(ns_.payloadType(), ns_.items_[lId])
+			cmpRes = ConstPayload(payloadType_, data_.items[lId.ToNumber()])
 						 .CompareField<WithString::No, NotComparable::Throw, kDefaultNullsHandling>(
-							 ns_.items_[rId], field, fields_, tagPathIdx, opts ? *opts : CollateOpts());
+							 data_.items[rId.ToNumber()], field, fields_, tagPathIdx, opts ? *opts : CollateOpts());
 		}
 		if (cmpRes != ComparationResult::Eq) {
 			firstDifferentFieldIdx = i;

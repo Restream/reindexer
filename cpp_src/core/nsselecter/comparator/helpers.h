@@ -6,6 +6,24 @@
 
 namespace reindexer::comparators {
 
+inline bool CompareFieldTypes(KeyValueType lType, KeyValueType rType) noexcept {
+	if (lType.IsSame(rType)) {
+		return true;
+	}
+	return lType.EvaluateOneOf(
+		[&](concepts::OneOf<KeyValueType::Int, KeyValueType::Int64, KeyValueType::Double, KeyValueType::Float> auto) noexcept {
+			return rType.EvaluateOneOf(
+				[](concepts::OneOf<KeyValueType::Int, KeyValueType::Int64, KeyValueType::Double, KeyValueType::Float> auto) noexcept {
+					return true;
+				},
+				[](concepts::OneOf<KeyValueType::Bool, KeyValueType::String, KeyValueType::Null, KeyValueType::Undefined,
+								   KeyValueType::Composite, KeyValueType::Tuple, KeyValueType::Uuid,
+								   KeyValueType::FloatVector> auto) noexcept { return false; });
+		},
+		[](concepts::OneOf<KeyValueType::Bool, KeyValueType::String, KeyValueType::Null, KeyValueType::Undefined, KeyValueType::Composite,
+						   KeyValueType::Tuple, KeyValueType::Uuid, KeyValueType::FloatVector> auto) noexcept { return false; });
+}
+
 template <typename T>
 struct [[nodiscard]] DataTypeImpl {
 	using type = T;

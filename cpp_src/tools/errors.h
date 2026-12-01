@@ -199,9 +199,16 @@ public:
 		return what_ ? *what_ : noerr;
 	}
 	std::string whatStr() && noexcept {
-		if (what_) {
+		if (!what_) {
+			return {};
+		}
+		// Copies of an Error share the text, so only the last of them may take it.
+		if (what_.unique()) {
 			return std::move(*what_);
-		} else {
+		}
+		try {
+			return *what_;
+		} catch (...) {
 			return {};
 		}
 	}

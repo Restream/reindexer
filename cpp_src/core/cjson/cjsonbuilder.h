@@ -14,6 +14,7 @@ public:
 	CJsonBuilder(WrSerializer& ser, ObjType objType = ObjType::TypeObject, const TagsMatcher* tm = nullptr)
 		: CJsonBuilder{ser, objType, tm, TagName::Empty()} {}
 	CJsonBuilder(WrSerializer&, ObjType, const TagsMatcher*, concepts::TagNameOrIndex auto);
+	// NOLINTNEXTLINE(bugprone-unsafe-to-allow-exceptions) tryAppendEnd suppresses exceptions during stack unwinding.
 	~CJsonBuilder() noexcept(false) { serialize_helpers::tryAppendEnd(*this); }
 	CJsonBuilder(const CJsonBuilder&) = delete;
 	CJsonBuilder(CJsonBuilder&& other) noexcept

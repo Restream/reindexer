@@ -76,7 +76,7 @@ protected:
 			ASSERT_TRUE(item.Status().ok()) << item.Status().what();
 			// clang-format off
 			err = item.FromJSON("{"
-								"\"id\": " + std::to_string(from + i * 5) + "," ""
+								"\"id\": " + std::to_string(from + size_t(i) * 5) + "," ""
 								"\"int\": " + std::to_string(rand()) + ","
 								"\"string\": \"" + randStringAlph(15) + "\""
 								"}");
@@ -91,7 +91,7 @@ protected:
 			ASSERT_TRUE(item.Status().ok()) << item.Status().what();
 			// clang-format off
 			err = item.FromJSON("{"
-								"\"id\": " + std::to_string(from + i * 7) + "," ""
+								"\"id\": " + std::to_string(from + size_t(i) * 7) + "," ""
 								"\"int\": " + std::to_string(rand()) + ","
 								"\"string\": \"" + randStringAlph(15) + "\""
 								"}");
@@ -108,7 +108,7 @@ protected:
 			ASSERT_TRUE(item.Status().ok()) << item.Status().what();
 			// clang-format off
 			err = item.FromJSON("{"
-								"\"id\": " + std::to_string(from + i * 2) + "," ""
+								"\"id\": " + std::to_string(from + size_t(i) * 2) + "," ""
 								"\"int\": " + std::to_string(rand()) + ","
 								"\"string\": \"" + randStringAlph(15) + "\""
 								"}");

@@ -7,6 +7,7 @@
 #include "core/nsselecter/joins/items_processor.h"
 #include "core/query/queryentry.h"
 #include "estl/h_vector.h"
+#include "query_field_resolver.h"
 #include "selectctx_traits.h"
 
 namespace reindexer {
@@ -95,8 +96,6 @@ public:
 		return std::move(*ftPreselect_);
 	}
 	bool IsFtPreselected() const noexcept { return ftPreselect_ && !ftEntry_; }
-	static void SetQueryField(QueryField&, const NamespaceImpl&);
-	static void VerifyOnStatementField(const QueryField&, const NamespaceImpl&, StrictMode strictMode);
 	bool IsSecondForcedSortStage() const noexcept {
 		return hasForcedSortOptimizationEntry_ && (evaluationStage_ == EvaluationStage::Second);
 	}
@@ -109,7 +108,6 @@ private:
 
 	void substituteTrivialArithmeticExpressions();
 	void substituteTrivialArithmeticExpressions(size_t from, size_t to);
-	static void setQueryIndex(QueryField&, int idxNo, const NamespaceImpl&);
 	SortingEntries detectOptimalSortOrder() const;
 	bool forcedStage() const noexcept {
 		return desc_ ? (evaluationStage_ == EvaluationStage::Second) : (evaluationStage_ == EvaluationStage::First);
@@ -181,6 +179,7 @@ private:
 	size_t briefDump(size_t from, size_t to, std::span<JS> joinItemsProcessors, WrSerializer& ser) const;
 
 	NamespaceImpl& ns_;
+	QueryFieldResolver fieldResolver_;
 	const int nsid_;
 	ConstQueryImpl query_;
 	StrictMode strictMode_;

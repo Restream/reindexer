@@ -324,7 +324,7 @@ TEST(SyncCoroRx, RxClientNThread) {
 	std::vector<std::thread> threads;
 	threads.reserve(kThreads);
 	for (size_t i = 0; i < kThreads; i++) {
-		threads.emplace_back(std::thread(insertThreadFun));
+		threads.emplace_back(insertThreadFun);
 	}
 	for (auto& th : threads) {
 		th.join();
@@ -628,7 +628,14 @@ TEST(SyncCoroRx, QrInvalidation) {
 	const std::string kExpectedErrorText2 = "Request for invalid connection (probably this connection was broken and invalidated)";
 	const unsigned kDataCount = 500;
 	const unsigned kFetchCnt = 100;
-	client::ReindexerConfig cfg(kFetchCnt);
+	client::ReindexerConfig cfg{.FetchAmount = kFetchCnt,
+								.ReconnectAttempts = 0,
+								.NetTimeout = std::chrono::milliseconds(0),
+								.EnableCompression = false,
+								.RequestDedicatedThread = false,
+								.AppName = "CPP-client",
+								.SyncRxCoroCount = 10,
+								.ReplToken = {}};
 
 	ServerControl server;
 	server.InitServer(ServerControlConfig(0, kSyncCoroRxTestDefaultRpcPort, kSyncCoroRxTestDefaultHttpPort, kTestDbPath, "db"));
@@ -688,7 +695,14 @@ TEST(SyncCoroRx, QRWithMultipleIterationLoops) {
 	const std::string kNsName = "ns_test";
 	constexpr unsigned kFetchCount = 50;
 	constexpr unsigned kNsSize = kFetchCount * 3;
-	client::ReindexerConfig cfg(kFetchCount);
+	client::ReindexerConfig cfg{.FetchAmount = kFetchCount,
+								.ReconnectAttempts = 0,
+								.NetTimeout = std::chrono::milliseconds(0),
+								.EnableCompression = false,
+								.RequestDedicatedThread = false,
+								.AppName = "CPP-client",
+								.SyncRxCoroCount = 10,
+								.ReplToken = {}};
 
 	ServerControl server;
 	server.InitServer(ServerControlConfig(0, kSyncCoroRxTestDefaultRpcPort, kSyncCoroRxTestDefaultHttpPort, kTestDbPath, "db"));

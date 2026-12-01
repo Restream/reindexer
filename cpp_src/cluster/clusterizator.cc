@@ -24,6 +24,7 @@ void ClusterManager::Configure(ReplicationConfigData replConfig) {
 
 void ClusterManager::Configure(ClusterConfigData clusterConfig) {
 	unique_lock lck(mtx_);
+	sharedSyncState_.Configure(clusterConfig);
 	if (!enabled_.load(std::memory_order_acquire)) {
 		return;
 	}
@@ -36,6 +37,11 @@ void ClusterManager::Configure(AsyncReplConfigData asyncConfig) {
 		return;
 	}
 	asyncReplicator_.Configure(std::move(asyncConfig));
+}
+
+RolesSyncResult ClusterManager::SynchronizeReplicationRoles() {
+	lock_guard lck{mtx_};
+	return asyncReplicator_.SynchronizeReplicationRoles();
 }
 
 bool ClusterManager::IsExpectingAsyncReplStartup() const noexcept {
@@ -125,10 +131,9 @@ Error ClusterManager::Replicate(UpdatesContainer&& recs, const std::function<voi
 	}
 
 	std::pair<Error, bool> res;
-	if (ctx.GetOriginLSN().isEmpty()) {
+	if (isReplicatedToCluster(ctx)) {
 		res = updatesQueue_.Push(std::move(recs), beforeWaitF, ctx);
 	} else {
-		// Update can't be replicated to cluster from another node, so may only be replicated to async replicas
 		res = updatesQueue_.PushAsync(std::move(recs));
 	}
 
@@ -147,10 +152,9 @@ Error ClusterManager::ReplicateAsync(UpdatesContainer&& recs, const RdxContext& 
 	}
 
 	std::pair<Error, bool> res;
-	if (ctx.GetOriginLSN().isEmpty()) {
+	if (isReplicatedToCluster(ctx)) {
 		res = updatesQueue_.PushNowait(std::move(recs));
 	} else {
-		// Update can't be replicated to cluster from another node, so may only be replicated to async replicas
 		res = updatesQueue_.PushAsync(std::move(recs));
 	}
 
@@ -163,7 +167,9 @@ Error ClusterManager::ReplicateAsync(UpdatesContainer&& recs, const RdxContext& 
 
 ReplicationStats ClusterManager::GetAsyncReplicationStats() const { return asyncReplicator_.GetReplicationStats(); }
 
-ReplicationStats ClusterManager::GetClusterReplicationStats() const { return clusterReplicator_.GetReplicationStats(); }
+ReplicationStats ClusterManager::GetClusterReplicationStats(std::optional<int64_t> thisNodeSourceId) const {
+	return clusterReplicator_.GetReplicationStats(thisNodeSourceId);
+}
 
 void ClusterManager::SetAsyncReplicatonLogLevel(LogLevel level) noexcept {
 	asyncReplicator_.SetLogLevel(level);
@@ -181,6 +187,10 @@ void ClusterManager::updateManagerLogLevel() noexcept {
 
 bool ClusterManager::replicationIsNotRequired(const UpdatesContainer& recs) noexcept {
 	return recs.empty() || isSystemNamespaceNameFast(recs[0].NsName());
+}
+
+bool ClusterManager::isReplicatedToCluster(const RdxContext& ctx) noexcept {
+	return ctx.GetOriginLSN().isEmpty() || ctx.IsClusterTargetReplication();
 }
 
 void ClusterManager::validateConfig() const {

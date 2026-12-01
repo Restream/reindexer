@@ -21,6 +21,7 @@ public:
 	void Configure(ReplicationConfigData replConfig);
 	void Configure(ClusterConfigData clusterConfig);
 	void Configure(AsyncReplConfigData asyncConfig);
+	RolesSyncResult SynchronizeReplicationRoles();
 	bool IsExpectingAsyncReplStartup() const noexcept;
 	bool IsExpectingClusterStartup() const noexcept;
 	Error StartClusterRepl() noexcept;
@@ -56,8 +57,16 @@ public:
 	bool IsInitialSyncDone() const override final {
 		return !enabled_.load(std::memory_order_acquire) || sharedSyncState_.IsInitialSyncDone();
 	}
+	bool IsClusterNamespace(std::string_view nsName) const override final {
+		return enabled_.load(std::memory_order_acquire) && sharedSyncState_.IsClusterNamespace(nsName);
+	}
+	std::optional<SharedSyncState::RejectedAsyncReplConfig> GetRejectedAsyncReplConfig() const noexcept {
+		return sharedSyncState_.GetRejectedAsyncReplConfig();
+	}
+	void ResetRejectedAsyncReplConfig() noexcept { sharedSyncState_.ResetRejectedAsyncReplConfig(); }
+	bool IsRaftCluster() const noexcept { return sharedSyncState_.IsRaftCluster(); }
 	ReplicationStats GetAsyncReplicationStats() const;
-	ReplicationStats GetClusterReplicationStats() const;
+	ReplicationStats GetClusterReplicationStats(std::optional<int64_t> thisNodeSourceId = std::nullopt) const;
 	void SetAsyncReplicatonLogLevel(LogLevel level) noexcept;
 	void SetClusterReplicatonLogLevel(LogLevel level) noexcept;
 
@@ -65,6 +74,9 @@ private:
 	constexpr std::string_view logModuleName() noexcept { return std::string_view("clusterizator"); }
 
 	static bool replicationIsNotRequired(const UpdatesContainer& recs) noexcept;
+	// Local updates and the primary cluster's updates are replicated to the RAFT cluster. Updates from this node's RAFT or async leader
+	// are replicated further to the async replicas only
+	static bool isReplicatedToCluster(const RdxContext& ctx) noexcept;
 	void validateConfig() const;
 	void updateManagerLogLevel() noexcept;
 
@@ -73,7 +85,6 @@ private:
 	SharedSyncState sharedSyncState_;
 	ClusterDataReplicator clusterReplicator_;
 	AsyncDataReplicator asyncReplicator_;
-	net::ev::async terminateAsync_;
 	std::atomic<bool> enabled_ = {false};
 	Logger log_;
 	std::shared_ptr<NamespacesSyncScheduler> nssSyncScheduler_;

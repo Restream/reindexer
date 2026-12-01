@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cerrno>
 #include <cstring>
 
 #include <faiss/impl/FaissAssert.h>
@@ -20,8 +21,7 @@ namespace faiss {
  * IO functions
  ***********************************************************************/
 
-idx_t IOReader::ReadPKEncodedData(uint8_t* /*destBuf*/)
-{
+idx_t IOReader::ReadPKEncodedData(uint8_t* /*destBuf*/) {
     FAISS_THROW_MSG("IOReader does not support PK-encoded data");
 }
 
@@ -29,8 +29,7 @@ int IOReader::filedescriptor() {
     FAISS_THROW_MSG("IOReader does not support memory mapping");
 }
 
-void IOWriter::AppendPKByID(idx_t)
-{
+void IOWriter::AppendPKByID(idx_t) {
     FAISS_THROW_MSG("IOWriter does not support external PKs");
 }
 

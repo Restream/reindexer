@@ -141,7 +141,8 @@ public:
 	/// If Item is in *Unsafe Mode*, then Item will not store slice, but just keep pointer to data in slice,
 	/// application *MUST* hold slice until end of life of Item
 	/// @param slice - data slice with Json.
-	/// @param endp - pointer to end of parsed part of slice
+	/// @param endp - pointer to end of parsed part of slice; if non-null, trailing data is allowed.
+	/// If endp is null, only whitespace and NUL bytes may follow the JSON object.
 	/// @param pkOnly - if TRUE, that mean a JSON string will be parse only primary key fields
 	Error FromJSON(std::string_view slice, char** endp = nullptr, bool pkOnly = false) & noexcept;
 
@@ -270,7 +271,6 @@ private:
 	IdType id_ = IdType::NotSet();
 	int shardId_ = ShardingKeyType::ProxyOff;
 	friend class NamespaceImpl;
-	friend class ItemModifier;
 
 	friend class Transaction;
 	friend class LocalTransaction;

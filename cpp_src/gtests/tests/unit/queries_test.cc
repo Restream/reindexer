@@ -1,7 +1,10 @@
 #include <gmock/gmock.h>
 #include "core/query/query_impl.h"
 
+#include <functional>
+#include <limits>
 #include <optional>
+#include <set>
 #include <thread>
 #include <tuple>
 
@@ -11,6 +14,7 @@
 #include "core/function/precomputed_values.h"
 #include "core/query/expression/arithmetic_expression.h"
 #include "core/query/functions_optimizations.h"
+#include "core/query/queryconditions_evaluator.h"
 #include "core/schema.h"
 #include "csv2jsonconverter.h"
 #include "queries_api.h"
@@ -43,6 +47,146 @@ TEST(QueryImplWrapper, EqualityAndNestedWalk) {
 	size_t visited = 0;
 	Impl(std::as_const(nested)).WalkNested(true, true, true, [&visited](ConstQueryImpl) noexcept { ++visited; });
 	EXPECT_EQ(visited, 3);
+}
+
+TEST_F(ReindexerApi, PayloadConditionsMatchWhere) {
+	using namespace reindexer;
+	const std::string ns = "payload_conditions";
+	rt.OpenNamespace(ns);
+	rt.AddIndex(ns, IndexDef{"id", {"id"}, "hash", "int", IndexOpts{}.PK()});
+	for (const auto json : {
+			 R"({"id":1})",
+			 R"({"id":2,"x":null,"y":null})",
+			 R"({"id":3,"x":[],"y":[]})",
+			 R"({"id":4,"x":{},"y":{}})",
+			 R"({"id":5,"x":{"value":1},"y":{"value":1}})",
+			 R"({"id":6,"x":[null],"y":[null]})",
+			 R"({"id":7,"x":[null,1],"y":[1]})",
+			 R"({"id":8,"x":2,"y":"2"})",
+			 R"({"id":9,"x":"10","y":2})",
+			 R"({"id":10,"x":2,"y":2.0})",
+			 R"({"id":11,"x":"abc","y":"abc"})",
+			 R"({"id":12,"x":true,"y":1})",
+			 R"({"id":13,"x":[0,2,4],"y":[2,2]})",
+			 R"({"id":14,"x":["abc",2],"y":[2,"abc"]})",
+			 R"({"id":15,"x":["2","02"],"y":[1,2]})",
+			 R"({"id":16,"x":["2"],"y":[1]})",
+			 R"({"id":17,"x":["02"],"y":[2]})",
+		 }) {
+		rt.UpsertJSON(ns, json);
+	}
+
+	std::vector<Query> queries;
+	for (const auto cond : {CondAny, CondEmpty}) {
+		queries.emplace_back(Query(ns).Where("x", cond, VariantArray{}));
+	}
+	for (const auto cond : {CondEq, CondLt, CondLe, CondGt, CondGe, CondSet, CondAllSet}) {
+		queries.emplace_back(Query(ns).Where("x", cond, 2));
+		queries.emplace_back(Query(ns).WhereBetweenFields("x", cond, "y"));
+	}
+	queries.emplace_back(Query(ns).Where("x", CondRange, {1, 3}));
+	queries.emplace_back(Query(ns).Where("x", CondAllSet, {2, 2}));
+	queries.emplace_back(Query(ns).Where("x", CondAllSet, {"2", "02"}));
+	queries.emplace_back(Query(ns).Where("x", CondAllSet, {"02", "2"}));
+	queries.emplace_back(Query(ns).Where("x", CondAllSet, {"02", "2", "2.0", "002"}));
+	queries.emplace_back(Query::FromSQL("SELECT * FROM " + ns + " WHERE x ALLSET (true,1,'true','01')"));
+	queries.emplace_back(Query(ns)
+							 .OpenBracket()
+							 .Where("x", CondAllSet, {"2", "02"})
+							 .Or()
+							 .Where("y", CondAllSet, {1, 2})
+							 .CloseBracket()
+							 .Not()
+							 .Where("x", CondAllSet, {"missing", "value"}));
+	queries.emplace_back(Query(ns).Where("x", CondAllSet, VariantArray{}));
+	queries.emplace_back(Query(ns).Where("x", CondLike, "a%"));
+	queries.emplace_back(Query(ns)
+							 .OpenBracket()
+							 .Where("x", CondEq, 2)
+							 .Or()
+							 .Where("x", CondEmpty, VariantArray{})
+							 .CloseBracket()
+							 .Not()
+							 .Where("x", CondEq, 10));
+
+	const auto all = rt.Select(Query(ns));
+	const auto pt = all.GetPayloadType(0);
+	const auto tm = all.GetTagsMatcher(0);
+	for (const auto& query : queries) {
+		SCOPED_TRACE(query.GetSQL());
+		QueryEntries entries{Impl(query).Entries()};
+		const auto bind = [&tm](QueryField& field) { field.SetField(FieldsSet{tm.path2tag(field.FieldName())}); };
+		for (size_t i = 0; i < entries.Size(); ++i) {
+			if (entries.Is<QueryEntry>(i)) {
+				bind(entries.Get<QueryEntry>(i).FieldData());
+			} else if (entries.Is<BetweenFieldsQueryEntry>(i)) {
+				auto& entry = entries.Get<BetweenFieldsQueryEntry>(i);
+				bind(entry.LeftFieldData());
+				bind(entry.RightFieldData());
+			}
+		}
+		std::set<int> expected;
+		for (auto it : rt.Select(query)) {
+			expected.insert(it.GetItem()["id"].As<int>());
+		}
+		const auto evaluator = QueryConditionsEvaluator::PrepareForEvaluation(entries, pt);
+		std::set<int> actual;
+		for (auto it : all) {
+			const auto itemRef = it.GetItemRef();
+			if (evaluator.Evaluate(entries, ConstPayload{pt, itemRef.Value()})) {
+				actual.insert(it.GetItem()["id"].As<int>());
+			}
+		}
+		EXPECT_EQ(actual, expected);
+	}
+
+	EXPECT_THROW(std::ignore = QueryEntries::CheckIfSatisfyCondition(VariantArray{Variant{"abc"}}, CondEq, VariantArray{Variant{1}}),
+				 Error);
+	EXPECT_FALSE(QueryEntries::CheckIfSatisfyCondition(VariantArray{Variant{1}}, CondAllSet, VariantArray{}));
+}
+
+TEST_F(ReindexerApi, PreparedConditionEvaluatorPreservesStateOnCopyAndMove) {
+	using namespace reindexer;
+	const std::string ns = "copied_condition_evaluator";
+	rt.OpenNamespace(ns);
+	rt.AddIndex(ns, IndexDef{"id", {"id"}, "hash", "int", IndexOpts{}.PK()});
+	rt.AddIndex(ns, IndexDef{"labels", {"labels"}, "hash", "string", IndexOpts{}.Array().SetCollateMode(CollateASCII)});
+	rt.AddIndex(ns, IndexDef{"tag", {"tag"}, "hash", "string", IndexOpts{}.SetCollateMode(CollateASCII)});
+	for (const auto json : {R"({"id":1,"labels":["ALPHA","BETA"],"tag":"YES"})", R"({"id":2,"labels":["ALPHA"],"tag":"YES"})",
+							R"({"id":3,"labels":["ALPHA","BETA"],"tag":"NO"})"}) {
+		rt.UpsertJSON(ns, json);
+	}
+	const auto all = rt.Select(Query(ns));
+	const auto pt = all.GetPayloadType(0);
+	QueryEntries copiedEntries;
+	std::optional<QueryConditionsEvaluator> copiedEvaluator;
+	{
+		const auto query = Query(ns).Where("labels", CondAllSet, {"alpha", "beta"}).Where("tag", CondEq, "yes");
+		QueryEntries entries{Impl(query).Entries()};
+		for (size_t i = 0; i < entries.Size(); ++i) {
+			auto& entry = entries.Get<QueryEntry>(i);
+			const auto field = pt.FieldByName(entry.FieldName());
+			entry.SetIndexData(field, entry.FieldName(), FieldsSet{field}, KeyValueType::String{}, KeyValueType::String{}, {});
+		}
+		std::vector<CollateOpts> collations(entries.Size(), CollateOpts{CollateASCII});
+		const auto evaluator = QueryConditionsEvaluator::PrepareForEvaluation(entries, pt, collations);
+		for (auto& collate : collations) {
+			collate.mode = CollateNone;
+		}
+		copiedEntries = QueryEntries{entries};
+		copiedEvaluator = evaluator;
+	}
+	const auto entries = std::move(copiedEntries);
+	ASSERT_TRUE(copiedEvaluator.has_value());
+	const auto evaluator = std::move(*copiedEvaluator);
+	std::set<int> actual;
+	for (auto it : all) {
+		const auto itemRef = it.GetItemRef();
+		if (evaluator.Evaluate(entries, ConstPayload{pt, itemRef.Value()})) {
+			actual.insert(it.GetItem()["id"].As<int>());
+		}
+	}
+	EXPECT_EQ(actual, (std::set<int>{1}));
 }
 
 TEST_F(QueriesApi, QueriesStandardTestSet) {
@@ -244,7 +388,7 @@ TEST_F(QueriesApi, TransactionStress) {
 	constexpr size_t kThreads = 4;
 	pool.reserve(kThreads);
 	for (size_t i = 0; i < kThreads; i++) {
-		pool.push_back(std::thread([this, i, &current_size, stepSize]() {
+		pool.emplace_back([this, i, &current_size, stepSize]() {
 			size_t start_pos = i * stepSize;
 			if (i % 2 == 0) {
 				uint32_t steps = 10;
@@ -258,7 +402,7 @@ TEST_F(QueriesApi, TransactionStress) {
 				current_size += oldsize;
 				FillDefaultNamespaceTransaction(current_size, start_pos + oldsize, 10);
 			}
-		}));
+		});
 	}
 
 	for (auto& tr : pool) {
@@ -268,6 +412,7 @@ TEST_F(QueriesApi, TransactionStress) {
 
 TEST_F(QueriesApi, SqlParseGenerate) {
 	using namespace std::string_literals;
+	using reindexer::expressions::ArithmeticExpression;
 	enum [[nodiscard]] Direction { PARSE = 1, GEN = 2, BOTH = PARSE | GEN };
 	struct {
 		std::string sql;
@@ -277,7 +422,444 @@ TEST_F(QueriesApi, SqlParseGenerate) {
 		{"SELECT * FROM test_namespace WHERE index = 5", Query{"test_namespace"}.Where("index", CondEq, 5)},
 		{"SELECT * FROM test_namespace WHERE index LIKE 'str'", Query{"test_namespace"}.Where("index", CondLike, "str")},
 		{"SELECT * FROM test_namespace WHERE index <= field", Query{"test_namespace"}.WhereBetweenFields("index", CondLe, "field")},
-		{"SELECT * FROM test_namespace WHERE index+field = 5", Error{errParseSQL, "Expected condition operator, but found '+' in query"}},
+		{"SELECT * FROM test_namespace WHERE index+field = 5",
+		 Query{"test_namespace"}.Where(ArithmeticExpression("index+field"), CondEq, {5})},
+		{"SELECT * FROM ns WHERE a+b > 5", Query{"ns"}.Where(ArithmeticExpression("a+b"), CondGt, {5})},
+		{"SELECT * FROM ns WHERE a > b*2", Query{"ns"}.Where("a", CondGt, ArithmeticExpression("b*2"))},
+		{"SELECT * FROM ns WHERE a+1 = b-1", Query{"ns"}.Where(ArithmeticExpression("a+1"), CondEq, ArithmeticExpression("b-1"))},
+		{"SELECT * FROM ns WHERE a*2 < b", Query{"ns"}.Where(ArithmeticExpression("a*2"), CondLt, "b"s)},
+		{"SELECT * FROM ns WHERE 5 < a+b", Query{"ns"}.Where(ArithmeticExpression("a+b"), CondGt, {5}), PARSE},
+		{"SELECT * FROM ns WHERE 2*3 >= a", Query{"ns"}.Where(ArithmeticExpression("2*3"), CondGe, "a"s), PARSE},
+		{"SELECT * FROM ns WHERE -a > 0", Query{"ns"}.Where(ArithmeticExpression("-a"), CondGt, VariantArray{Variant{0}})},
+		{"SELECT * FROM ns WHERE -(a+b) > 0", Query{"ns"}.Where(ArithmeticExpression("-(a+b)"), CondGt, VariantArray{Variant{0}})},
+		{"SELECT * FROM ns WHERE (a+b)*2 > 5", Query{"ns"}.Where(ArithmeticExpression("(a+b)*2"), CondGt, {5})},
+		{"SELECT * FROM ns WHERE a = (b+1)*2", Query{"ns"}.Where("a", CondEq, ArithmeticExpression("(b+1)*2"))},
+		{"SELECT * FROM ns WHERE a + b   <=  c / 2 AND x = 1",
+		 Query{"ns"}.Where(ArithmeticExpression("a + b"), CondLe, ArithmeticExpression("c / 2")).Where("x", CondEq, 1), PARSE},
+		{"SELECT * FROM ns WHERE a+b IN (1, 2, 3)", Query{"ns"}.Where(ArithmeticExpression("a+b"), CondSet, VariantArray::Create(1, 2, 3))},
+		{"SELECT * FROM ns WHERE a+b RANGE (1, 5)", Query{"ns"}.Where(ArithmeticExpression("a+b"), CondRange, VariantArray::Create(1, 5))},
+		{"SELECT * FROM ns WHERE a-b <> 3", Query{"ns"}.Not().Where(ArithmeticExpression("a-b"), CondEq, {3}), PARSE},
+		{"SELECT * FROM ns WHERE ((a+b) > 1 OR c = 2)",
+		 Query{"ns"}.OpenBracket().Where(ArithmeticExpression("(a+b)"), CondGt, {1}).Or().Where("c", CondEq, 2).CloseBracket(), PARSE},
+		{"SELECT * FROM ns WHERE (a+b > 1 OR c = 2)",
+		 Query{"ns"}.OpenBracket().Where(ArithmeticExpression("a+b"), CondGt, {1}).Or().Where("c", CondEq, 2).CloseBracket()},
+		{"SELECT * FROM ns WHERE (((a+b) > 1) AND ((c = 2)))",
+		 Query{"ns"}
+			 .OpenBracket()
+			 .OpenBracket()
+			 .Where(ArithmeticExpression("(a+b)"), CondGt, {1})
+			 .CloseBracket()
+			 .OpenBracket()
+			 .OpenBracket()
+			 .Where("c", CondEq, 2)
+			 .CloseBracket()
+			 .CloseBracket()
+			 .CloseBracket(),
+		 PARSE},
+		{"SELECT * FROM ns WHERE ((c = 2) OR ((a+b)) > 1 AND ((d+1)*2 < 5)) AND ((e = 3))",
+		 Query{"ns"}
+			 .OpenBracket()
+			 .OpenBracket()
+			 .Where("c", CondEq, 2)
+			 .CloseBracket()
+			 .Or()
+			 .Where(ArithmeticExpression("((a+b))"), CondGt, {1})
+			 .OpenBracket()
+			 .Where(ArithmeticExpression("(d+1)*2"), CondLt, {5})
+			 .CloseBracket()
+			 .CloseBracket()
+			 .OpenBracket()
+			 .OpenBracket()
+			 .Where("e", CondEq, 3)
+			 .CloseBracket()
+			 .CloseBracket(),
+		 PARSE},
+		{"SELECT * FROM ns WHERE ((NOT (a+b) > 1) AND (NOT (c = 2)))",
+		 Query{"ns"}
+			 .OpenBracket()
+			 .OpenBracket()
+			 .Not()
+			 .Where(ArithmeticExpression("(a+b)"), CondGt, {1})
+			 .CloseBracket()
+			 .OpenBracket()
+			 .Not()
+			 .OpenBracket()
+			 .Where("c", CondEq, 2)
+			 .CloseBracket()
+			 .CloseBracket()
+			 .CloseBracket(),
+		 PARSE},
+		{"SELECT * FROM ns WHERE NOT (a+b) = 3", Query{"ns"}.Not().Where(ArithmeticExpression("(a+b)"), CondEq, {3}), PARSE},
+		{"SELECT * FROM ns WHERE NOT a+b = 3", Query{"ns"}.Not().Where(ArithmeticExpression("a+b"), CondEq, {3})},
+		{"SELECT * FROM ns WHERE x = 1 AND NOT (a+b) = 3 OR y = 2",
+		 Query{"ns"}.Where("x", CondEq, 1).Not().Where(ArithmeticExpression("(a+b)"), CondEq, {3}).Or().Where("y", CondEq, 2), PARSE},
+		{"SELECT * FROM ns WHERE (a) = 5", Query{"ns"}.Where("a", CondEq, 5), PARSE},
+		{"SELECT * FROM ns WHERE (a) IS NULL", Query{"ns"}.Where("a", CondEmpty, VariantArray{}), PARSE},
+		{"SELECT * FROM ns WHERE now()-ts > 60", Query{"ns"}.Where(ArithmeticExpression("now() - ts"), CondGt, {60})},
+		{"SELECT * FROM ns WHERE now() > 60", Query{"ns"}.Where(ArithmeticExpression("now()"), CondGt, {60})},
+		{"SELECT * FROM ns WHERE now(msec) > 60", Query{"ns"}.Where(ArithmeticExpression("now(msec)"), CondGt, {60})},
+		{"SELECT * FROM ns WHERE 60 < now()", Query{"ns"}.Where(ArithmeticExpression("now()"), CondGt, {60}), PARSE},
+		{"SELECT * FROM ns WHERE now() > id", Query{"ns"}.Where(ArithmeticExpression("now()"), CondGt, "id"s)},
+		{"SELECT * FROM ns WHERE (now()) --аов\n > id", Query{"ns"}.Where(ArithmeticExpression("(now())"), CondGt, "id"s), PARSE},
+		{"SELECT * FROM ns WHERE id -- field\n = 1", Query{"ns"}.Where("id", CondEq, 1), PARSE},
+		{"SELECT * FROM ns WHERE a+b -- tail\n > 1", Query{"ns"}.Where(ArithmeticExpression("a+b"), CondGt, {1}), PARSE},
+		{"SELECT * FROM ns WHERE ts < now(msec) - 1000", Query{"ns"}.Where("ts", CondLt, ArithmeticExpression("now(msec)-1000")), PARSE},
+		{"SELECT * FROM ns WHERE flat_array_len(arr)+1 = 3", Query{"ns"}.Where(ArithmeticExpression("flat_array_len(arr)+1"), CondEq, {3})},
+		{"SELECT * FROM ns WHERE flat_array_len(arr) > a+1",
+		 Query{"ns"}.Where(ArithmeticExpression("flat_array_len(arr)"), CondGt, ArithmeticExpression("a+1"))},
+		{"SELECT * FROM ns WHERE x > 2*3", Query{"ns"}.Where("x", CondGt, ArithmeticExpression("2*3")), PARSE},
+		{"SELECT * FROM ns WHERE x = (10-4)/4", Query{"ns"}.Where("x", CondEq, ArithmeticExpression("(10-4)/4")), PARSE},
+		{"SELECT * FROM ns WHERE x = -5", Query{"ns"}.Where("x", CondEq, -5)},
+		{"SELECT * FROM ns WHERE x = (-5)", Query{"ns"}.Where("x", CondEq, -5), PARSE},
+		{"SELECT * FROM ns WHERE x = -(5)", Query{"ns"}.Where("x", CondEq, -5), PARSE},
+		{"SELECT * FROM ns WHERE x = -(1.5)", Query{"ns"}.Where("x", CondEq, -1.5), PARSE},
+		{"SELECT * FROM ns WHERE x = -(-5)", Query{"ns"}.Where("x", CondEq, ArithmeticExpression("-(-5)")), PARSE},
+		{"SELECT * FROM ns WHERE x IN (-(5), +2)", Query{"ns"}.Where("x", CondSet, {-5, 2}), PARSE},
+		{"SELECT * FROM ns WHERE id = +1", Query{"ns"}.Where("id", CondEq, 1), PARSE},
+		{"SELECT * FROM ns WHERE id = +1.5", Query{"ns"}.Where("id", CondEq, 1.5), PARSE},
+		{"SELECT * FROM ns WHERE id = +1e2", Query{"ns"}.Where("id", CondEq, 100.0), PARSE},
+		{"SELECT * FROM ns WHERE id = +.5", Query{"ns"}.Where("id", CondEq, 0.5), PARSE},
+		{"SELECT * FROM ns WHERE id = -.5", Query{"ns"}.Where("id", CondEq, -0.5), PARSE},
+		{"SELECT * FROM ns WHERE id = +9223372036854775807", Query{"ns"}.Where("id", CondEq, std::numeric_limits<int64_t>::max()), PARSE},
+		{"SELECT * FROM ns WHERE id IN (+1, +.5)", Query{"ns"}.Where("id", CondSet, VariantArray::Create(1, 0.5)), PARSE},
+		{"SELECT * FROM ns WHERE +1 = id", Query{"ns"}.Where("id", CondEq, 1), PARSE},
+		{"SELECT * FROM ns WHERE id = 1 + +1", Query{"ns"}.Where("id", CondEq, ArithmeticExpression("1 + +1")), PARSE},
+		{"SELECT * FROM ns WHERE +a > 0", Query{"ns"}.Where("a", CondGt, 0), PARSE},
+		{"SELECT * FROM ns WHERE id = +(a+1)", Query{"ns"}.Where("id", CondEq, ArithmeticExpression("+(a+1)")), PARSE},
+		{"SELECT * FROM ns WHERE id = 1 -- note\n + 1", Query{"ns"}.Where("id", CondEq, ArithmeticExpression("1 + 1")), PARSE},
+		{"SELECT * FROM ns WHERE a -- note\n + b > 1", Query{"ns"}.Where(ArithmeticExpression("a + b"), CondGt, {1}), PARSE},
+		{"SELECT * FROM ns WHERE id = (a -- note\n + 1) * 2", Query{"ns"}.Where("id", CondEq, ArithmeticExpression("(a + 1) * 2")), PARSE},
+		{"SELECT * FROM ns WHERE empty = 1", Query{"ns"}.Where("empty", CondEq, 1)},
+		{"SELECT * FROM ns WHERE empty IS NULL", Query{"ns"}.Where("empty", CondEmpty, VariantArray{}), PARSE},
+		{"SELECT * FROM ns WHERE x = empty", Query{"ns"}.WhereBetweenFields("x", CondEq, "empty")},
+		{"SELECT * FROM ns WHERE x < EMPTY", Query{"ns"}.WhereBetweenFields("x", CondLt, "EMPTY")},
+		{"SELECT * FROM ns WHERE x LIKE empty", Query{"ns"}.WhereBetweenFields("x", CondLike, "empty")},
+		{"SELECT * FROM ns WHERE x IN (empty)", Query{"ns"}.WhereBetweenFields("x", CondSet, "empty"), PARSE},
+		{"SELECT * FROM ns WHERE x = empty+1", Query{"ns"}.Where("x", CondEq, ArithmeticExpression("empty + 1"))},
+		{"SELECT * FROM ns WHERE 1 = empty", Query{"ns"}.Where("empty", CondEq, 1), PARSE},
+		{"SELECT * FROM ns WHERE x IS EMPTY", Query{"ns"}.Where("x", CondEmpty, VariantArray{}), PARSE},
+		{"SELECT * FROM ns WHERE x IS NOT EMPTY", Query{"ns"}.Where("x", CondAny, VariantArray{}), PARSE},
+		{"SELECT * FROM ns WHERE (SELECT id FROM ns2) = empty", Query{"ns"}.Where("empty", CondEq, Query{"ns2"}.Select("id")), PARSE},
+		{"SELECT * FROM ns WHERE (SELECT id FROM ns2) = not", Query{"ns"}.Where("not", CondEq, Query{"ns2"}.Select("id")), PARSE},
+		{"SELECT * FROM ns WHERE (SELECT id FROM ns2) = not NULL",
+		 Error{errParseSQL, "Expected parameter, but found 'not' in query, line: 1 column: 46 49"}},
+		{"SELECT * FROM ns WHERE x = not", Query{"ns"}.WhereBetweenFields("x", CondEq, "not"), PARSE},
+		{"SELECT * FROM ns WHERE x IN not", Query{"ns"}.WhereBetweenFields("x", CondSet, "not"), PARSE},
+		{"SELECT * FROM ns WHERE x+1 = not", Query{"ns"}.Where(ArithmeticExpression("x+1"), CondEq, "not"), PARSE},
+		{"SELECT * FROM ns WHERE x = not AND y = 1", Query{"ns"}.WhereBetweenFields("x", CondEq, "not").Where("y", CondEq, 1), PARSE},
+		{"SELECT * FROM ns WHERE x = not EMPTY", Error{errParseSQL, "Expected parameter, but found 'not' in query, line: 1 column: 27 30"}},
+		{"SELECT * FROM ns WHERE and = or", Query{"ns"}.WhereBetweenFields("and", CondEq, "or"), PARSE},
+		{"SELECT * FROM ns WHERE or = and", Query{"ns"}.WhereBetweenFields("or", CondEq, "and"), PARSE},
+		{"SELECT * FROM ns WHERE x = y", Query{"ns"}.WhereBetweenFields("x", CondEq, "y")},
+		{"SELECT * FROM ns WHERE \"id+date\" = (1,2)", Query{"ns"}.Where("id+date", CondEq, {1, 2}), PARSE},
+		{"SELECT * FROM ns WHERE id+date = 5", Query{"ns"}.Where(ArithmeticExpression("id+date"), CondEq, {5})},
+		{"SELECT * FROM ns ORDER BY 'id+date'", Query{"ns"}.Sort("id+date", SortOrder::Asc)},
+		{"SELECT * FROM ns WHERE a+b > 5 ORDER BY 'id+date' LIMIT 10",
+		 Query{"ns"}.Where(ArithmeticExpression("a+b"), CondGt, {5}).Sort("id+date", SortOrder::Asc).Limit(10), PARSE},
+		{"SELECT * FROM ns WHERE id IN (SELECT id FROM ns2 WHERE a+b > 5)",
+		 Query{"ns"}.Where("id", CondSet, Query{"ns2"}.Select("id").Where(ArithmeticExpression("a+b"), CondGt, {5}))},
+		{"SELECT * FROM ns WHERE a+b LIKE 'x'",
+		 Error{errParseSQL, "Condition LIKE is not supported by arithmetic expressions in WHERE, line: 1 column: 27 31"}},
+		{"SELECT * FROM ns WHERE a+b IS NULL",
+		 Error{errParseSQL, "Condition IS NULL/IS NOT NULL is not supported by arithmetic expressions in WHERE, line: 1 column: 27 29"}},
+		{"SELECT * FROM ns WHERE a+b = (SELECT id FROM ns2)",
+		 Query{"ns"}.Where(ArithmeticExpression("a+b"), CondEq, Query{"ns2"}.Select("id"))},
+		{"SELECT * FROM ns WHERE (SELECT id FROM ns2) = id+1",
+		 Query{"ns"}.Where(Query{"ns2"}.Select("id"), CondEq, ArithmeticExpression("id+1"))},
+		{"SELECT * FROM ns WHERE id+1 > (SELECT id FROM ns2 WHERE a > 1)",
+		 Query{"ns"}.Where(ArithmeticExpression("id+1"), CondGt, Query{"ns2"}.Select("id").Where("a", CondGt, 1))},
+		{"SELECT * FROM ns WHERE (SELECT id FROM name) < age*2",
+		 Query{"ns"}.Where(Query{"name"}.Select("id"), CondLt, ArithmeticExpression("age*2"))},
+		{"SELECT * FROM ns WHERE 2*3 > (SELECT id FROM ns2)",
+		 Query{"ns"}.Where(ArithmeticExpression("2*3"), CondGt, Query{"ns2"}.Select("id"))},
+		{"SELECT * FROM ns WHERE (SELECT id FROM ns2) < 2*3",
+		 Query{"ns"}.Where(Query{"ns2"}.Select("id"), CondLt, ArithmeticExpression("2*3"))},
+		{"SELECT * FROM ns WHERE 5 >= (SELECT id FROM ns2)", Query{"ns"}.Where(Query{"ns2"}.Select("id"), CondLe, 5), PARSE},
+		{"SELECT * FROM ns WHERE -5 < (SELECT id FROM ns2)", Query{"ns"}.Where(Query{"ns2"}.Select("id"), CondGt, -5), PARSE},
+		{"SELECT * FROM ns WHERE (SELECT id FROM ns2) ALLSET 2*3",
+		 Query{"ns"}.Where(Query{"ns2"}.Select("id"), CondAllSet, ArithmeticExpression("2*3"))},
+		{"SELECT * FROM ns WHERE (SELECT id FROM ns2) RANGE 2*3",
+		 Error{errParseSQL,
+			   "Condition RANGE with a subquery on the left side requires two values on the right side, line: 1 column: 44 49"}},
+		{"SELECT * FROM ns WHERE 2*3 ALLSET (SELECT id FROM ns2)",
+		 Query{"ns"}.Where(ArithmeticExpression("2*3"), CondAllSet, Query{"ns2"}.Select("id"))},
+		{"SELECT * FROM ns WHERE 5 ALLSET (SELECT id FROM ns2)",
+		 Query{"ns"}.Where(ArithmeticExpression("5"), CondAllSet, Query{"ns2"}.Select("id"))},
+		{"SELECT * FROM ns WHERE -5 RANGE (SELECT id FROM ns2)",
+		 Query{"ns"}.Where(ArithmeticExpression("-5"), CondRange, Query{"ns2"}.Select("id"))},
+		{"SELECT * FROM ns WHERE (1, 7) ALLSET (SELECT id FROM ns2)",
+		 Query{"ns"}.Where(VariantArray::Create(1, 7), CondAllSet, Query{"ns2"}.Select("id"))},
+		{"SELECT * FROM ns WHERE (1, 7) RANGE (SELECT id FROM ns2)",
+		 Query{"ns"}.Where(VariantArray::Create(1, 7), CondRange, Query{"ns2"}.Select("id"))},
+		{"SELECT * FROM ns WHERE (1, 7) = (SELECT id FROM ns2)", Query{"ns"}.Where(Query{"ns2"}.Select("id"), CondEq, {1, 7}), PARSE},
+		{"SELECT * FROM ns WHERE (1, 7) > (SELECT id FROM ns2)",
+		 Error{errParseSQL, "Condition CondGt must have exact 1 argument, but 2 arguments were provided, line: 1 column: 23 31"}},
+		{"SELECT * FROM ns WHERE now()-60 RANGE (SELECT id FROM ns2)",
+		 Query{"ns"}.Where(ArithmeticExpression("now()-60"), CondRange, Query{"ns2"}.Select("id"))},
+		{"SELECT * FROM ns WHERE 'abc' ALLSET (SELECT id FROM ns2)",
+		 Query{"ns"}.Where(VariantArray{Variant{"abc"}}, CondAllSet, Query{"ns2"}.Select("id"))},
+		{"SELECT * FROM ns WHERE (SELECT id FROM ns2) = (now())",
+		 Query{"ns"}.Where(Query{"ns2"}.Select("id"), CondEq, reindexer::functions::Now()), PARSE},
+		{"SELECT * FROM ns WHERE flat_array_len(arr) = (SELECT id FROM ns2)",
+		 Query{"ns"}.Where(reindexer::functions::FlatArrayLen("arr"), CondEq, Query{"ns2"}.Select("id"))},
+		{"SELECT * FROM ns WHERE (SELECT id FROM ns2) = now(sec)",
+		 Query{"ns"}.Where(Query{"ns2"}.Select("id"), CondEq, reindexer::functions::Now())},
+		{"SELECT * FROM ns WHERE (SELECT id FROM ns2) < now('msec')",
+		 Query{"ns"}.Where(Query{"ns2"}.Select("id"), CondLt, reindexer::functions::Now("msec")), PARSE},
+		{"SELECT * FROM ns WHERE (SELECT id FROM ns2) < now('msec')-60",
+		 Query{"ns"}.Where(Query{"ns2"}.Select("id"), CondLt, ArithmeticExpression("now('msec')-60"))},
+		{"SELECT * FROM ns WHERE (SELECT id FROM ns2) < now(\"msec\")",
+		 Error{errParseSQL, "Unexpected argument type in expression function (expression: 'now(\"msec\")'), line: 1 column: 46 57"}},
+		{"SELECT * FROM ns WHERE (SELECT id FROM ns2) < now(\"msec\")-60",
+		 Error{errParseSQL, "Unexpected argument type in expression function (expression: 'now(\"msec\")-60'), line: 1 column: 46 60"}},
+		{"SELECT * FROM ns WHERE now(\"msec\") > (SELECT id FROM ns2)",
+		 Error{errParseSQL, "Unexpected argument type in expression function (expression: 'now(\"msec\")'), line: 1 column: 23 34"}},
+		{"SELECT * FROM ns WHERE id < now(\"msec\")",
+		 Error{errParseSQL, "Unexpected argument type in expression function (expression: 'now(\"msec\")'), line: 1 column: 28 39"}},
+		{"SELECT * FROM ns WHERE now() > (SELECT id FROM ns2)",
+		 Query{"ns"}.Where(Query{"ns2"}.Select("id"), CondLt, reindexer::functions::Now()), PARSE},
+		{"SELECT * FROM ns WHERE now()-0 > (SELECT id FROM ns2)",
+		 Query{"ns"}.Where(ArithmeticExpression("now()-0"), CondGt, Query{"ns2"}.Select("id"))},
+		{"SELECT * FROM ns WHERE (SELECT id FROM ns2) = flat_array_len(arr)",
+		 Query{"ns"}.Where(reindexer::functions::FlatArrayLen("arr"), CondEq, Query{"ns2"}.Select("id")), PARSE},
+		{"SELECT * FROM ns WHERE (\"select\"*name) > field/2",
+		 Query{"ns"}.Where(ArithmeticExpression("(\"select\"*name)"), CondGt, ArithmeticExpression("field/2")), PARSE},
+		{"SELECT * FROM ns WHERE id+(SELECT id FROM ns2) > 1",
+		 Error{errParseSQL, "Subqueries are not supported by arithmetic expressions in WHERE, line: 1 column: 26 27"}},
+		{"SELECT * FROM ns WHERE \"select\" = 'abc'", Query{"ns"}.Where("select", CondEq, "abc"), PARSE},
+		{"SELECT * FROM ns WHERE \"now\" = 'abc'", Query{"ns"}.Where("now", CondEq, "abc"), PARSE},
+		{"SELECT * FROM ns WHERE \"select\" > id+1", Query{"ns"}.Where("select", CondGt, ArithmeticExpression("id+1")), PARSE},
+		{"SELECT * FROM ns WHERE select = 'abc'", Query{"ns"}.Where("select", CondEq, "abc"), PARSE},
+		{R"(SELECT * FROM ns WHERE "select" = 'abc')", Query{"ns"}.Where("select", CondEq, "abc")},
+		{"SELECT * FROM ns WHERE now = 'abc'", Query{"ns"}.Where("now", CondEq, "abc")},
+		{"SELECT * FROM ns WHERE serial+1 > now*2",
+		 Query{"ns"}.Where(ArithmeticExpression("serial+1"), CondGt, ArithmeticExpression("now*2"))},
+		{"SELECT * FROM ns WHERE Select = 1", Query{"ns"}.Where("Select", CondEq, 1), PARSE},
+		{"SELECT * FROM ns WHERE x = select", Query{"ns"}.WhereBetweenFields("x", CondEq, "select"), PARSE},
+		{R"(SELECT * FROM ns WHERE x = "Select")", Query{"ns"}.WhereBetweenFields("x", CondEq, "Select")},
+		{R"(SELECT * FROM ns WHERE id = ("select"))", Query{"ns"}.WhereBetweenFields("id", CondEq, "select"), PARSE},
+		{R"(SELECT * FROM ns WHERE id IN ("select"))", Query{"ns"}.WhereBetweenFields("id", CondSet, "select"), PARSE},
+		{"SELECT * FROM ns WHERE name IN ('select', 'from')", Query{"ns"}.Where("name", CondSet, {"select", "from"}), PARSE},
+		{"SELECT * FROM ns WHERE id IN ('select')", Query{"ns"}.Where("id", CondSet, VariantArray{Variant{"select"}}), PARSE},
+		{R"(SELECT * FROM ns WHERE (1, 2) = ("select"))", Query{"ns"}.Where("select", CondEq, VariantArray::Create(1, 2)), PARSE},
+		{R"(SELECT * FROM ns WHERE (1, 2) IN ("select"))", Query{"ns"}.Where("select", CondSet, VariantArray::Create(1, 2)), PARSE},
+		{"SELECT * FROM ns WHERE (1, 2) IN ('select')",
+		 Query::FromJSON(
+			 R"j({"namespace":"ns","filters":[{"cond":"SET","left_expression":{"type":"values","value":[1,2]},"right_expression":{"type":"values","value":"select"}}]})j")},
+		{"SELECT * FROM ns WHERE (SELECT id FROM ns2) = select+1",
+		 Error{errParseSQL, "Keyword 'select' must be double-quoted when used as a field name, line: 1 column: 46 52"}},
+		{"SELECT * FROM ns WHERE (select*name) > 1",
+		 Error{errParseSQL, "Expected 'FROM', but found 'name' in query, line: 1 column: 31 35"}},
+		{"SELECT * FROM ns WHERE order+1 > (SELECT id FROM ns2)",
+		 Query{"ns"}.Where(ArithmeticExpression("order+1"), CondGt, Query{"ns2"}.Select("id"))},
+		{"SELECT * FROM ns WHERE (SELECT id FROM ns2) = left+1",
+		 Query{"ns"}.Where(Query{"ns2"}.Select("id"), CondEq, ArithmeticExpression("left+1"))},
+		{"SELECT * FROM ns WHERE select+1 > 5",
+		 Error{errParseSQL, "Keyword 'select' must be double-quoted when used as a field name, line: 1 column: 23 29"}},
+		{"SELECT * FROM ns WHERE id+select > 1",
+		 Error{errParseSQL, "Keyword 'select' must be double-quoted when used as a field name, line: 1 column: 26 32"}},
+		{"SELECT * FROM ns WHERE flat_array_len(select) > 1", Query{"ns"}.Where(reindexer::functions::FlatArrayLen("select"), CondGt, 1),
+		 PARSE},
+		{R"(SELECT * FROM ns WHERE flat_array_len("select") > 1)",
+		 Query{"ns"}.Where(reindexer::functions::FlatArrayLen("select"), CondGt, 1)},
+		{"SELECT * FROM ns WHERE flat_array_len(select)+1 > 1",
+		 Query{"ns"}.Where(ArithmeticExpression("flat_array_len(select)+1"), CondGt, {1}), PARSE},
+		{R"(SELECT * FROM ns WHERE flat_array_len("select")+1 > 1)",
+		 Query{"ns"}.Where(ArithmeticExpression("flat_array_len(select)+1"), CondGt, {1})},
+		{"SELECT * FROM ns WHERE (SELECT id FROM ns2) LIKE id+1",
+		 Error{errParseSQL, "Condition LIKE is not supported by arithmetic expressions in WHERE, line: 1 column: 44 53"}},
+		{"SELECT * FROM ns WHERE (SELECT id FROM ns2) RANGE id+1",
+		 Error{errParseSQL,
+			   "Condition RANGE with a subquery on the left side requires two values on the right side, line: 1 column: 44 49"}},
+		{"SELECT * FROM ns WHERE (SELECT id FROM ns2) ALLSET age",
+		 Query{"ns"}.Where(Query{"ns2"}.Select("id"), CondAllSet, ArithmeticExpression("age"))},
+		{"SELECT * FROM ns WHERE id+1 > (SELECT * FROM ns2)",
+		 Error{errParseSQL,
+			   "Subquery should contain exactly one of aggregation, select field filter or total request, line: 1 column: 23 29"}},
+		{"SELECT * FROM ns WHERE (SELECT * FROM ns2) > id+1",
+		 Error{errParseSQL,
+			   "Subquery should contain exactly one of aggregation, select field filter or total request, line: 1 column: 43 49"}},
+		{"SELECT * FROM ns WHERE x > not*2",
+		 Error{errParseSQL, "Keyword 'not' must be double-quoted when used as a field name, line: 1 column: 27 30"}},
+		{"SELECT * FROM ns WHERE id+equal_position > 1",
+		 Error{errParseSQL, "Keyword 'equal_position' must be double-quoted when used as a field name, line: 1 column: 26 40"}},
+		{"SELECT * FROM ns WHERE (SELECT id FROM ns2) = 1+not",
+		 Error{errParseSQL, "Keyword 'not' must be double-quoted when used as a field name, line: 1 column: 48 51"}},
+		{"SELECT * FROM ns WHERE \"not\"+1 > 5", Query{"ns"}.Where(ArithmeticExpression("\"not\"+1"), CondGt, {5})},
+		{"SELECT * FROM ns WHERE flat_array_len(not)+1 > 1", Query{"ns"}.Where(ArithmeticExpression("flat_array_len(not)+1"), CondGt, {1}),
+		 PARSE},
+		{R"(SELECT * FROM ns WHERE flat_array_len("not")+1 > 1)",
+		 Query{"ns"}.Where(ArithmeticExpression("flat_array_len(not)+1"), CondGt, {1})},
+		{"SELECT * FROM ns WHERE (SELECT id FROM ns2) IS id+1",
+		 Error{errParseSQL, "Condition IS NULL/IS NOT NULL is not supported by arithmetic expressions in WHERE, line: 1 column: 44 46"}},
+		{"SELECT * FROM ns WHERE a+ > 5",
+		 Error{errParseSQL, "Unexpected token in expression: 'end of expression' (expression: 'a+'), line: 1 column: 23 25"}},
+		{"SELECT * FROM ns WHERE 2*3 = 6", Query{"ns"}.Where(ArithmeticExpression("2*3"), CondEq, {6}), PARSE},
+		{"SELECT * FROM ns WHERE order+1 > 5", Query{"ns"}.Where(ArithmeticExpression("order+1"), CondGt, {5})},
+		{"SELECT * FROM ns WHERE order = 1", Query{"ns"}.Where("order", CondEq, 1)},
+		{"SELECT * FROM ns WHERE price+limit > 1", Query{"ns"}.Where(ArithmeticExpression("price+limit"), CondGt, {1})},
+		{"SELECT * FROM ns WHERE items.limit+1 > 0",
+		 Query{"ns"}.Where(ArithmeticExpression("items.limit+1"), CondGt, VariantArray{Variant{0}}), PARSE},
+		{"SELECT * FROM ns WHERE x = offset*2 AND and+or > merge-join",
+		 Query{"ns"}
+			 .Where("x", CondEq, ArithmeticExpression("offset*2"))
+			 .Where(ArithmeticExpression("and+or"), CondGt, ArithmeticExpression("merge-join"))},
+		{"SELECT * FROM ns WHERE a+b > 5 AND c = 1 ORDER BY 'x' LIMIT 1",
+		 Query{"ns"}.Where(ArithmeticExpression("a+b"), CondGt, {5}).Where("c", CondEq, 1).Sort("x", SortOrder::Asc).Limit(1)},
+		{"SELECT * FROM ns WHERE id = (name)", Query{"ns"}.WhereBetweenFields("id", CondEq, "name"), PARSE},
+		{"SELECT * FROM ns WHERE id IN (name)", Query{"ns"}.WhereBetweenFields("id", CondSet, "name"), PARSE},
+		{"SELECT * FROM ns WHERE id IN name", Query{"ns"}.WhereBetweenFields("id", CondSet, "name")},
+		{"SELECT * FROM ns WHERE id ALLSET (name)", Query{"ns"}.WhereBetweenFields("id", CondAllSet, "name"), PARSE},
+		{"SELECT * FROM ns WHERE id ALLSET (\"name\")", Query{"ns"}.WhereBetweenFields("id", CondAllSet, "name"), PARSE},
+		{"SELECT * FROM ns WHERE a+b = (name)", Query{"ns"}.Where(ArithmeticExpression("a+b"), CondEq, "name"s), PARSE},
+		{"SELECT * FROM ns WHERE ts > (now())", Query{"ns"}.Where("ts", CondGt, reindexer::functions::Now()), PARSE},
+		{"SELECT * FROM ns WHERE (now()) > 1", Query{"ns"}.Where(ArithmeticExpression("(now())"), CondGt, 1), PARSE},
+		{"SELECT * FROM ns WHERE (flat_array_len(arr)) > 2", Query{"ns"}.Where(reindexer::functions::FlatArrayLen("arr"), CondGt, 2),
+		 PARSE},
+		{"SELECT * FROM ns WHERE id IN (1+2, 3)",
+		 Error{errParseSQL, "Expected literal value, but found '1+2' in query, line: 1 column: 30 33"}},
+		{"SELECT * FROM ns WHERE id IN ((1+2), 3)",
+		 Error{errParseSQL, "Expected literal value, but found '(1+2)' in query, line: 1 column: 30 35"}},
+		{"SELECT * FROM ns WHERE id IN ((1+2),3)",
+		 Error{errParseSQL, "Expected literal value, but found '(1+2)' in query, line: 1 column: 30 35"}},
+		{"SELECT * FROM ns WHERE id IN (((1+2)), (4-1))",
+		 Error{errParseSQL, "Expected literal value, but found '((1+2))' in query, line: 1 column: 30 37"}},
+		{"SELECT * FROM ns WHERE idx IN ({-1})", Query{"ns"}.Where("idx", CondSet, VariantArray{Variant{VariantArray{Variant{-1}}}}),
+		 PARSE},
+		{"SELECT * FROM ns WHERE composite_idx IN ({1+2, 3}, {4, 4})",
+		 Error{errParseSQL, "Expected literal value, but found '1+2' in query, line: 1 column: 42 45"}},
+		{"SELECT * FROM ns WHERE composite_idx IN ({(1+2), 3}, {4, 4})",
+		 Error{errParseSQL, "Expected literal value, but found '(1+2)' in query, line: 1 column: 42 47"}},
+		{"SELECT * FROM ns WHERE id RANGE ((1+1), (10/2))",
+		 Error{errParseSQL, "Expected literal value, but found '(1+1)' in query, line: 1 column: 33 38"}},
+		{"SELECT * FROM ns WHERE id IN ((a+1), 2)",
+		 Error{errParseSQL, "Expected literal value, but found '(a+1)' in query, line: 1 column: 30 35"}},
+		{"SELECT * FROM ns WHERE id = 9223372036854775808",
+		 Error{errParseSQL, "Can't convert '9223372036854775808' to number, line: 1 column: 28 47"}},
+		{"SELECT * FROM ns WHERE id = 99999999999999999999", Query{"ns"}.Where("id", CondEq, "99999999999999999999"), PARSE},
+		{"SELECT * FROM ns WHERE id = -99999999999999999999", Query{"ns"}.Where("id", CondEq, "-99999999999999999999"), PARSE},
+		{"SELECT * FROM ns WHERE id = -9223372036854775808", Query{"ns"}.Where("id", CondEq, std::numeric_limits<int64_t>::min())},
+		{"SELECT * FROM ns WHERE id = (-9223372036854775808)",
+		 Query{"ns"}.Where("id", CondEq, VariantArray{Variant{std::numeric_limits<int64_t>::min()}}), PARSE},
+		{"SELECT * FROM ns WHERE id = ((-9223372036854775808))", Query{"ns"}.Where("id", CondEq, std::numeric_limits<int64_t>::min()),
+		 PARSE},
+		{"SELECT * FROM ns WHERE (-9223372036854775808) = id", Query{"ns"}.Where("id", CondEq, std::numeric_limits<int64_t>::min()), PARSE},
+		{"SELECT * FROM ns WHERE id = - 9223372036854775808", Query{"ns"}.Where("id", CondEq, std::numeric_limits<int64_t>::min()), PARSE},
+		{"SELECT * FROM ns WHERE id = -(9223372036854775808)", Query{"ns"}.Where("id", CondEq, std::numeric_limits<int64_t>::min()), PARSE},
+		{"SELECT * FROM ns WHERE id IN ((-9223372036854775808), 0)",
+		 Query{"ns"}.Where("id", CondSet, VariantArray::Create(std::numeric_limits<int64_t>::min(), int64_t{0})), PARSE},
+		{"SELECT * FROM ns WHERE id > -9223372036854775808+1",
+		 Query{"ns"}.Where("id", CondGt, ArithmeticExpression("-9223372036854775808+1"))},
+		{"SELECT * FROM ns WHERE id = 1-9223372036854775808",
+		 Error{errParseSQL, "Can't convert '9223372036854775808' to number (expression: '1-9223372036854775808'), line: 1 column: 28 49"}},
+		{"SELECT * FROM ns WHERE id = -(-9223372036854775808)",
+		 Error{errParseSQL, "Integer overflow in arithmetic expression, line: 1 column: 28 51"}},
+		{"SELECT * FROM ns WHERE id = - 99999999999999999999",
+		 Error{errParseSQL,
+			   "Can't convert '99999999999999999999' to number (expression: '- 99999999999999999999'), line: 1 column: 28 50"}},
+		{"SELECT * FROM ns WHERE id = 99999999999999999999+1",
+		 Error{errParseSQL,
+			   "Can't convert '99999999999999999999' to number (expression: '99999999999999999999+1'), line: 1 column: 28 50"}},
+		{"SELECT * FROM ns WHERE id = 9999999999999999999+1",
+		 Error{errParseSQL, "Can't convert '9999999999999999999' to number (expression: '9999999999999999999+1'), line: 1 column: 28 49"}},
+		{"SELECT * FROM ns WHERE (99999999999999999999) = id",
+		 Error{errParseSQL,
+			   "Can't convert '99999999999999999999' to number (expression: '(99999999999999999999)'), line: 1 column: 23 45"}},
+		{"SELECT * FROM ns WHERE now('nsec') > 1", Query{"ns"}.Where(ArithmeticExpression("now('nsec')"), CondGt, {1})},
+		{"SELECT * FROM ns WHERE id > now('nsec')", Query{"ns"}.Where("id", CondGt, reindexer::functions::Now("nsec")), PARSE},
+		{"SELECT * FROM ns WHERE flat_array_len(\"a+b\") > 1", Query{"ns"}.Where(reindexer::functions::FlatArrayLen("a+b"), CondGt, 1)},
+		{"SELECT * FROM ns WHERE flat_array_len(arr) IS NULL",
+		 Query{"ns"}.Where(reindexer::functions::FlatArrayLen("arr"), CondEmpty, VariantArray{})},
+		{"SELECT * FROM ns WHERE flat_array_len(arr) IS NOT NULL",
+		 Query{"ns"}.Where(reindexer::functions::FlatArrayLen("arr"), CondAny, VariantArray{})},
+		{"SELECT * FROM ns WHERE flat_array_len(arr) LIKE '1'",
+		 Query{"ns"}.Where(reindexer::functions::FlatArrayLen("arr"), CondLike, "1")},
+		{"SELECT * FROM ns WHERE now('nope') > 1", Error{errParseSQL, "Unknown time unit parameter 'nope', line: 1 column: 23 34"}},
+		{"SELECT * FROM ns WHERE id IN (a+1, 2)",
+		 Error{errParseSQL, "Expected literal value, but found 'a+1' in query, line: 1 column: 30 33"}},
+		{"SELECT * FROM ns WHERE arr1 = 1 AND EQUAL_POSITION(arr1, arr2) AND arr2 = 1",
+		 Error{errParseSQL, "Expected condition operator, but found 'arr2' in query"}},
+		{"SELECT * FROM ns WHERE arr1 = 1 OR EQUAL_POSITION(arr1, arr2) AND arr2 = 1",
+		 Error{errParseSQL, "Expected condition operator, but found 'arr2' in query"}},
+		{"SELECT * FROM ns WHERE id = (true)", Query{"ns"}.Where("id", CondEq, true), PARSE},
+		{"SELECT * FROM ns WHERE left+1 > 5", Query{"ns"}.Where(ArithmeticExpression("left+1"), CondGt, {5})},
+		{"SELECT * FROM ns WHERE inner*2 = 1", Query{"ns"}.Where(ArithmeticExpression("inner*2"), CondEq, {1})},
+		{"SELECT * FROM ns WHERE join-1 < 3", Query{"ns"}.Where(ArithmeticExpression("join-1"), CondLt, {3})},
+		{"SELECT * FROM ns WHERE left = 1", Query{"ns"}.Where("left", CondEq, 1)},
+		{"SELECT * FROM ns WHERE inner IN (1, 2)", Query{"ns"}.Where("inner", CondSet, {1, 2})},
+		{"SELECT * FROM ns WHERE join IS NULL", Query{"ns"}.Where("join", CondEmpty, VariantArray{})},
+		{"SELECT * FROM ns WHERE a = 1 OR left+1 > 2",
+		 Query{"ns"}.Where("a", CondEq, 1).Or().Where(ArithmeticExpression("left+1"), CondGt, {2})},
+		{"SELECT * FROM ns WHERE a = 1 OR left = 2", Query{"ns"}.Where("a", CondEq, 1).Or().Where("left", CondEq, 2)},
+		{"SELECT * FROM ns WHERE a = 1 OR (left = 2 AND inner < join)", Query{"ns"}
+																			.Where("a", CondEq, 1)
+																			.Or()
+																			.OpenBracket()
+																			.Where("left", CondEq, 2)
+																			.WhereBetweenFields("inner", CondLt, "join")
+																			.CloseBracket()},
+		{"SELECT * FROM ns WHERE left = 1 LEFT JOIN ns2 ON ns.id = ns2.id",
+		 Query{"ns"}.Where("left", CondEq, 1).LeftJoin(Query{"ns2"}, "id", CondEq, "id"), PARSE},
+		{"SELECT * FROM ns WHERE a = 1 left = 1", Error{errParseSQL, "Unexpected 'left' in query, line: 1 column: 29 33"}},
+		{"SELECT * FROM ns WHERE a = 1 OR LEFT JOIN ns2 ON ns.id = ns2.id",
+		 Error{errParseSQL, "Left join with OR operation, line: 1 column: 32 36"}},
+		{"SELECT * FROM ns WHERE a = 1 OR (LEFT JOIN ns2 ON ns.id = ns2.id)",
+		 Error{errParseSQL, "Left join with OR operation, line: 1 column: 33 37"}},
+		{"SELECT * FROM ns WHERE id IN (name, 1)",
+		 Error{errParseSQL, "Expected parameter, but found 'name' in query, line: 1 column: 30 34"}},
+		{"SELECT * FROM ns WHERE id ALLSET (a+1)", Query{"ns"}.Where("id", CondAllSet, ArithmeticExpression("(a+1)")), PARSE},
+		{"SELECT * FROM ns WHERE id = (-a)", Query{"ns"}.Where("id", CondEq, ArithmeticExpression("(-a)")), PARSE},
+		{"SELECT * FROM ns WHERE a+b ALLSET (1, 2)",
+		 Query{"ns"}.Where(ArithmeticExpression("a+b"), CondAllSet, VariantArray::Create(1, 2))},
+		{"SELECT * FROM ns WHERE 1 RANGE a+b",
+		 Error{errParseSQL,
+			   "Condition RANGE with a value on the left side requires two values or a subquery on the right side, line: 1 column: 25 30"}},
+		{"SELECT * FROM ns WHERE 1 ALLSET a+b", Query{"ns"}.Where(VariantArray{Variant{1}}, CondAllSet, ArithmeticExpression("a+b"))},
+		{"SELECT * FROM ns WHERE flat_array_len(tags) ALLSET (SELECT id FROM ns2)",
+		 Error{errParseSQL, "Condition ALLSET is not supported by flat_array_len(), line: 1 column: 23 50"}},
+		{"SELECT * FROM ns WHERE flat_array_len(tags) = 5", Query{"ns"}.Where(reindexer::functions::FlatArrayLen("tags"), CondEq, 5)},
+		{"SELECT * FROM ns WHERE 'a' IN ('a', 'b')",
+		 Error{errParseSQL, "Expected field or index name, but found '('a', 'b')' in query, line: 1 column: 30 40"}},
+		{"SELECT * FROM ns WHERE 2 ALLSET id*2", Query{"ns"}.Where(VariantArray{Variant{2}}, CondAllSet, ArithmeticExpression("id*2"))},
+		{"SELECT * FROM ns WHERE (1, 7) ALLSET tags", Query{"ns"}.Where(VariantArray::Create(1, 7), CondAllSet, "tags"s)},
+		{"SELECT * FROM ns WHERE (1,7) ALLSET tags", Query{"ns"}.Where(VariantArray::Create(1, 7), CondAllSet, "tags"s), PARSE},
+		{"SELECT * FROM ns WHERE 2 ALLSET tags", Query{"ns"}.Where(VariantArray{Variant{2}}, CondAllSet, "tags"s)},
+		{"SELECT * FROM ns WHERE ('abc') ALLSET tags", Query{"ns"}.Where(VariantArray{Variant{"abc"}}, CondAllSet, "tags"s)},
+		{"SELECT * FROM ns WHERE 'abc' ALLSET tags", Query{"ns"}.Where(VariantArray{Variant{"abc"}}, CondAllSet, "tags"s), PARSE},
+		{"SELECT * FROM ns WHERE (1, 2) = id", Query{"ns"}.Where("id", CondEq, VariantArray::Create(1, 2)), PARSE},
+		{"SELECT * FROM ns WHERE (1, 2) > id",
+		 Error{errParams, "Condition CondGt must have exact 1 argument, but 2 arguments were provided"}},
+		{"SELECT * FROM ns WHERE (1, 2) LIKE id",
+		 Error{errParseSQL, "Condition LIKE is not supported by arithmetic expressions in WHERE, line: 1 column: 30 34"}},
+		{"SELECT * FROM ns WHERE 3 > 1",
+		 Query::FromJSON(
+			 R"j({"namespace":"ns","filters":[{"cond":"GT","left_expression":{"type":"values","value":[3]},"right_expression":{"type":"values","value":[1]}}]})j")},
+		{"SELECT * FROM ns WHERE 5 IN (1, 5)",
+		 Query::FromJSON(
+			 R"j({"namespace":"ns","filters":[{"cond":"SET","left_expression":{"type":"values","value":[5]},"right_expression":{"type":"values","value":[1,5]}}]})j")},
+		{"SELECT * FROM ns WHERE 5 RANGE (1, 10)",
+		 Query::FromJSON(
+			 R"j({"namespace":"ns","filters":[{"cond":"RANGE","left_expression":{"type":"values","value":[5]},"right_expression":{"type":"values","value":[1,10]}}]})j")},
+		{"SELECT * FROM ns WHERE ('a') = ('a')",
+		 Query::FromJSON(
+			 R"j({"namespace":"ns","filters":[{"cond":"EQ","left_expression":{"type":"values","value":"a"},"right_expression":{"type":"values","value":"a"}}]})j")},
+		{"SELECT * FROM ns WHERE 5 = ('a')",
+		 Query::FromJSON(
+			 R"j({"namespace":"ns","filters":[{"cond":"EQ","left_expression":{"type":"values","value":5},"right_expression":{"type":"values","value":"a"}}]})j")},
+		{"SELECT * FROM ns WHERE ('a') = 'a'",
+		 Error{errParseSQL, "Expected field or index name, but found 'a' in query, line: 1 column: 31 34"}},
+		{"SELECT * FROM ns WHERE 5 = 'a'",
+		 Error{errParseSQL, "Expected field or index name, but found 'a' in query, line: 1 column: 27 30"}},
+		{"SELECT * FROM ns WHERE (1, 2) = 'a'",
+		 Error{errParseSQL, "Expected field or index name, but found 'a' in query, line: 1 column: 32 35"}},
+		{"SELECT * FROM ns WHERE 5 = true",
+		 Error{errParseSQL, "Expected field or index name, but found 'true' in query, line: 1 column: 27 31"}},
+		{"SELECT * FROM ns WHERE 'a' = 5",
+		 Error{errParseSQL, "Expected field or index name, but found '5' in query, line: 1 column: 29 30"}},
+		{"SELECT * FROM ns WHERE 1 RANGE a",
+		 Error{errParseSQL,
+			   "Condition RANGE with a value on the left side requires two values or a subquery on the right side, line: 1 column: 25 30"}},
+		{"SELECT * FROM ns WHERE 2*3 ALLSET a", Query{"ns"}.Where(ArithmeticExpression("2*3"), CondAllSet, "a"s), PARSE},
 		{"SELECT * FROM test_namespace WHERE \"index+field\" > 5", Query{"test_namespace"}.Where("index+field", CondGt, 5)},
 		{"SELECT * FROM test_namespace WHERE \"index+field\" LIKE index2.field2",
 		 Query{"test_namespace"}.WhereBetweenFields("index+field", CondLike, "index2.field2")},
@@ -490,6 +1072,998 @@ TEST_F(QueriesApi, SqlParseGenerate) {
 			}
 		}
 	}
+}
+
+TEST_F(QueriesApi, SqlArithmeticWhereRoundTrip) {
+	const std::string_view sqls[]{
+		"SELECT * FROM ns WHERE 5 < a+b",
+		"SELECT * FROM ns WHERE 10 >= a*2+b",
+		"SELECT * FROM ns WHERE a + b   <=  c / 2 AND x = 1",
+		"SELECT * FROM ns WHERE a-b <> 3",
+		"SELECT * FROM ns WHERE x > 2*3 OR (a+b)*2 > 5",
+		"SELECT * FROM ns WHERE (x = 1 OR -(a-b) < c) AND NOT now(msec) - ts > 60",
+		"SELECT * FROM ns WHERE flat_array_len(arr) > a+1 equal_position(a, b)",
+		"SELECT * FROM ns WHERE a+b > 5 INNER JOIN ns2 ON ns.id = ns2.id ORDER BY 'id+date' LIMIT 10",
+	};
+	for (auto sql : sqls) {
+		try {
+			const Query parsed = Query::FromSQL(sql);
+			const std::string generated = parsed.GetSQL();
+			EXPECT_EQ(Query::FromSQL(generated), parsed) << sql << "\nGenerated: " << generated;
+		} catch (const Error& err) {
+			ADD_FAILURE() << "Unexpected error: " << err.what() << "\nSQL: " << sql;
+		}
+	}
+}
+
+TEST_F(QueriesApi, SqlQuotesKeywordFieldsInExpressions) {
+	using reindexer::expressions::ArithmeticExpression;
+	const std::pair<Query, std::string_view> cases[]{
+		{Query{"ns"}.Where(ArithmeticExpression("select+1"), CondGt, {1}), R"(SELECT * FROM ns WHERE "select"+1 > 1)"},
+		{Query{"ns"}.Where("x", CondGt, ArithmeticExpression("Select * 2")), R"(SELECT * FROM ns WHERE x > "Select"*2)"},
+		{Query{"ns"}.Where(ArithmeticExpression("select+1"), CondGt, Query{"ns2"}.Select("id")),
+		 R"(SELECT * FROM ns WHERE "select"+1 > (SELECT id FROM ns2))"},
+		{Query{"ns"}.Where(Query{"ns2"}.Select("id"), CondLt, ArithmeticExpression("(select*\"select\")")),
+		 R"(SELECT * FROM ns WHERE (SELECT id FROM ns2) < "select"*"select")"},
+		{Query{"ns"}.Where(ArithmeticExpression("flat_array_len(select)+selected"), CondGt, {1}),
+		 R"(SELECT * FROM ns WHERE flat_array_len("select")+selected > 1)"},
+		{Query{"ns"}.Where(ArithmeticExpression("not+1"), CondGt, {1}), R"(SELECT * FROM ns WHERE "not"+1 > 1)"},
+		{Query{"ns"}.Where("x", CondLt, ArithmeticExpression("NOT*2")), R"(SELECT * FROM ns WHERE x < "NOT"*2)"},
+		{Query{"ns"}.Where(ArithmeticExpression("equal_position-1"), CondEq, {1}), R"(SELECT * FROM ns WHERE "equal_position"-1 = 1)"},
+		{Query{"ns"}.Where(ArithmeticExpression("not+1"), CondGt, Query{"ns2"}.Select("id")),
+		 R"(SELECT * FROM ns WHERE "not"+1 > (SELECT id FROM ns2))"},
+		{Query{"ns"}.Where(Query{"ns2"}.Select("id"), CondLt, ArithmeticExpression("equal_position*not")),
+		 R"(SELECT * FROM ns WHERE (SELECT id FROM ns2) < "equal_position"*"not")"},
+		{Query{"ns"}.Where(ArithmeticExpression("flat_array_len(not)+notice"), CondGt, {1}),
+		 R"(SELECT * FROM ns WHERE flat_array_len("not")+notice > 1)"},
+		{Query{"ns"}.Where(ArithmeticExpression("empty+null_count"), CondGt, {1}), R"(SELECT * FROM ns WHERE empty+null_count > 1)"},
+		{Query{"ns"}.Where("id", CondEq, ArithmeticExpression("(select+1)")), R"(SELECT * FROM ns WHERE id = "select"+1)"},
+	};
+	for (const auto& [query, sql] : cases) {
+		EXPECT_EQ(query.GetSQL(), sql);
+		EXPECT_EQ(Query::FromSQL(sql).GetSQL(), sql);
+	}
+}
+
+template <typename T>
+static bool firstEntryIs(const Query& query) {
+	return Impl(query).Entries().Is<T>(0);
+}
+
+static std::string_view firstEntryType(const Query& query) {
+	return Impl(query).Entries().Visit(0, [](const auto& entry) { return std::string_view{typeid(entry).name()}; });
+}
+
+static Query binaryRoundTrip(const Query& query) {
+	reindexer::WrSerializer wrser;
+	query.Serialize(wrser, QueryFormatV2);
+	reindexer::Serializer ser{wrser.Slice()};
+	return Query::Deserialize(ser, QueryFormatV2);
+}
+
+TEST_F(QueriesApi, SqlAndDslQuoteFieldNames) {
+	using reindexer::expressions::ArithmeticExpression;
+	using reindexer::functions::FlatArrayLen;
+	using reindexer::functions::FunctionVariant;
+	const auto sub = [] { return Query{"other"}.Select("id"); };
+	struct {
+		Query query;
+		std::string_view sql;
+		bool dslIsArithmetic{false};
+	} const cases[]{
+		{Query{"ns"}.Where("true", CondEq, 1), R"(SELECT * FROM ns WHERE "true" = 1)"},
+		{Query{"ns"}.Where("NULL", CondEq, 1), R"(SELECT * FROM ns WHERE "NULL" = 1)"},
+		{Query{"ns"}.Where("not", CondEq, 1), R"(SELECT * FROM ns WHERE "not" = 1)"},
+		{Query{"ns"}.Where("equal_position", CondEq, 1), R"(SELECT * FROM ns WHERE "equal_position" = 1)"},
+		{Query{"ns"}.Where("123", CondEq, 1), R"(SELECT * FROM ns WHERE "123" = 1)"},
+		{Query{"ns"}.Where("a-b", CondEq, 1), R"(SELECT * FROM ns WHERE "a-b" = 1)"},
+		{Query{"ns"}.Where("a*b", CondEq, 1), R"(SELECT * FROM ns WHERE "a*b" = 1)"},
+		{Query{"ns"}.Where("a.*", CondAny, VariantArray{}), R"(SELECT * FROM ns WHERE "a.*" IS NOT NULL)"},
+		{Query{"ns"}.WhereBetweenFields("id", CondEq, "true"), R"(SELECT * FROM ns WHERE id = "true")"},
+		{Query{"ns"}.WhereBetweenFields("id", CondEq, "123"), R"(SELECT * FROM ns WHERE id = "123")"},
+		{Query{"ns"}.WhereBetweenFields("1e5", CondLt, "a*b"), R"(SELECT * FROM ns WHERE "1e5" < "a*b")"},
+		{Query{"ns"}.Where("select", CondEq, sub()), R"(SELECT * FROM ns WHERE "select" = (SELECT id FROM other))"},
+		{Query{"ns"}.Where("a+b", CondEq, ArithmeticExpression("id+1")), R"(SELECT * FROM ns WHERE "a+b" = id+1)"},
+		{Query{"ns"}.Where(ArithmeticExpression("id+1"), CondEq, "null"), R"(SELECT * FROM ns WHERE id+1 = "null")"},
+		{Query{"ns"}.Where("false", CondGt, reindexer::functions::Now{}), R"(SELECT * FROM ns WHERE "false" > now(sec))", true},
+		{Query{"ns"}.Where(FlatArrayLen("true"), CondEq, 1), R"(SELECT * FROM ns WHERE flat_array_len("true") = 1)", true},
+		{Query{"ns"}.Where(FlatArrayLen("123"), CondEq, 1), R"(SELECT * FROM ns WHERE flat_array_len("123") = 1)", true},
+		{Query{"ns"}.Where(FlatArrayLen("a+b"), CondEq, 2), R"(SELECT * FROM ns WHERE flat_array_len("a+b") = 2)", true},
+		{Query{"ns"}.Where(FunctionVariant{FlatArrayLen("a+b")}, CondEq, sub()),
+		 R"(SELECT * FROM ns WHERE flat_array_len("a+b") = (SELECT id FROM other))"},
+		{Query{"ns"}.Where("a+b", CondEq, 1).Where("123", CondEq, 2).EqualPositions("a+b", "123"),
+		 R"(SELECT * FROM ns WHERE "a+b" = 1 AND "123" = 2 equal_position("a+b", "123"))"},
+		{Query{"ns"}.Where(ArithmeticExpression(R"("true"+1)"), CondEq, 1), R"(SELECT * FROM ns WHERE "true"+1 = 1)"},
+		{Query{"ns"}.Where("id", CondEq, ArithmeticExpression(R"("a*b"*2)")), R"(SELECT * FROM ns WHERE id = "a*b"*2)"},
+		{Query{"ns"}.Where(ArithmeticExpression(R"("123"-"null")"), CondGt, "true"), R"(SELECT * FROM ns WHERE "123"-"null" > "true")"},
+		{Query{"ns"}.Where(ArithmeticExpression(R"("equal_position"/2)"), CondGe, sub()),
+		 R"(SELECT * FROM ns WHERE "equal_position"/2 >= (SELECT id FROM other))"},
+		{Query{"ns"}.Where(sub(), CondLt, ArithmeticExpression(R"(flat_array_len("a+b")*not)")),
+		 R"(SELECT * FROM ns WHERE (SELECT id FROM other) < flat_array_len("a+b")*"not")"},
+		{Query{"ns"}.Where("nested.field", CondEq, 1).WhereBetweenFields("arr[*]", CondEq, "#pk"),
+		 R"(SELECT * FROM ns WHERE nested.field = 1 AND arr[*] = #pk)"},
+		{Query{"ns"}.Where("empty", CondEq, 1).Where(FlatArrayLen("arr[0]"), CondGt, 0),
+		 R"(SELECT * FROM ns WHERE empty = 1 AND flat_array_len(arr[0]) > 0)", true},
+		{Query{"ns"}.Where(ArithmeticExpression(R"(id + flat_array_len(arr))"), CondEq, "left"),
+		 R"(SELECT * FROM ns WHERE id+flat_array_len(arr) = left)"},
+		{Query{"ns"}.Where(ArithmeticExpression(R"("id" + flat_array_len("arr"))"), CondEq, "left"),
+		 R"(SELECT * FROM ns WHERE "id"+flat_array_len("arr") = left)"},
+	};
+	for (const auto& [query, sql, dslIsArithmetic] : cases) {
+		EXPECT_EQ(query.GetSQL(), sql);
+		try {
+			EXPECT_EQ(Query::FromSQL(sql), query) << sql;
+		} catch (const std::exception& err) {
+			ADD_FAILURE() << sql << ": " << err.what();
+		}
+		const auto dsl = query.GetJSON();
+		try {
+			const Query fromDsl = Query::FromJSON(dsl);
+			EXPECT_EQ(fromDsl.GetSQL(), sql) << dsl;
+			if (!dslIsArithmetic) {
+				EXPECT_EQ(fromDsl, query) << dsl;
+			}
+		} catch (const std::exception& err) {
+			ADD_FAILURE() << dsl << ": " << err.what();
+		}
+	}
+	EXPECT_THAT(Query{"ns"}.Where(FunctionVariant{FlatArrayLen("a+b")}, CondEq, sub()).GetJSON(),
+				::testing::HasSubstr(R"json("type":"expression","value":"flat_array_len(\"a+b\")")json"));
+	EXPECT_EQ(FlatArrayLen("a+b").ToString(), R"(flat_array_len("a+b"))");
+	EXPECT_EQ(FlatArrayLen("arr").ToString(), "flat_array_len(arr)");
+}
+
+TEST_F(QueriesApi, SqlAndDslRoundTripOfFieldNames) {
+	using reindexer::expressions::ArithmeticExpression;
+	using reindexer::functions::FlatArrayLen;
+	using reindexer::functions::FunctionVariant;
+	constexpr std::string_view kNeedQuotes[]{"true", "False", "NULL", "not",	"Select", "equal_position",
+											 "123",	 "1e5",	  "1.5",  "123abc", "a-b",	  "a-1",
+											 "1-2",	 "a--b",  "a+b",  "a*b",	"a.*"};
+	constexpr std::string_view kNoQuotes[]{"id",	 "nested.field", "arr[*]", "arr[0]",		"#pk",	 "@x",	 "empty", "and",   "or",
+										   "in",	 "is",			 "like",   "left",			"inner", "join", "merge", "order", "limit",
+										   "offset", "knn",			 "now",	   "flat_array_len"};
+	const auto sub = [] { return Query{"other"}.Select("id"); };
+	const auto quoted = [](std::string_view name) { return fmt::format(R"("{}")", name); };
+	using Builder = std::function<Query(const std::string& f, const std::string& e)>;
+	struct {
+		std::string_view description;
+		Builder build;
+		bool dslIsArithmetic{false};
+	} const positions[]{
+		{"field = 1", [](const std::string& f, const std::string&) { return Query{"ns"}.Where(f, CondEq, 1); }},
+		{"field IS NULL", [](const std::string& f, const std::string&) { return Query{"ns"}.Where(f, CondEmpty, VariantArray{}); }},
+		{"id = field", [](const std::string& f, const std::string&) { return Query{"ns"}.WhereBetweenFields("id", CondEq, f); }},
+		{"field < id", [](const std::string& f, const std::string&) { return Query{"ns"}.WhereBetweenFields(f, CondLt, "id"); }},
+		{"field = (subquery)", [sub](const std::string& f, const std::string&) { return Query{"ns"}.Where(f, CondEq, sub()); }},
+		{"field = id+1",
+		 [](const std::string& f, const std::string&) { return Query{"ns"}.Where(f, CondEq, ArithmeticExpression("id+1")); }},
+		{"id+1 = field",
+		 [](const std::string& f, const std::string&) { return Query{"ns"}.Where(ArithmeticExpression("id+1"), CondEq, f); }},
+		{"field = now()",
+		 [](const std::string& f, const std::string&) { return Query{"ns"}.Where(f, CondEq, reindexer::functions::Now{}); }, true},
+		{"flat_array_len(field) = 1",
+		 [](const std::string& f, const std::string&) { return Query{"ns"}.Where(FlatArrayLen(f), CondEq, 1); }, true},
+		{"flat_array_len(field) = (subquery)",
+		 [sub](const std::string& f, const std::string&) { return Query{"ns"}.Where(FunctionVariant{FlatArrayLen(f)}, CondEq, sub()); }},
+		{"field+1 = 1",
+		 [](const std::string&, const std::string& e) { return Query{"ns"}.Where(ArithmeticExpression(e + "+1"), CondEq, 1); }},
+		{"id = field*2",
+		 [](const std::string&, const std::string& e) { return Query{"ns"}.Where("id", CondEq, ArithmeticExpression(e + "*2")); }},
+		{"field+1 = (subquery)",
+		 [sub](const std::string&, const std::string& e) { return Query{"ns"}.Where(ArithmeticExpression(e + "+1"), CondEq, sub()); }},
+		{"(subquery) = -field",
+		 [sub](const std::string&, const std::string& e) { return Query{"ns"}.Where(sub(), CondEq, ArithmeticExpression("-" + e)); }},
+		{"flat_array_len(field)+1 = 1",
+		 [](const std::string&, const std::string& e) {
+			 return Query{"ns"}.Where(ArithmeticExpression("flat_array_len(" + e + ")+1"), CondEq, 1);
+		 }},
+		{"equal_position(field, arr)",
+		 [](const std::string& f, const std::string&) {
+			 return Query{"ns"}.Where(f, CondEq, 1).Where("arr", CondEq, 2).EqualPositions(f, "arr");
+		 }},
+	};
+	const auto check = [&](std::string_view name, bool needQuotes) {
+		for (const auto& [description, build, dslIsArithmetic] : positions) {
+			SCOPED_TRACE(fmt::format("{} with field '{}'", description, name));
+			const Query query = build(std::string{name}, needQuotes ? quoted(name) : std::string{name});
+			const auto sql = query.GetSQL();
+			EXPECT_EQ(sql.find(quoted(name)) != std::string::npos, needQuotes) << sql;
+			try {
+				EXPECT_EQ(Query::FromSQL(sql), query) << sql;
+			} catch (const std::exception& err) {
+				ADD_FAILURE() << sql << ": " << err.what();
+			}
+			const auto dsl = query.GetJSON();
+			try {
+				const Query fromDsl = Query::FromJSON(dsl);
+				EXPECT_EQ(fromDsl.GetSQL(), sql) << dsl;
+				if (!dslIsArithmetic) {
+					EXPECT_EQ(fromDsl, query) << dsl;
+				}
+			} catch (const std::exception& err) {
+				ADD_FAILURE() << dsl << ": " << err.what();
+			}
+		}
+	};
+	for (auto name : kNeedQuotes) {
+		check(name, true);
+	}
+	for (auto name : kNoQuotes) {
+		check(name, false);
+	}
+}
+
+TEST_F(QueriesApi, ComparisonsAgreeAcrossSqlDslAndApi) {
+	using reindexer::expressions::ArithmeticExpression;
+	using reindexer::functions::FlatArrayLen;
+	using reindexer::functions::FunctionVariant;
+	using reindexer::functions::Now;
+
+	enum class [[nodiscard]] Kind { Field, Values, Function, Expression, SubQuery };
+	struct [[nodiscard]] Operand {
+		Kind kind;
+		std::string_view sql;
+		std::string_view dsl;
+	};
+	const auto subQuery = [] { return Query{"ns2"}.Select("id"); };
+	constexpr std::string_view kSubQueryDsl = R"json({"namespace":"ns2","select_filter":["id"]})json";
+	const Operand field{Kind::Field, "a", R"json({"type":"field","value":"a"})json"};
+	const Operand literal{Kind::Values, "5", R"json({"type":"values","value":5})json"};
+	const Operand values{Kind::Values, "(1, 2)", R"json({"type":"values","value":[1,2]})json"};
+	const Operand constant{Kind::Expression, "5", R"json({"type":"expression","value":"5"})json"};
+	const Operand flatArrayLen{Kind::Function, "flat_array_len(arr)", R"json({"type":"expression","value":"flat_array_len(arr)"})json"};
+	const Operand now{Kind::Function, "now(sec)", R"json({"type":"expression","value":"now(sec)"})json"};
+	const Operand expression{Kind::Expression, "a+1", R"json({"type":"expression","value":"a+1"})json"};
+	const Operand subquery{Kind::SubQuery, "(SELECT id FROM ns2)", {}};
+	const Operand lefts[]{field, constant, flatArrayLen, now, expression, subquery};
+	const Operand rights[]{field, literal, values, constant, flatArrayLen, now, expression, subquery};
+	struct [[nodiscard]] Condition {
+		CondType cond;
+		std::string_view sql;
+		std::string_view dsl;
+	};
+	const Condition conditions[]{{CondEq, "=", "EQ"},
+								 {CondLt, "<", "LT"},
+								 {CondLe, "<=", "LE"},
+								 {CondGt, ">", "GT"},
+								 {CondGe, ">=", "GE"},
+								 {CondSet, "IN", "SET"},
+								 {CondAllSet, "ALLSET", "ALLSET"},
+								 {CondRange, "RANGE", "RANGE"},
+								 {CondLike, "LIKE", "LIKE"}};
+
+	const auto buildApi = [&](const Operand& l, CondType cond, const Operand& r, bool typedFunctions) {
+		const auto expr = [](const Operand& o) { return ArithmeticExpression(o.sql); };
+		const auto vals = [&](const Operand& o) { return o.sql == values.sql ? VariantArray::Create(1, 2) : VariantArray{Variant{5}}; };
+		const auto function = [&](const Operand& o) {
+			return o.sql == flatArrayLen.sql ? FunctionVariant{FlatArrayLen("arr")} : FunctionVariant{Now{}};
+		};
+		Query q{"ns"};
+		if (l.kind == Kind::Field) {
+			switch (r.kind) {
+				case Kind::Field:
+					q.WhereBetweenFields(l.sql, cond, r.sql);
+					break;
+				case Kind::Values:
+					q.Where(l.sql, cond, vals(r));
+					break;
+				case Kind::Function:
+					if (typedFunctions) {
+						q.Where(l.sql, cond, function(r));
+					} else {
+						q.Where(l.sql, cond, expr(r));
+					}
+					break;
+				case Kind::Expression:
+					q.Where(l.sql, cond, expr(r));
+					break;
+				case Kind::SubQuery:
+					q.Where(l.sql, cond, subQuery());
+					break;
+			}
+		} else if (l.kind == Kind::SubQuery) {
+			if (r.kind == Kind::Values) {
+				q.Where(subQuery(), cond, vals(r));
+			} else {
+				q.Where(subQuery(), cond, expr(r));
+			}
+		} else {
+			switch (r.kind) {
+				case Kind::Field:
+					q.Where(expr(l), cond, std::string{r.sql});
+					break;
+				case Kind::Values:
+					if (typedFunctions && l.kind == Kind::Function) {
+						q.Where(function(l), cond, vals(r));
+					} else {
+						q.Where(expr(l), cond, vals(r));
+					}
+					break;
+				case Kind::Function:
+				case Kind::Expression:
+					q.Where(expr(l), cond, expr(r));
+					break;
+				case Kind::SubQuery:
+					q.Where(expr(l), cond, subQuery());
+					break;
+			}
+		}
+		return q;
+	};
+	const auto buildDsl = [&](const Operand& l, std::string_view cond, const Operand& r) {
+		std::string filter;
+		if (l.kind == Kind::SubQuery) {
+			filter = fmt::format(R"json({{"cond":"{}","subquery":{},"right_expression":{}}})json", cond, kSubQueryDsl, r.dsl);
+		} else if (r.kind == Kind::SubQuery) {
+			filter = fmt::format(R"json({{"cond":"{}","subquery":{},"left_expression":{}}})json", cond, kSubQueryDsl, l.dsl);
+		} else {
+			filter = fmt::format(R"json({{"cond":"{}","left_expression":{},"right_expression":{}}})json", cond, l.dsl, r.dsl);
+		}
+		return fmt::format(R"json({{"namespace":"ns","filters":[{}]}})json", filter);
+	};
+
+	struct [[nodiscard]] Outcome {
+		std::optional<Query> query;
+		std::string error;
+		std::string position;
+	};
+	const auto outcome = [](const auto& build) {
+		Outcome result;
+		try {
+			result.query = build();
+		} catch (const Error& err) {
+			result.error = err.whatStr();
+			if (const auto position = result.error.rfind(", line: "); position != std::string::npos) {
+				result.position = result.error.substr(position + 2);
+				result.error.resize(position);
+			}
+			constexpr std::string_view kInt64Argument = "int64 argument";
+			if (const auto position = result.error.find(kInt64Argument); position != std::string::npos) {
+				result.error.replace(position, kInt64Argument.size(), "int argument");
+			}
+		}
+		return result;
+	};
+	const auto expectSame = [](const Outcome& actual, const Outcome& expected, std::string_view source) {
+		EXPECT_EQ(actual.error, expected.error) << source;
+		if (actual.query && expected.query) {
+			EXPECT_EQ(firstEntryType(*actual.query), firstEntryType(*expected.query)) << source;
+			EXPECT_EQ(*actual.query, *expected.query) << source;
+		}
+	};
+	const auto errorRange = [](const Outcome& o) -> std::optional<std::pair<size_t, size_t>> {
+		std::istringstream position{o.position};
+		std::string lineLabel, columnLabel;
+		size_t line = 0, begin = 0, end = 0;
+		if (!(position >> lineLabel >> line >> columnLabel >> begin >> end) || lineLabel != "line:" || line != 1 ||
+			columnLabel != "column:" || !position.eof()) {
+			return std::nullopt;
+		}
+		return std::pair{begin, end};
+	};
+
+	const auto isConstant = [&](const Operand& o) { return o.kind == Kind::Expression && o.sql == constant.sql; };
+
+	const auto sqlMayOmitPosition = [](std::string_view condition, std::string_view error) {
+		constexpr std::string_view kValueChecks[]{"must have exact ", "must have string argument"};
+		constexpr std::string_view kConditions[]{"a LIKE flat_array_len(arr)", "flat_array_len(arr) LIKE (SELECT id FROM ns2)"};
+		return std::ranges::any_of(kValueChecks, [error](std::string_view check) { return error.find(check) != std::string_view::npos; }) ||
+			   std::ranges::find(kConditions, condition) != std::ranges::end(kConditions);
+	};
+
+	constexpr std::string_view kSelect = "SELECT * FROM ns WHERE ";
+	for (const auto& l : lefts) {
+		for (const auto& r : rights) {
+			const bool withSubQuery = l.kind == Kind::SubQuery || r.kind == Kind::SubQuery;
+			const bool sqlInfersLiteral = !withSubQuery && (isConstant(l) || isConstant(r));
+			for (const auto& c : conditions) {
+				const auto sql = fmt::format("{}{} {} {}", kSelect, l.sql, c.sql, r.sql);
+				const size_t condBegin = kSelect.size() + l.sql.size() + 1;
+				const size_t rightBegin = condBegin + c.sql.size() + 1;
+				const auto fromSql = outcome([&] { return Query::FromSQL(sql); });
+				const auto sqlErrorRange = errorRange(fromSql);
+				if (l.kind == Kind::SubQuery && r.kind == Kind::SubQuery) {
+					EXPECT_EQ(fromSql.error, "Expected parameter, but found 'select' in query") << sql;
+					EXPECT_EQ(sqlErrorRange, (std::optional{std::pair{rightBegin + 1, rightBegin + 7}})) << sql;
+					continue;
+				}
+				if (!fromSql.error.empty() && !sqlMayOmitPosition(std::string_view{sql}.substr(kSelect.size()), fromSql.error)) {
+					EXPECT_TRUE(sqlErrorRange) << sql << ": " << fromSql.error;
+				}
+				if (sqlErrorRange) {
+					const auto [begin, end] = *sqlErrorRange;
+					const auto covered = sql.substr(std::min(begin, sql.size()), end - begin);
+					const std::pair<size_t, size_t> ranges[]{{kSelect.size(), condBegin - 1},
+															 {condBegin, rightBegin - 1},
+															 {rightBegin, sql.size()},
+															 {kSelect.size(), rightBegin - 1},
+															 {condBegin, sql.size()}};
+					EXPECT_THAT(ranges, ::testing::Contains(*sqlErrorRange)) << sql << ": " << fromSql.error << " at '" << covered << "'";
+					constexpr std::string_view kFound = "but found '";
+					if (const auto found = fromSql.error.find(kFound); found != std::string::npos) {
+						const auto token = fromSql.error.substr(found + kFound.size());
+						EXPECT_THAT(covered, ::testing::HasSubstr(token.substr(0, token.find('\'')))) << sql << ": " << fromSql.error;
+					} else {
+						EXPECT_TRUE(begin <= condBegin && end >= rightBegin - 1)
+							<< sql << ": " << fromSql.error << " at '" << covered << "'";
+					}
+				}
+				const auto dsl = buildDsl(l, c.dsl, r);
+				const auto fromDsl = outcome([&] { return Query::FromJSON(dsl); });
+				const auto fromTypedApi = outcome([&] { return buildApi(l, c.cond, r, true); });
+				const auto fromExpressionApi = outcome([&] { return buildApi(l, c.cond, r, false); });
+				if (!sqlInfersLiteral) {
+					expectSame(fromSql, fromTypedApi, sql);
+				}
+				expectSame(fromDsl, fromExpressionApi, dsl);
+				if (withSubQuery) {
+					expectSame(fromDsl, fromTypedApi, dsl);
+				}
+				for (const auto* built : {&fromDsl, &fromTypedApi, &fromExpressionApi}) {
+					EXPECT_EQ(built->position, "") << dsl << ": " << built->error;
+				}
+				for (const auto* built : {&fromTypedApi, &fromExpressionApi}) {
+					if (built->query) {
+						EXPECT_EQ(binaryRoundTrip(*built->query), *built->query) << sql;
+					}
+				}
+			}
+		}
+	}
+}
+
+TEST_F(QueriesApi, ComparisonChoosesEntryByOperandKinds) {
+	using reindexer::BetweenFieldsQueryEntry;
+	using reindexer::QueryArithmeticEntry;
+	using reindexer::QueryEntry;
+	using reindexer::QueryFunctionEntry;
+	using reindexer::SubQueryArithmeticEntry;
+	using reindexer::SubQueryEntry;
+	using reindexer::SubQueryFieldEntry;
+	using reindexer::SubQueryFunctionEntry;
+	using reindexer::expressions::ArithmeticExpression;
+	using reindexer::functions::FlatArrayLen;
+	using reindexer::functions::FunctionVariant;
+	using reindexer::functions::Now;
+
+	const auto sub = [] { return Query{"ns2"}.Select("id"); };
+	const auto flat = [] { return FunctionVariant{FlatArrayLen("arr")}; };
+	const auto now = [] { return FunctionVariant{Now{}}; };
+	struct {
+		std::string_view condition;
+		Query query;
+		bool (*isExpectedEntry)(const Query&);
+	} const cases[]{
+		{"a = 5", Query{"ns"}.Where("a", CondEq, 5), firstEntryIs<QueryEntry>},
+		{"5 < a", Query{"ns"}.Where("a", CondGt, 5), firstEntryIs<QueryEntry>},
+		{"5 <= a", Query{"ns"}.Where("a", CondGe, 5), firstEntryIs<QueryEntry>},
+		{"a <= 5", Query{"ns"}.Where("a", CondLe, 5), firstEntryIs<QueryEntry>},
+		{"(a) = 5", Query{"ns"}.Where("a", CondEq, 5), firstEntryIs<QueryEntry>},
+		{"a = b", Query{"ns"}.WhereBetweenFields("a", CondEq, "b"), firstEntryIs<BetweenFieldsQueryEntry>},
+		{"a+1 = 5", Query{"ns"}.Where(ArithmeticExpression("a+1"), CondEq, 5), firstEntryIs<QueryArithmeticEntry>},
+		{"5 < a+1", Query{"ns"}.Where(ArithmeticExpression("a+1"), CondGt, 5), firstEntryIs<QueryArithmeticEntry>},
+		{"5 >= a+1", Query{"ns"}.Where(ArithmeticExpression("a+1"), CondLe, 5), firstEntryIs<QueryArithmeticEntry>},
+		{"flat_array_len(arr) = 5", Query{"ns"}.Where(flat(), CondEq, 5), firstEntryIs<QueryFunctionEntry>},
+		{"5 < flat_array_len(arr)", Query{"ns"}.Where(flat(), CondGt, 5), firstEntryIs<QueryFunctionEntry>},
+		{"flat_array_len(arr) >= 5", Query{"ns"}.Where(flat(), CondGe, 5), firstEntryIs<QueryFunctionEntry>},
+		{"5 >= flat_array_len(arr)", Query{"ns"}.Where(flat(), CondLe, 5), firstEntryIs<QueryFunctionEntry>},
+		{"flat_array_len(arr) IN (1, 2)", Query{"ns"}.Where(flat(), CondSet, {1, 2}), firstEntryIs<QueryFunctionEntry>},
+		{"a > now(sec)", Query{"ns"}.Where("a", CondGt, now()), firstEntryIs<QueryFunctionEntry>},
+		{"now(sec) > 5", Query{"ns"}.Where(now(), CondGt, 5), firstEntryIs<QueryArithmeticEntry>},
+		{"5 < now(sec)", Query{"ns"}.Where(now(), CondGt, 5), firstEntryIs<QueryArithmeticEntry>},
+		{"a = flat_array_len(arr)", Query{"ns"}.Where("a", CondEq, flat()), firstEntryIs<QueryArithmeticEntry>},
+		{"a = (SELECT id FROM ns2)", Query{"ns"}.Where("a", CondEq, sub()), firstEntryIs<SubQueryFieldEntry>},
+		{"(SELECT id FROM ns2) > a", Query{"ns"}.Where("a", CondLt, sub()), firstEntryIs<SubQueryFieldEntry>},
+		{"(SELECT id FROM ns2) <= a", Query{"ns"}.Where("a", CondGe, sub()), firstEntryIs<SubQueryFieldEntry>},
+		{"(SELECT id FROM ns2) = 5", Query{"ns"}.Where(sub(), CondEq, 5), firstEntryIs<SubQueryEntry>},
+		{"5 > (SELECT id FROM ns2)", Query{"ns"}.Where(sub(), CondLt, 5), firstEntryIs<SubQueryEntry>},
+		{"5 <= (SELECT id FROM ns2)", Query{"ns"}.Where(sub(), CondGe, 5), firstEntryIs<SubQueryEntry>},
+		{"(SELECT id FROM ns2) >= 5", Query{"ns"}.Where(sub(), CondGe, 5), firstEntryIs<SubQueryEntry>},
+		{"5 ALLSET (SELECT id FROM ns2)", Query{"ns"}.Where(ArithmeticExpression("5"), CondAllSet, sub()), firstEntryIs<SubQueryEntry>},
+		{"flat_array_len(arr) = (SELECT id FROM ns2)", Query{"ns"}.Where(flat(), CondEq, sub()), firstEntryIs<SubQueryFunctionEntry>},
+		{"(SELECT id FROM ns2) > flat_array_len(arr)", Query{"ns"}.Where(flat(), CondLt, sub()), firstEntryIs<SubQueryFunctionEntry>},
+		{"(SELECT id FROM ns2) >= flat_array_len(arr)", Query{"ns"}.Where(flat(), CondLe, sub()), firstEntryIs<SubQueryFunctionEntry>},
+		{"now(sec) <= (SELECT id FROM ns2)", Query{"ns"}.Where(now(), CondLe, sub()), firstEntryIs<SubQueryFunctionEntry>},
+		{"(SELECT id FROM ns2) > now(sec)", Query{"ns"}.Where(sub(), CondGt, now()), firstEntryIs<SubQueryFunctionEntry>},
+		{"now(sec) > (SELECT id FROM ns2)", Query{"ns"}.Where(now(), CondGt, sub()), firstEntryIs<SubQueryFunctionEntry>},
+		{"a+1 = (SELECT id FROM ns2)", Query{"ns"}.Where(ArithmeticExpression("a+1"), CondEq, sub()),
+		 firstEntryIs<SubQueryArithmeticEntry>},
+		{"(SELECT id FROM ns2) = a+1", Query{"ns"}.Where(sub(), CondEq, ArithmeticExpression("a+1")),
+		 firstEntryIs<SubQueryArithmeticEntry>},
+	};
+	for (const auto& [condition, query, isExpectedEntry] : cases) {
+		const auto sql = fmt::format("SELECT * FROM ns WHERE {}", condition);
+		EXPECT_TRUE(isExpectedEntry(query)) << sql;
+		EXPECT_EQ(Query::FromSQL(sql), query) << sql;
+		EXPECT_EQ(Query::FromSQL(query.GetSQL()), query) << query.GetSQL();
+		EXPECT_EQ(Query::FromJSON(query.GetJSON()).GetSQL(), query.GetSQL()) << query.GetJSON();
+		EXPECT_EQ(binaryRoundTrip(query), query) << sql;
+	}
+
+	EXPECT_TRUE(firstEntryIs<SubQueryFieldEntry>(Query{"ns"}.Where(ArithmeticExpression("a"), CondEq, sub())));
+	EXPECT_TRUE(firstEntryIs<SubQueryEntry>(Query{"ns"}.Where(ArithmeticExpression("5"), CondGt, sub())));
+	EXPECT_TRUE(firstEntryIs<SubQueryFunctionEntry>(Query{"ns"}.Where(ArithmeticExpression("flat_array_len(arr)"), CondEq, sub())));
+	EXPECT_TRUE(firstEntryIs<SubQueryFunctionEntry>(Query{"ns"}.Where(ArithmeticExpression("now()"), CondGt, sub())));
+}
+
+TEST_F(QueriesApi, SqlInfersOperandKindsWhileExplicitExpressionsStayArithmetic) {
+	using reindexer::BetweenFieldsQueryEntry;
+	using reindexer::QueryArithmeticEntry;
+	using reindexer::QueryEntry;
+	using reindexer::QueryFunctionEntry;
+	using reindexer::expressions::ArithmeticExpression;
+	using reindexer::functions::FlatArrayLen;
+	using reindexer::functions::FunctionVariant;
+	using reindexer::functions::Now;
+
+	struct {
+		std::string_view condition;
+		std::string_view generatedCondition;
+		bool (*isSqlEntry)(const Query&);
+		Query explicitExpressions;
+	} const cases[]{
+		{"flat_array_len(arr) = 5", "flat_array_len(arr) = 5", firstEntryIs<QueryFunctionEntry>,
+		 Query{"ns"}.Where(ArithmeticExpression("flat_array_len(arr)"), CondEq, 5)},
+		{"a > now(sec)", "a > now(sec)", firstEntryIs<QueryFunctionEntry>,
+		 Query{"ns"}.Where("a", CondGt, ArithmeticExpression("now(sec)"))},
+		{"5 > a+1", "a+1 < 5", firstEntryIs<QueryArithmeticEntry>,
+		 Query{"ns"}.Where(ArithmeticExpression("5"), CondGt, ArithmeticExpression("a+1"))},
+		{"5 > a", "a < 5", firstEntryIs<QueryEntry>, Query{"ns"}.Where(ArithmeticExpression("5"), CondGt, std::string{"a"})},
+		{"a = 5", "a = 5", firstEntryIs<QueryEntry>, Query{"ns"}.Where("a", CondEq, ArithmeticExpression("5"))},
+		{"(a) = 5", "a = 5", firstEntryIs<QueryEntry>, Query{"ns"}.Where(ArithmeticExpression("a"), CondEq, 5)},
+		{"a = (b)", "a = b", firstEntryIs<BetweenFieldsQueryEntry>, Query{"ns"}.Where("a", CondEq, ArithmeticExpression("b"))},
+	};
+	for (const auto& [condition, generatedCondition, isSqlEntry, explicitExpressions] : cases) {
+		const auto sql = fmt::format("SELECT * FROM ns WHERE {}", condition);
+		const Query fromSql = Query::FromSQL(sql);
+		EXPECT_TRUE(isSqlEntry(fromSql)) << sql;
+		EXPECT_EQ(fromSql.GetSQL(), fmt::format("SELECT * FROM ns WHERE {}", generatedCondition)) << sql;
+		EXPECT_TRUE(firstEntryIs<QueryArithmeticEntry>(explicitExpressions)) << sql;
+		EXPECT_NE(fromSql, explicitExpressions) << sql;
+		EXPECT_EQ(Query::FromJSON(explicitExpressions.GetJSON()), explicitExpressions) << sql;
+		EXPECT_EQ(binaryRoundTrip(explicitExpressions), explicitExpressions) << sql;
+	}
+	EXPECT_TRUE(firstEntryIs<QueryArithmeticEntry>(Query::FromJSON(Query{"ns"}.Where(FlatArrayLen("arr"), CondEq, 5).GetJSON())));
+	EXPECT_TRUE(firstEntryIs<QueryArithmeticEntry>(Query::FromJSON(Query{"ns"}.Where("a", CondGt, Now{}).GetJSON())));
+}
+
+TEST_F(QueriesApi, BinaryFunctionOperandsFollowComparisonRules) {
+	using reindexer::functions::FunctionVariant;
+	using reindexer::functions::Now;
+
+	Query nowOnLeft{"ns"};
+	Impl(nowOnLeft).AddCondition<reindexer::QueryFunctionEntry>(OpAnd, FunctionVariant{Now{}}, CondGt, VariantArray{Variant{5}});
+	EXPECT_EQ(binaryRoundTrip(nowOnLeft), Query::FromSQL("SELECT * FROM ns WHERE now(sec) > 5"));
+}
+
+TEST_F(QueriesApi, ComparisonErrors) {
+	using reindexer::expressions::ArithmeticExpression;
+	using reindexer::functions::FunctionVariant;
+	using reindexer::functions::Serial;
+
+	const auto errorOf = [](const auto& build) {
+		try {
+			std::ignore = build();
+		} catch (const Error& err) {
+			return err;
+		}
+		return Error{};
+	};
+	const std::pair<std::string_view, std::string_view> sqlErrors[]{
+		{"SELECT * FROM ns WHERE 5 = 'a'", "Expected field or index name, but found 'a' in query, line: 1 column: 27 30"},
+		{"SELECT * FROM ns WHERE 'a' IN (1, 2)", "Expected field or index name, but found '(1, 2)' in query, line: 1 column: 30 36"},
+		{"SELECT * FROM ns WHERE 5 RANGE a",
+		 "Condition RANGE with a value on the left side requires two values or a subquery on the right side, line: 1 column: 25 30"},
+		{"SELECT * FROM ns WHERE (1, 2) RANGE a",
+		 "Condition RANGE with a value on the left side requires two values or a subquery on the right side, line: 1 column: 30 35"},
+		{"SELECT * FROM ns WHERE a RANGE b+1",
+		 "Condition RANGE with a field on the left side requires two values, a subquery or a field on the right side"
+		 ", line: 1 column: 25 30"},
+		{"SELECT * FROM ns WHERE a+1 RANGE b",
+		 "Condition RANGE with an expression on the left side requires two values or a subquery on the right side, line: 1 column: 27 32"},
+		{"SELECT * FROM ns WHERE flat_array_len(arr) RANGE a",
+		 "Condition RANGE with an expression on the left side requires two values or a subquery on the right side, line: 1 column: 43 48"},
+		{"SELECT * FROM ns WHERE (SELECT id FROM ns2) RANGE a",
+		 "Condition RANGE with a subquery on the left side requires two values on the right side, line: 1 column: 44 49"},
+		{"SELECT * FROM ns WHERE flat_array_len(arr) LIKE a",
+		 "Condition LIKE is not supported by arithmetic expressions in WHERE, line: 1 column: 43 47"},
+		{"SELECT * FROM ns WHERE flat_array_len(arr) LIKE now()",
+		 "Condition LIKE is not supported by arithmetic expressions in WHERE, line: 1 column: 43 47"},
+		{"SELECT * FROM ns WHERE a LIKE b+1", "Condition LIKE is not supported by arithmetic expressions in WHERE, line: 1 column: 25 29"},
+	};
+	for (const auto& [sql, message] : sqlErrors) {
+		const auto err = errorOf([&] { return Query::FromSQL(sql); });
+		EXPECT_EQ(err.code(), errParseSQL) << sql;
+		EXPECT_EQ(err.whatStr(), message) << sql;
+	}
+	const auto sub = [] { return Query{"ns2"}.Select("id"); };
+	const std::pair<std::function<Query()>, std::string_view> apiErrors[]{
+		{[&] { return Query{"ns"}.Where(ArithmeticExpression("5"), CondLike, sub()); },
+		 "Condition LIKE is not supported with value on the left side"},
+		{[&] { return Query{"ns"}.Where(sub(), CondRange, ArithmeticExpression("a")); },
+		 "Condition RANGE with a subquery on the left side requires two values on the right side"},
+		{[] { return Query{"ns"}.Where(FunctionVariant{Serial{"a"}}, CondEq, 5); },
+		 "Function 'serial' is not supported as left expression"},
+		{[&] { return Query{"ns"}.Where(FunctionVariant{Serial{"a"}}, CondEq, sub()); },
+		 "Function 'serial' is not supported as left expression"},
+		{[] { return Query{"ns"}.Where("a", CondEq, FunctionVariant{Serial{"b"}}); },
+		 "Function 'serial' is not supported as right expression"},
+		{[&] { return Query{"ns"}.Where(sub(), CondEq, FunctionVariant{Serial{"a"}}); },
+		 "Function 'serial' is not supported as right expression"},
+		{[&] { return Query{"ns"}.Where(sub(), CondAllSet, FunctionVariant{Serial{"a"}}); },
+		 "Function 'serial' is not supported as right expression"},
+		{[&] {
+			 Query query{"ns"}, left = sub(), right = sub();
+			 Impl(query).AddComparison(OpAnd, reindexer::comparison::SubQuery{&left}, CondEq, reindexer::comparison::SubQuery{&right});
+			 return query;
+		 },
+		 "Comparison of two subqueries is not supported"},
+	};
+	for (const auto& [build, message] : apiErrors) {
+		EXPECT_EQ(errorOf(build).whatStr(), message);
+	}
+}
+
+TEST_F(QueriesApi, ArithmeticExpressionTextFromAst) {
+	using reindexer::expressions::ArithmeticExpression;
+	const std::pair<std::string_view, std::string_view> cases[]{
+		{"a + b * c", "a+b*c"},
+		{"(a + b) * c", "(a+b)*c"},
+		{"a*(b+c)", "a*(b+c)"},
+		{"((a)) - (b - c)", "a-(b-c)"},
+		{"(a - b) - c", "a-b-c"},
+		{"a / (b * c)", "a/(b*c)"},
+		{"(a / b) * c", "a/b*c"},
+		{"-(a + b)", "-(a+b)"},
+		{"(-a) * b", "-a*b"},
+		{"-(a * b)", "-(a*b)"},
+		{"+a - +1", "a-1"},
+		{"a--b", "a-(-b)"},
+		{"a - -b * c", "a-(-b*c)"},
+		{"a * -b", "a*-b"},
+		{"-(-a)", "-(-a)"},
+		{"a - -9223372036854775808", "a-(-9223372036854775808)"},
+		{"(-9223372036854775808)*2", "-9223372036854775808*2"},
+		{"a*2.0", "a*2"},
+		{"a*1e5", "a*1e5"},
+		{"a*2.5e1", "a*25e0"},
+		{"a*0.1", "a*0.1"},
+		{"a+1.5e-7", "a+1.5e-07"},
+		{"a+1e400", "a+1e999"},
+		{"id + 1", "id+1"},
+		{R"("id" + 1)", R"("id"+1)"},
+		{R"("true"+"Select"*not)", R"("true"+"Select"*"not")"},
+		{R"(flat_array_len(arr) + flat_array_len("arr")*flat_array_len("a+b"))",
+		 R"(flat_array_len(arr)+flat_array_len("arr")*flat_array_len("a+b"))"},
+		{"flat_array_len(equal_position)-1", R"(flat_array_len("equal_position")-1)"},
+		{"now(msec) - ts", "now(msec)-ts"},
+		{"NOW() / 60", "now()/60"},
+	};
+	for (const auto& [source, text] : cases) {
+		try {
+			const ArithmeticExpression expression{source};
+			EXPECT_EQ(expression.Dump(), text) << source;
+			const ArithmeticExpression parsed{text};
+			EXPECT_EQ(parsed.Dump(), text) << source;
+			EXPECT_EQ(parsed, expression) << source;
+
+			for (const Query& query : {Query{"ns"}.Where(ArithmeticExpression{source}, CondGt, 0),
+									   Query{"ns"}.Where(Query{"other"}.Select("id"), CondLt, ArithmeticExpression{source})}) {
+				const auto sql = query.GetSQL();
+				EXPECT_THAT(sql, ::testing::HasSubstr(text));
+				EXPECT_EQ(Query::FromSQL(sql), query) << sql;
+				EXPECT_EQ(Query::FromJSON(query.GetJSON()), query) << query.GetJSON();
+			}
+		} catch (const std::exception& err) {
+			ADD_FAILURE() << source << ": " << err.what();
+		}
+	}
+	EXPECT_NE(ArithmeticExpression("a-(b-c)"), ArithmeticExpression("a-b-c"));
+	EXPECT_NE(ArithmeticExpression("a/(b*c)"), ArithmeticExpression("a/b*c"));
+	EXPECT_NE(ArithmeticExpression("a*1e5"), ArithmeticExpression("a*100000"));
+}
+
+TEST_F(QueriesApi, UnquotedFieldNamesAreParsedDifferently) {
+	using reindexer::expressions::ArithmeticExpression;
+	const auto parseError = [](auto&& parse) -> std::string {
+		try {
+			std::ignore = parse();
+		} catch (const std::exception& err) {
+			return err.what();
+		}
+		return {};
+	};
+	EXPECT_NE(Query::FromSQL("SELECT * FROM ns WHERE a*b = 1"), Query{"ns"}.Where("a*b", CondEq, 1));
+	EXPECT_NE(Query::FromSQL("SELECT * FROM ns WHERE id = true"), Query{"ns"}.WhereBetweenFields("id", CondEq, "true"));
+	EXPECT_NE(Query::FromSQL("SELECT * FROM ns WHERE id = 123"), Query{"ns"}.WhereBetweenFields("id", CondEq, "123"));
+	EXPECT_THAT(parseError([] { return Query::FromSQL("SELECT * FROM ns WHERE true = 1"); }),
+				::testing::HasSubstr("Expected field or index name"));
+	EXPECT_THAT(parseError([] { return Query::FromSQL("SELECT * FROM ns WHERE flat_array_len(true) = 1"); }),
+				::testing::HasSubstr("Unexpected argument type in expression function"));
+	EXPECT_THAT(
+		parseError([] {
+			return Query::FromJSON(
+				R"json({"namespace":"ns","filters":[{"op":"AND","cond":"EQ","left_expression":{"type":"expression","value":"flat_array_len(a+b)"},"right_expression":{"type":"values","value":2}}]})json");
+		}),
+		::testing::HasSubstr("Unexpected argument type in expression function"));
+	EXPECT_FALSE(parseError([] { return Query::FromSQL("SELECT * FROM ns WHERE a--b > 0"); }).empty());
+}
+
+TEST_F(QueriesApi, QuotedFieldNamesInSql) {
+	using reindexer::functions::FlatArrayLen;
+	for (std::string_view name : {"-1", ".a", "+x", "a/b", "a b", "(a)", "a--b", "[1, 2]", "{abc}", "id = 1 OR x", "имя", "#pk "}) {
+		const auto query = Query{"ns"}.Where(std::string{name}, CondEq, 1);
+		const auto sql = query.GetSQL();
+		EXPECT_EQ(sql, fmt::format(R"(SELECT * FROM ns WHERE "{}" = 1)", name));
+		EXPECT_EQ(Query::FromSQL(sql), query) << sql;
+		EXPECT_EQ(Query::FromJSON(query.GetJSON()), query) << query.GetJSON();
+		const auto function = Query{"ns"}.Where(FlatArrayLen(std::string{name}), CondEq, 1);
+		EXPECT_EQ(function.GetSQL(), fmt::format(R"(SELECT * FROM ns WHERE flat_array_len("{}") = 1)", name));
+		EXPECT_EQ(Query::FromSQL(function.GetSQL()), function) << function.GetSQL();
+	}
+	const auto expression = Query::FromSQL(R"(SELECT * FROM ns WHERE "a b" + "имя" > 1)");
+	EXPECT_EQ(Query::FromSQL(expression.GetSQL()), expression) << expression.GetSQL();
+	EXPECT_THAT(expression.GetSQL(), ::testing::AllOf(::testing::HasSubstr(R"("a b")"), ::testing::HasSubstr(R"("имя")")));
+
+	constexpr std::string_view kNs = "quoted_field_names_ns";
+	rt.OpenNamespace(kNs);
+	DefineNamespaceDataset(
+		kNs, {IndexDeclaration{kFieldNameId, "hash", "int", IndexOpts().PK(), 0}, IndexDeclaration{"-1", "hash", "int", IndexOpts(), 0}});
+	rt.UpsertJSON(kNs, R"json({"id":1,"-1":5,"a b":5,"(a)":5,"a/b":5,"{abc}":5,"имя":5,"#pk1":5,"#pk ":5})json");
+	rt.UpsertJSON(kNs, R"json({"id":2,"-1":6,"a b":6,"(a)":6,"a/b":6,"{abc}":6,"имя":6,"#pk1":6,"#pk ":6})json");
+	const auto selectIds = [this](auto&& select) {
+		QueryResults qr;
+		const auto err = select(qr);
+		EXPECT_TRUE(err.ok()) << err.what();
+		std::vector<int> ids;
+		for (auto it : qr) {
+			ids.push_back(it.GetItem()[kFieldNameId].As<int>());
+		}
+		return ids;
+	};
+	for (std::string_view where : {R"("-1" = 6)", R"("a b" = 6)", R"x("(a)" = 6)x", R"("a/b" = 6)", R"("{abc}" = 6)", R"("имя" = 6)",
+								   R"("a b" + "имя" = 12)", "#pk1 = 6", R"("#pk1" = 6)", R"("#pk " = 6)"}) {
+		const auto sql = fmt::format("SELECT * FROM {} WHERE {}", kNs, where);
+		EXPECT_EQ(selectIds([&](QueryResults& qr) { return rt.reindexer->ExecSQL(sql, qr); }), std::vector<int>{2}) << sql;
+		const auto dsl = Query::FromSQL(sql).GetJSON();
+		EXPECT_EQ(selectIds([&](QueryResults& qr) { return rt.reindexer->Select(Query::FromJSON(dsl), qr); }), std::vector<int>{2}) << dsl;
+	}
+}
+
+TEST_F(QueriesApi, FieldNamesOutsideWhereRoundTrip) {
+	const auto check = [](const std::string& name, const std::string& printed) {
+		const std::pair<Query, std::string> selects[]{
+			{Query{"ns"}.Select(name), fmt::format("SELECT {} FROM ns", printed)},
+			{Query{"ns"}.Select("id", name), fmt::format("SELECT id, {} FROM ns", printed)},
+			{Query{"ns"}.Aggregate(AggMax, {name}), fmt::format("SELECT max({}) FROM ns", printed)},
+			{Query{"ns"}.Distinct(name), fmt::format("SELECT distinct({}), * FROM ns", printed)},
+		};
+		for (const auto& [query, sql] : selects) {
+			EXPECT_EQ(query.GetSQL(), sql);
+			EXPECT_EQ(Query::FromSQL(sql), query) << sql;
+			EXPECT_EQ(Query::FromJSON(query.GetJSON()), query) << query.GetJSON();
+		}
+		const std::pair<Query, std::string> updates[]{
+			{Query{"ns"}.Set(name, 1), fmt::format("UPDATE ns SET {} = 1", printed)},
+			{Query{"ns"}.Drop(name), fmt::format("UPDATE ns DROP {}", printed)},
+		};
+		for (const auto& [query, sql] : updates) {
+			EXPECT_EQ(query.GetSQL(), sql);
+			EXPECT_EQ(Query::FromSQL(sql).GetSQL(), sql);
+		}
+	};
+	for (std::string_view name : {"true", "True", "not", "select", "Select", "123", "a+b", "a-b", "a*b", "A+B", "-1", ".a", "a b", "(a)"}) {
+		check(std::string{name}, fmt::format(R"("{}")", name));
+	}
+	for (std::string_view name : {"id", "nested.field", "arr[*]", "arr[0]", "empty", "and", "MixedCase", "Nested.Field"}) {
+		check(std::string{name}, std::string{name});
+	}
+	EXPECT_EQ(Query::FromSQL("SELECT distinct(Foo, \"Select\"), * FROM ns"), Query{"ns"}.Distinct("Foo", "Select"));
+	EXPECT_EQ(Query{"ns"}.Select("*", "vectors()").GetSQL(), "SELECT *, vectors() FROM ns");
+
+	const auto joinOn = [](const std::string& left, const std::string& right) {
+		return Query{"ns"}.Join(InnerJoin, Query{"other"}, OpAnd, left, CondEq, right);
+	};
+	const auto checkJoin = [&](const std::string& name, const std::string& leftSide, const std::string& rightSide) {
+		const std::pair<Query, std::string> joins[]{
+			{joinOn(name, "id"), fmt::format("SELECT * FROM ns WHERE INNER JOIN other ON {} = other.id", leftSide)},
+			{joinOn("id", name), fmt::format("SELECT * FROM ns WHERE INNER JOIN other ON ns.id = {}", rightSide)},
+		};
+		for (const auto& [query, sql] : joins) {
+			EXPECT_EQ(query.GetSQL(), sql);
+			EXPECT_EQ(Query::FromSQL(sql), query) << sql;
+			EXPECT_EQ(Query::FromJSON(query.GetJSON()), query) << query.GetJSON();
+		}
+		const auto reversed = fmt::format("SELECT * FROM ns WHERE INNER JOIN other ON {} = {}", rightSide, leftSide);
+		EXPECT_EQ(Query::FromSQL(reversed).GetSQL(), reversed);
+	};
+	for (std::string_view name : {"a+b", "a-b", "a*b", "-1", "a b", "(a)"}) {
+		checkJoin(std::string{name}, fmt::format(R"("ns.{}")", name), fmt::format(R"("other.{}")", name));
+	}
+	for (std::string_view name : {"id", "true", "not", "123", "nested.field", "arr[0]"}) {
+		checkJoin(std::string{name}, fmt::format("ns.{}", name), fmt::format("other.{}", name));
+	}
+	EXPECT_THROW(std::ignore = Query::FromSQL("SELECT * FROM ns WHERE INNER JOIN other ON ns.a+b = other.id"), Error);
+}
+
+TEST_F(QueriesApi, AggregationsKeepFieldNameCase) {
+	constexpr std::string_view kNs = "agg_field_case_ns";
+	rt.OpenNamespace(kNs);
+	DefineNamespaceDataset(kNs, {IndexDeclaration{kFieldNameId, "hash", "int", IndexOpts().PK(), 0},
+								 IndexDeclaration{kFieldNameAge, "tree", "int", IndexOpts(), 0}});
+	rt.UpsertJSON(kNs, R"json({"id":1,"age":5,"Foo":10,"Select":20})json");
+	rt.UpsertJSON(kNs, R"json({"id":2,"age":7,"Foo":30,"Select":40})json");
+	const auto maxOf = [&](std::string_view field) {
+		QueryResults qr;
+		const auto err = rt.reindexer->ExecSQL(fmt::format("SELECT MAX({}) FROM {}", field, kNs), qr);
+		EXPECT_TRUE(err.ok()) << field << ": " << err.what();
+		return err.ok() && !qr.GetAggregationResults().empty() ? qr.GetAggregationResults()[0].GetValueOrZero() : -1.0;
+	};
+	EXPECT_EQ(maxOf("Foo"), 30.0);
+	EXPECT_EQ(maxOf(R"("Select")"), 40.0);
+	EXPECT_EQ(maxOf("age"), 7.0);
+	EXPECT_EQ(maxOf("AGE"), 7.0);
+	EXPECT_EQ(maxOf("Age"), 7.0);
+	EXPECT_EQ(maxOf(R"("AGE")"), 7.0);
+	EXPECT_EQ(maxOf(R"("Age")"), 7.0);
+}
+
+TEST_F(QueriesApi, KeywordAndDigitFieldNamesInSql) {
+	constexpr std::string_view kNs = "keyword_fields_ns";
+	constexpr std::string_view kOther = "keyword_fields_other";
+	rt.OpenNamespace(kNs);
+	rt.OpenNamespace(kOther);
+	for (const std::string_view ns : {kNs, kOther}) {
+		DefineNamespaceDataset(ns, {IndexDeclaration{kFieldNameId, "hash", "int", IndexOpts().PK(), 0}});
+	}
+	rt.UpsertJSON(
+		kNs,
+		R"json({"id":1,"and":1,"or":1,"not":1,"empty":2,"join":5,"merge":5,"order":2,"flat_array_len":[1],"0x1A":0,"123a":1,"1":1})json");
+	rt.UpsertJSON(
+		kNs,
+		R"json({"id":2,"and":3,"or":4,"not":4,"empty":1,"join":1,"merge":2,"order":1,"flat_array_len":[1,2],"0x1A":1,"123a":5,"1":7})json");
+	rt.UpsertJSON(
+		kNs,
+		R"json({"id":3,"and":3,"or":2,"not":3,"empty":3,"join":7,"merge":8,"order":3,"flat_array_len":[1,2,4],"0x1A":2,"123a":3,"1":3})json");
+	rt.UpsertJSON(kOther, R"json({"id":1})json");
+	rt.UpsertJSON(kOther, R"json({"id":2})json");
+
+	const auto select = [&](const Query& query, bool ordered) {
+		QueryResults qr;
+		const auto err = rt.reindexer->Select(query, qr);
+		EXPECT_TRUE(err.ok()) << err.what();
+		std::vector<int> ids;
+		for (auto it : qr) {
+			ids.push_back(it.GetItem()[kFieldNameId].As<int>());
+		}
+		if (!ordered) {
+			std::ranges::sort(ids);
+		}
+		return ids;
+	};
+	struct [[nodiscard]] Case {
+		std::string_view clause;
+		std::vector<int> ids;
+		bool ordered{false};
+	};
+	const Case cases[]{
+		{"where 0x1A = 0", {1}},
+		{"where id = 123a", {1, 3}},
+		{R"(where id = "1")", {1, 3}},
+		{"where id = and and and = id", {1, 3}},
+		{"where id = and and not and = or", {3}},
+		{"where and = or", {1}},
+		{"where or = and", {1}},
+		{"where id = not", {1, 3}},
+		{"where id IN not", {1, 3}},
+		{"where id+0 = not", {1, 3}},
+		{"where (select id from {other}) = not", {1}},
+		{"where (select id from {other}) = empty", {1, 2}},
+		{"where empty = (select id from {other})", {1, 2}},
+		{"where flat_array_len(flat_array_len) = flat_array_len", {1, 2}},
+		{"order by order", {2, 1, 3}, true},
+		{"order by not", {1, 3, 2}, true},
+		{"order by field (not, 4)", {2, 1, 3}, true},
+		{"where join = merge merge (select * from {ns} where join = merge) join (select * from {ns}) on {ns}.join={ns}.merge", {1}},
+	};
+	for (const auto& [clause, ids, ordered] : cases) {
+		const auto sql =
+			fmt::format("select * from {} {}", kNs, fmt::format(fmt::runtime(clause), fmt::arg("ns", kNs), fmt::arg("other", kOther)));
+		SCOPED_TRACE(sql);
+		Query query;
+		try {
+			query = Query::FromSQL(sql);
+		} catch (const std::exception& err) {
+			ADD_FAILURE() << err.what();
+			continue;
+		}
+		EXPECT_EQ(select(query, ordered), ids);
+		EXPECT_EQ(select(Query::FromSQL(query.GetSQL()), ordered), ids) << query.GetSQL();
+		EXPECT_EQ(select(Query::FromJSON(query.GetJSON()), ordered), ids) << query.GetJSON();
+	}
+}
+
+TEST_F(QueriesApi, ArithmeticOperandsAreNormalizedLikeSql) {
+	using reindexer::expressions::ArithmeticExpression;
+	using reindexer::functions::FlatArrayLen;
+	const auto sub = [] { return Query{"ns2"}.Select("id"); };
+	const std::pair<Query, Query> cases[]{
+		{Query{"ns"}.Where(ArithmeticExpression("age"), CondGt, sub()), Query{"ns"}.Where("age", CondGt, sub())},
+		{Query{"ns"}.Where(ArithmeticExpression("(age)"), CondRange, sub()), Query{"ns"}.Where("age", CondRange, sub())},
+		{Query{"ns"}.Where(sub(), CondGt, ArithmeticExpression("(age)")), Query{"ns"}.Where(sub(), CondGt, ArithmeticExpression("age"))},
+		{Query{"ns"}.Where(sub(), CondSet, ArithmeticExpression(R"(("select"))")),
+		 Query{"ns"}.Where(sub(), CondSet, ArithmeticExpression(R"("select")"))},
+		{Query{"ns"}.Where(ArithmeticExpression("5"), CondGt, sub()), Query{"ns"}.Where(sub(), CondLt, 5)},
+		{Query{"ns"}.Where(ArithmeticExpression("-5"), CondLe, sub()), Query{"ns"}.Where(sub(), CondGe, -5)},
+		{Query{"ns"}.Where(sub(), CondAllSet, ArithmeticExpression("(-2.5)")), Query{"ns"}.Where(sub(), CondAllSet, -2.5)},
+	};
+	for (const auto& [query, expected] : cases) {
+		EXPECT_EQ(query, expected) << query.GetSQL() << " vs " << expected.GetSQL();
+		EXPECT_EQ(Query::FromSQL(query.GetSQL()), query) << query.GetSQL();
+		EXPECT_EQ(Query::FromJSON(query.GetJSON()), query) << query.GetJSON();
+	}
+	for (const Query& query :
+		 {Query{"ns"}.Where(ArithmeticExpression("2*3"), CondGt, sub()), Query{"ns"}.Where(sub(), CondLt, ArithmeticExpression("-(1+2)")),
+		  Query{"ns"}.Where(sub(), CondLt, ArithmeticExpression("now()-60"))}) {
+		EXPECT_TRUE(Impl(query).Entries().Is<reindexer::SubQueryArithmeticEntry>(0)) << query.GetSQL();
+		EXPECT_EQ(Query::FromSQL(query.GetSQL()), query) << query.GetSQL();
+		EXPECT_EQ(Query::FromJSON(query.GetJSON()), query) << query.GetJSON();
+	}
+	const std::pair<std::string_view, Query> sqlCases[]{
+		{"SELECT * FROM ns WHERE (SELECT id FROM ns2) > age", Query{"ns"}.Where(sub(), CondGt, ArithmeticExpression("age"))},
+		{"SELECT * FROM ns WHERE (SELECT id FROM ns2) <= (age)", Query{"ns"}.Where(sub(), CondLe, ArithmeticExpression("age"))},
+		{R"(SELECT * FROM ns WHERE (SELECT id FROM ns2) = "order")", Query{"ns"}.Where(sub(), CondEq, ArithmeticExpression(R"("order")"))},
+	};
+	for (const auto& [sql, expected] : sqlCases) {
+		EXPECT_EQ(Query::FromSQL(sql), expected) << sql;
+	}
+
+	EXPECT_THROW(std::ignore = Query{"ns"}.Where(sub(), CondRange, ArithmeticExpression("age")), Error);
+	EXPECT_THROW(std::ignore = Query::FromSQL("SELECT * FROM ns WHERE (SELECT id FROM ns2) RANGE age"), Error);
+
+	const auto expectError = [](auto&& build, std::string_view message) {
+		try {
+			std::ignore = build();
+			ADD_FAILURE() << "Expected error: " << message;
+		} catch (const Error& err) {
+			EXPECT_THAT(err.what(), ::testing::HasSubstr(message));
+		}
+	};
+	const auto dslSubqueryField = [](std::string_view cond) {
+		return Query::FromJSON(fmt::format(
+			R"j({{"namespace":"ns","filters":[{{"cond":"{}","subquery":{{"namespace":"ns2","select_filter":["id"]}},"right_expression":{{"type":"field","value":"age"}}}}]}})j",
+			cond));
+	};
+	EXPECT_EQ(dslSubqueryField("GT"), Query{"ns"}.Where(sub(), CondGt, ArithmeticExpression("age")));
+	using SubQueryFieldType = reindexer::SubQueryFieldEntry::SubQueryType;
+	const std::tuple<CondType, SubQueryFieldType, std::string_view> subqueryFieldCases[]{
+		{CondEq, SubQueryFieldType::Right, "SELECT * FROM ns WHERE age = (SELECT id FROM ns2)"},
+		{CondLt, SubQueryFieldType::Right, "SELECT * FROM ns WHERE age > (SELECT id FROM ns2)"},
+		{CondAllSet, SubQueryFieldType::Left, "SELECT * FROM ns WHERE (SELECT id FROM ns2) ALLSET age"},
+	};
+	for (const auto& [cond, subqueryType, sql] : subqueryFieldCases) {
+		const Query query = Query{"ns"}.Where(sub(), cond, ArithmeticExpression("age"));
+		ASSERT_TRUE(Impl(query).Entries().Is<reindexer::SubQueryFieldEntry>(0)) << query.GetSQL();
+		EXPECT_EQ(Impl(query).Entries().Get<reindexer::SubQueryFieldEntry>(0).GetSubqueryType(), subqueryType) << query.GetSQL();
+		EXPECT_EQ(query.GetSQL(), sql);
+		EXPECT_EQ(Query::FromSQL(query.GetSQL()), query) << query.GetSQL();
+		EXPECT_EQ(Query::FromJSON(query.GetJSON()), query) << query.GetJSON();
+	}
+	const Query subqueryAllSetField = Query{"ns"}.Where(sub(), CondAllSet, ArithmeticExpression("age"));
+	EXPECT_TRUE(Impl(subqueryAllSetField).Entries().Is<reindexer::SubQueryFieldEntry>(0));
+	EXPECT_EQ(Query::FromSQL("SELECT * FROM ns WHERE (SELECT id FROM ns2) ALLSET age"), subqueryAllSetField);
+	EXPECT_EQ(dslSubqueryField("ALLSET"), subqueryAllSetField);
+	EXPECT_EQ(Query::FromJSON(subqueryAllSetField.GetJSON()), subqueryAllSetField);
+	EXPECT_EQ(subqueryAllSetField.GetSQL(), "SELECT * FROM ns WHERE (SELECT id FROM ns2) ALLSET age");
+	expectError([&] { return Query{"ns"}.Where("age", CondDWithin, sub()); }, "DWithin between field and subquery");
+	expectError([&] { return Query{"ns"}.Where(sub(), CondDWithin, ArithmeticExpression("age")); }, "DWithin between subquery and field");
+	expectError([&] { return Query{"ns"}.Where(VariantArray{Variant{1}}, CondDWithin, sub()); }, "DWithin between values and subquery");
+	expectError([&] { return Query{"ns"}.Where(FlatArrayLen("a"), CondDWithin, sub()); }, "DWithin between function and subquery");
+	expectError([&] { return Query{"ns"}.Where(Query{"ns2"}.Select("id"), CondDWithin, reindexer::functions::Now()); },
+				"DWithin between subquery and function");
+	expectError([&] { return Query{"ns"}.Where(sub(), CondRange, ArithmeticExpression("age")); },
+				"Condition RANGE with a subquery on the left side requires two values on the right side");
 }
 
 TEST_F(QueriesApi, DslGenerateParse) {
@@ -1235,6 +2809,47 @@ TEST_F(QueriesApi, ArithmeticNowSharesFunctionSnapshotTest) {
 	// NOLINTEND(bugprone-unchecked-optional-access)
 }
 
+TEST_F(QueriesApi, NowAgainstSubqueryIsReplacedWithItsValue) {
+	using reindexer::expressions::ArithmeticExpression;
+	const auto years = [&] { return Query(joinNs).Select(kFieldNameYear); };
+	for (const auto& [query, pushedCond] : std::initializer_list<std::pair<Query, CondType>>{
+			 {Query(default_namespace).Where(years(), CondLt, reindexer::functions::Now()), CondLt},
+			 {Query(default_namespace).Where(ArithmeticExpression("now()"), CondLt, years()), CondGt},
+			 {Query(default_namespace).Where(reindexer::functions::Now(), CondLe, years()), CondGe},
+			 {Query::FromSQL(fmt::format("SELECT * FROM {} WHERE now() < (SELECT {} FROM {})", default_namespace, kFieldNameYear, joinNs)),
+			  CondGt}}) {
+		reindexer::functions::PrecomputedValues precomputedValues;
+		std::optional<Query> queryCopy;
+		reindexer::OptimizeFunctionEntries(query, queryCopy, precomputedValues);
+		if (!queryCopy.has_value()) {
+			ADD_FAILURE() << "Query was not optimized: " << query.GetSQL();
+			continue;
+		}
+		const Query& optimized = *queryCopy;
+		const auto optimizedImpl = Impl(optimized);
+		ASSERT_TRUE(optimizedImpl.Entries().Is<reindexer::SubQueryEntry>(0)) << optimized.GetSQL();
+		const auto& sqe = optimizedImpl.Entries().Get<reindexer::SubQueryEntry>(0);
+		EXPECT_EQ(sqe.Condition(), pushedCond) << optimized.GetSQL();
+		EXPECT_EQ(sqe.Values().size(), 1) << optimized.GetSQL();
+		const auto subQueryImpl = Impl(optimizedImpl.SubQueries()[sqe.QueryIndex()]);
+		EXPECT_EQ(subQueryImpl.Entries().Size(), 0) << optimized.GetSQL();
+		EXPECT_EQ(subQueryImpl.SelectFilters().Fields().size(), 1) << optimized.GetSQL();
+	}
+	for (const Query& query : {Query(default_namespace).Where(ArithmeticExpression("now()-60"), CondGt, years()),
+							   Query(default_namespace).Where(years(), CondLt, ArithmeticExpression("now()-60"))}) {
+		reindexer::functions::PrecomputedValues precomputedValues;
+		std::optional<Query> queryCopy;
+		reindexer::OptimizeFunctionEntries(query, queryCopy, precomputedValues);
+		if (!queryCopy.has_value()) {
+			ADD_FAILURE() << "now() snapshot was not set: " << query.GetSQL();
+			continue;
+		}
+		const auto optimizedImpl = Impl(*queryCopy);
+		EXPECT_TRUE(optimizedImpl.Entries().Is<reindexer::SubQueryArithmeticEntry>(0)) << query.GetSQL();
+		EXPECT_TRUE(optimizedImpl.ExecutionNowNsec().has_value()) << query.GetSQL();
+	}
+}
+
 TEST_F(QueriesApi, ArithmeticNowSnapshotIsSharedAcrossNestedQueries) {
 	using reindexer::expressions::ArithmeticExpression;
 
@@ -1385,6 +3000,172 @@ TEST_F(QueriesApi, ArithmeticDslRoundTripTest) {
 	EXPECT_EQ(Query::FromJSON(query.GetJSON()), query);
 }
 
+TEST_F(QueriesApi, ArithmeticResultsAgreeAcrossApiDslAndSql) {
+	using reindexer::expressions::ArithmeticExpression;
+	FillDefaultNamespace(0, 300, 10);
+	FillTestJoinNamespace(0, 100);
+
+	struct [[nodiscard]] Outcome {
+		Error err;
+		std::vector<int> ids;
+	};
+	const auto collect = [&](Error err, const QueryResults& qr, Query&& q) {
+		Outcome out{std::move(err), {}};
+		if (out.err.ok()) {
+			for (auto& it : qr) {
+				Item item(it.GetItem(false));
+				out.ids.emplace_back(item[kFieldNameId].As<int>());
+			}
+			std::ranges::sort(out.ids);
+			Verify(qr, std::move(q), *rt.reindexer);
+		}
+		return out;
+	};
+	const auto select = [&](const Query& q) {
+		QueryResults qr;
+		auto err = rt.reindexer->Select(q, qr);
+		return collect(std::move(err), qr, Query{q});
+	};
+	const auto selectSql = [&](const std::string& sql) {
+		QueryResults qr;
+		auto err = rt.reindexer->ExecSQL(sql, qr);
+		return collect(std::move(err), qr, Query::FromSQL(sql));
+	};
+	const auto expectSame = [](const Outcome& expected, const Outcome& actual, std::string_view source) {
+		EXPECT_EQ(actual.err.code(), expected.err.code()) << source << ": '" << actual.err.what() << "' vs '" << expected.err.what() << "'";
+		EXPECT_EQ(std::string_view{actual.err.what()}, std::string_view{expected.err.what()}) << source;
+		EXPECT_EQ(actual.ids, expected.ids) << source;
+	};
+	const auto join = [&] { return Query(joinNs); };
+	const auto joinAge = [&](int id) { return join().Select("age").Where("id", CondEq, id); };
+	const auto joinAges = [&] { return join().Select("age").Where("genre", CondLt, 10); };
+	const auto joinYears = [&] { return join().Select("year").Where("genre", CondLt, 10); };
+
+	struct [[nodiscard]] Case {
+		std::string where;
+		Query query;
+		bool fails{false};
+	};
+	const Case cases[]{
+		{"age-10 > (SELECT age FROM {} WHERE id = 5)", Query(default_namespace).Where(ArithmeticExpression("age-10"), CondGt, joinAge(5))},
+		{"age*2 > (SELECT max(age) FROM {} WHERE region < 3)",
+		 Query(default_namespace)
+			 .Where(ArithmeticExpression("age*2"), CondGt, join().Aggregate(AggMax, {"age"}).Where("region", CondLt, 3))},
+		{"year-2000 <= (SELECT max(age) FROM {} WHERE region < 3)",
+		 Query(default_namespace)
+			 .Where(ArithmeticExpression("year-2000"), CondLe, join().Aggregate(AggMax, {"age"}).Where("region", CondLt, 3))},
+		{"rate*10 >= (SELECT avg(age) FROM {})",
+		 Query(default_namespace).Where(ArithmeticExpression("rate*10"), CondGe, join().Aggregate(AggAvg, {"age"}))},
+		{"(SELECT age FROM {} WHERE id = 7) < age+genre",
+		 Query(default_namespace).Where(joinAge(7), CondLt, ArithmeticExpression("age+genre"))},
+		{"(SELECT min(age) FROM {} WHERE region = 1) >= genre/2",
+		 Query(default_namespace)
+			 .Where(join().Aggregate(AggMin, {"age"}).Where("region", CondEq, 1), CondGe, ArithmeticExpression("genre/2"))},
+		{"genre*2 IN (SELECT age FROM {} WHERE id < 30)",
+		 Query(default_namespace).Where(ArithmeticExpression("genre*2"), CondSet, join().Select("age").Where("id", CondLt, 30))},
+		{"age+0 ALLSET (SELECT age FROM {} WHERE id = 3)",
+		 Query(default_namespace).Where(ArithmeticExpression("age+0"), CondAllSet, joinAge(3))},
+		{"age-1 RANGE (SELECT age FROM {} WHERE id IN (1,2) ORDER BY age)",
+		 Query(default_namespace)
+			 .Where(ArithmeticExpression("age-1"), CondRange,
+					join().Select("age").Where("id", CondSet, {1, 2}).Sort("age", SortOrder::Asc))},
+		{"genre < 10 OR 2*3 > (SELECT age FROM {} WHERE id = 1)",
+		 Query(default_namespace).Where("genre", CondLt, 10).Or().Where(ArithmeticExpression("2*3"), CondGt, joinAge(1))},
+		{"genre < 10 OR 10*5+2 > (SELECT age FROM {} WHERE id = 1)",
+		 Query(default_namespace).Where("genre", CondLt, 10).Or().Where(ArithmeticExpression("10*5+2"), CondGt, joinAge(1))},
+		{"genre < 10 OR (SELECT age FROM {} WHERE id = 1) <= 10*5-25",
+		 Query(default_namespace).Where("genre", CondLt, 10).Or().Where(joinAge(1), CondLe, ArithmeticExpression("10*5-25"))},
+		{"genre < 10 OR 6 > (SELECT age FROM {} WHERE genre < 10)",
+		 Query(default_namespace).Where("genre", CondLt, 10).Or().Where(ArithmeticExpression("6"), CondGt, joinAges())},
+		{"genre < 10 OR (SELECT age FROM {} WHERE genre < 10) < -5",
+		 Query(default_namespace).Where("genre", CondLt, 10).Or().Where(joinAges(), CondLt, ArithmeticExpression("-5"))},
+		{"genre < 10 OR (SELECT age FROM {} WHERE genre < 10) ALLSET 6",
+		 Query(default_namespace).Where("genre", CondLt, 10).Or().Where(joinAges(), CondAllSet, ArithmeticExpression("6"))},
+		{"genre < 10 OR 25 > (SELECT age FROM {} WHERE genre < 10)",
+		 Query(default_namespace).Where("genre", CondLt, 10).Or().Where(joinAges(), CondLt, 25)},
+		{"genre < 10 OR -5 > (SELECT age FROM {} WHERE genre < 10)",
+		 Query(default_namespace).Where("genre", CondLt, 10).Or().Where(joinAges(), CondLt, -5)},
+		{"genre < 10 AND now() > (SELECT year FROM {} WHERE id = 1)",
+		 Query(default_namespace)
+			 .Where("genre", CondLt, 10)
+			 .Where(ArithmeticExpression("now()"), CondGt, join().Select("year").Where("id", CondEq, 1))},
+		{"genre < 10 OR now() < (SELECT year FROM {} WHERE id = 1)",
+		 Query(default_namespace)
+			 .Where("genre", CondLt, 10)
+			 .Or()
+			 .Where(ArithmeticExpression("now()"), CondLt, join().Select("year").Where("id", CondEq, 1))},
+		{"genre < 10 OR now() > (SELECT year FROM {} WHERE genre < 10)",
+		 Query(default_namespace).Where("genre", CondLt, 10).Or().Where(ArithmeticExpression("now()"), CondGt, joinYears())},
+		{"genre < 10 OR now()-60 > (SELECT year FROM {} WHERE genre < 10)",
+		 Query(default_namespace).Where("genre", CondLt, 10).Or().Where(ArithmeticExpression("now()-60"), CondGt, joinYears()), true},
+		{"genre < 10 OR now()-60 > (SELECT year FROM {} WHERE id = 1)",
+		 Query(default_namespace)
+			 .Where("genre", CondLt, 10)
+			 .Or()
+			 .Where(ArithmeticExpression("now()-60"), CondGt, join().Select("year").Where("id", CondEq, 1))},
+		{"genre < 10 OR (SELECT year FROM {} WHERE id = 1) < now()-60",
+		 Query(default_namespace)
+			 .Where("genre", CondLt, 10)
+			 .Or()
+			 .Where(join().Select("year").Where("id", CondEq, 1), CondLt, ArithmeticExpression("now()-60"))},
+		{"genre < 10 OR (SELECT year FROM {} WHERE genre < 10) < now()",
+		 Query(default_namespace).Where("genre", CondLt, 10).Or().Where(joinYears(), CondLt, reindexer::functions::Now())},
+		{"genre < 10 OR (SELECT year FROM {} WHERE genre < 10) < now()-60",
+		 Query(default_namespace).Where("genre", CondLt, 10).Or().Where(joinYears(), CondLt, ArithmeticExpression("now()-60")), true},
+		{"genre < 10 OR (SELECT year FROM {} WHERE genre < 10) > now()-60",
+		 Query(default_namespace).Where("genre", CondLt, 10).Or().Where(joinYears(), CondGt, ArithmeticExpression("now()-60")), true},
+		{"genre < 10 OR now() > (SELECT year FROM {} WHERE id < 0)",
+		 Query(default_namespace)
+			 .Where("genre", CondLt, 10)
+			 .Or()
+			 .Where(ArithmeticExpression("now()"), CondGt, join().Select("year").Where("id", CondLt, 0))},
+		{"year < now()-60", Query(default_namespace).Where("year", CondLt, ArithmeticExpression("now()-60"))},
+		{"now()-60 > year", Query(default_namespace).Where(ArithmeticExpression("now()-60"), CondGt, "year")},
+		{"age+year < now()-60", Query(default_namespace).Where(ArithmeticExpression("age+year"), CondLt, ArithmeticExpression("now()-60"))},
+		{"(SELECT age FROM {} WHERE id = 2) < flat_array_len(packages)+genre",
+		 Query(default_namespace).Where(joinAge(2), CondLt, ArithmeticExpression("flat_array_len(packages)+genre"))},
+		{"NOT age*2 > (SELECT max(age) FROM {} WHERE region = 0)",
+		 Query(default_namespace)
+			 .Not()
+			 .Where(ArithmeticExpression("age*2"), CondGt, join().Aggregate(AggMax, {"age"}).Where("region", CondEq, 0))},
+		{"id < 150 AND (age+genre > (SELECT max(age) FROM {}) OR genre = 1)",
+		 Query(default_namespace)
+			 .Where("id", CondLt, 150)
+			 .OpenBracket()
+			 .Where(ArithmeticExpression("age+genre"), CondGt, join().Aggregate(AggMax, {"age"}))
+			 .Or()
+			 .Where("genre", CondEq, 1)
+			 .CloseBracket()},
+		{"age+1 > (SELECT age FROM {} WHERE genre < 10)", Query(default_namespace).Where(ArithmeticExpression("age+1"), CondGt, joinAges()),
+		 true},
+		{"2*3 > (SELECT age FROM {} WHERE genre < 10)", Query(default_namespace).Where(ArithmeticExpression("2*3"), CondGt, joinAges()),
+		 true},
+		{"(SELECT age FROM {} WHERE genre < 10) < 2*3", Query(default_namespace).Where(joinAges(), CondLt, ArithmeticExpression("2*3")),
+		 true},
+		{"6+0 > (SELECT age FROM {} WHERE genre < 10)", Query(default_namespace).Where(ArithmeticExpression("6+0"), CondGt, joinAges()),
+		 true},
+		{"2*3 IN (SELECT age FROM {} WHERE genre < 10)", Query(default_namespace).Where(ArithmeticExpression("2*3"), CondSet, joinAges())},
+		{"genre < 10 OR 2*3 ALLSET (SELECT age FROM {} WHERE id = 1)",
+		 Query(default_namespace).Where("genre", CondLt, 10).Or().Where(ArithmeticExpression("2*3"), CondAllSet, joinAge(1))},
+		{"age+1 > (SELECT age FROM {} WHERE id < 0)",
+		 Query(default_namespace).Where(ArithmeticExpression("age+1"), CondGt, join().Select("age").Where("id", CondLt, 0)), true},
+		{"2*3 > age", Query(default_namespace).Where(ArithmeticExpression("2*3"), CondGt, "age")},
+		{"age < 10*2+5", Query(default_namespace).Where("age", CondLt, ArithmeticExpression("10*2+5"))},
+		{"10000+3 > packages", Query(default_namespace).Where(ArithmeticExpression("10000+3"), CondGt, "packages")},
+		{"age*2 > year-2000", Query(default_namespace).Where(ArithmeticExpression("age*2"), CondGt, ArithmeticExpression("year-2000"))},
+	};
+
+	for (const auto& c : cases) {
+		const std::string sql = fmt::format("SELECT * FROM {} WHERE {}", default_namespace, fmt::format(fmt::runtime(c.where), joinNs));
+		SCOPED_TRACE(sql);
+		const Outcome api = select(c.query);
+		EXPECT_EQ(!api.err.ok(), c.fails) << api.err.what();
+		expectSame(api, select(Query::FromJSON(c.query.GetJSON())), "DSL");
+		expectSame(api, selectSql(sql), "SQL");
+		expectSame(api, select(Query::FromSQL(c.query.GetSQL())), "GetSQL");
+	}
+}
+
 static std::vector<int> generateForcedSortOrder(int maxValue, size_t size) {
 	std::set<int> res;
 	while (res.size() < size) {
@@ -1430,6 +3211,33 @@ TEST_F(QueriesApi, ForcedSortOffsetTest) {
 							 .Limit(limit),
 						 kFieldNameColumnHash, expectedResultsMult.first, kFieldNameColumnTree, expectedResultsMult.second);
 	}
+}
+
+TEST_F(ReindexerApi, LocalMulticolumnSortCollateASCII) {
+	constexpr std::string_view ns = "local_sort_collate_ascii";
+	rt.OpenNamespace(ns);
+	rt.AddIndex(ns, {"id", {"id"}, "hash", "int", IndexOpts{}.PK()});
+	rt.AddIndex(ns, {"name", {"name"}, "hash", "string", IndexOpts{}.SetCollateMode(CollateASCII)});
+	rt.AddIndex(ns, {"priority", {"priority"}, "hash", "int", IndexOpts{}});
+	rt.UpsertJSON(ns, R"({"id":1,"name":"a","priority":20})");
+	rt.UpsertJSON(ns, R"({"id":2,"name":"B","priority":20})");
+	rt.UpsertJSON(ns, R"({"id":3,"name":"A","priority":10})");
+	rt.UpsertJSON(ns, R"({"id":4,"name":"b","priority":10})");
+	rt.UpsertJSON(ns, R"({"id":5,"name":"c","priority":20})");
+	rt.UpsertJSON(ns, R"({"id":6,"name":"c","priority":10})");
+
+	const auto checkOrder = [&](const Query& query, const std::vector<int>& expected) {
+		SCOPED_TRACE(query.GetSQL());
+		auto qr = rt.Select(query);
+		std::vector<int> actual;
+		for (auto it : qr) {
+			actual.emplace_back(it.GetItem()["id"].As<int>());
+		}
+		EXPECT_EQ(actual, expected);
+	};
+	checkOrder(Query(ns).Sort("name", SortOrder::Asc).Sort("priority", SortOrder::Asc), {3, 1, 4, 2, 6, 5});
+	// Sort the forced group by priority, then the remaining rows by name with CollateASCII and priority.
+	checkOrder(Query(ns).Sort("name", SortOrder::Asc, {Variant{"c"}}).Sort("priority", SortOrder::Asc), {6, 5, 3, 1, 4, 2});
 }
 
 TEST_F(QueriesApi, ForcedSortByValuesOfWrongTypes) {
@@ -1816,13 +3624,13 @@ TEST_F(QueriesApi, TestCsvProcessingWithSchema) {
 				for (int i = 0; i < 5; ++i) {
 					data0.Put(fmt::format("Object_{}", i), fmt::format("object_data_0_{}", i));
 				}
-				data0.Put("Quoted Field lvl0", std::string("\"obj_quoted_field(\"this is quoted too\")\""));
+				data0.Put("Quoted Field lvl0", "\"obj_quoted_field(\"this is quoted too\")\"");
 				{
 					auto data1 = data0.Object(fmt::format("Object_level1_id_{}", id));
 					for (int j = 0; j < 5; ++j) {
 						data1.Put(fmt::format("objectData1 {}", j), fmt::format("objectData1 {}", j));
 					}
-					data1.Put("Quoted Field lvl1", std::string("\"obj_quoted_field(\"this is quoted too\")\""));
+					data1.Put("Quoted Field lvl1", "\"obj_quoted_field(\"this is quoted too\")\"");
 				}
 			}
 		}
@@ -2247,6 +4055,27 @@ TEST_F(QueriesApi, SerializeDeserialize) {
 			.Where(reindexer::expressions::ArithmeticExpression("now(sec)-" + std::string(kFieldNameAge)), CondLt,
 				   VariantArray{Variant{100}})
 			.CloseBracket(),
+		Query(default_namespace)
+			.Where(reindexer::expressions::ArithmeticExpression(std::string(kFieldNameAge) + "+1"), CondGt,
+				   Query(joinNs).Select(kFieldNameAge).Where(kFieldNameId, CondEq, 1)),
+		Query(default_namespace)
+			.Where(Query(joinNs).Select(kFieldNameAge).Where(kFieldNameId, CondEq, 1), CondLe,
+				   reindexer::expressions::ArithmeticExpression(std::string(kFieldNameYear) + "-2000")),
+		Query(default_namespace).Where(reindexer::expressions::ArithmeticExpression("now()"), CondGt, Query(joinNs).Select(kFieldNameYear)),
+		Query(default_namespace)
+			.Where(Query(joinNs).Select(kFieldNameYear), CondLt, reindexer::expressions::ArithmeticExpression("now()-60")),
+		Query(default_namespace).Where(Query(joinNs).Select(kFieldNameYear), CondLt, reindexer::functions::Now()),
+		Query(default_namespace)
+			.Where(reindexer::functions::FlatArrayLen(std::string(kFieldNamePackages)), CondEq,
+				   Query(joinNs).Select(kFieldNameAge).Where(kFieldNameId, CondEq, 1)),
+		Query(default_namespace)
+			.Where(kFieldNameGenre, CondEq, 5)
+			.Or()
+			.OpenBracket()
+			.Not()
+			.Where(Query(joinNs).Select(kFieldNameAge), CondEq,
+				   reindexer::expressions::ArithmeticExpression(std::string(kFieldNameAge) + "*2"))
+			.CloseBracket(),
 	};
 	for (Query& q : queries) {
 		reindexer::WrSerializer wser;
@@ -2432,7 +4261,27 @@ TEST_F(QueriesApi, DeserializeRejectsBogusValuesCount) {
 		wser.PutVarUint(CondEq);
 		wser.PutVarUint(ExpressionTypeValues);
 		wser.PutVarUint(0);
-		expectParseBin(wser, "Unsupported type of left expression", errLogic);
+		expectParseBin(wser, "Condition = requires at least one value on the left side", errParams);
+	}
+	{
+		reindexer::WrSerializer wser;
+		wser.PutVarUint(QueryFormatV2);
+		wser.PutVString(default_namespace);
+		wser.PutVarUint(QueryExpressions);
+		wser.PutVarUint(ExpressionTypeValues);
+		wser.PutVarUint(1);
+		wser.PutVariant(reindexer::Variant{1});
+		wser.PutVarUint(OpAnd);
+		wser.PutVarUint(CondEq);
+		wser.PutVarUint(ExpressionTypeValues);
+		wser.PutVarUint(1);
+		wser.PutVariant(reindexer::Variant{1});
+		wser.PutVarUint(QueryEnd);
+		wser.PutVarUint(0);
+		wser.PutVarUint(0);
+		reindexer::Serializer rser(wser.Slice());
+		EXPECT_EQ(QueryImpl::Deserialize(rser, QueryFormatV2),
+				  Query::FromSQL(fmt::format("SELECT * FROM {} WHERE 1 = 1", default_namespace)));
 	}
 }
 
@@ -2835,12 +4684,14 @@ TEST_F(QueriesApi, NowFunctionTest) {
 		item[kFieldNameId] = i;
 		item[kFieldNameStartTime] = nowSeconds + 60;
 		Upsert(default_namespace, item);
+		saveItem(std::move(item), default_namespace);
 	}
 	for (int i = 100; i < 200; ++i) {
 		Item item = NewItem(default_namespace);
 		item[kFieldNameId] = i;
 		item[kFieldNameStartTime] = nowSeconds - 60;
 		Upsert(default_namespace, item);
+		saveItem(std::move(item), default_namespace);
 	}
 	{
 		QueryResults qr{rt.Select(Query(default_namespace).Where(kFieldNameStartTime, CondGt, reindexer::functions::Now()))};
@@ -2873,6 +4724,18 @@ TEST_F(QueriesApi, NowFunctionTest) {
 		}
 		ASSERT_EQ(it1, qr1.end());
 		ASSERT_EQ(it2, qr2.end());
+	}
+	const struct {
+		int id;
+		CondType cond;
+		size_t count;
+	} subqueryOnTheLeftCases[]{{0, CondGt, 200}, {0, CondLt, 0}, {100, CondLt, 200}, {100, CondGe, 0}};
+	for (const auto& [id, cond, count] : subqueryOnTheLeftCases) {
+		Query query = Query(default_namespace)
+						  .Where(Query(default_namespace).Select(kFieldNameStartTime).Where(kFieldNameId, CondEq, id), cond,
+								 reindexer::functions::Now());
+		EXPECT_EQ(rt.Select(query).Count(), count) << query.GetSQL();
+		ExecuteAndVerify(query);
 	}
 }
 
@@ -3057,6 +4920,9 @@ TEST_F(QueriesApi, MergeUserSort) {
 		rt.UpsertJSON(nsAscii, R"({"id":12,"name":"C"})");
 		QueryResults qr = rt.Select(Query(nsNone).Merge(Query(nsAscii)).Sort("name", SortOrder::Asc));
 		EXPECT_EQ(idsOf(qr), (std::vector<int>{10, 1, 12, 2, 11}));
+		// An empty first namespace must not supply its collation to the remaining rows.
+		QueryResults emptyFirst = rt.Select(Query(nsNone).Where("id", CondEq, -1).Merge(Query(nsAscii)).Sort("name", SortOrder::Asc));
+		EXPECT_EQ(idsOf(emptyFirst), (std::vector<int>{10, 11, 12}));
 	}
 	{
 		// A string forced value is converted to each namespace's index type, so "10" matches both int 10 and int64 10.

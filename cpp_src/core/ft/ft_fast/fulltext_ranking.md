@@ -25,7 +25,7 @@ The scoring pipeline works as follows:
 
 2. **Derived variants.** When the engine generates alternative forms of a term, it adjusts `proc` using coefficients from [Base ranking config](../../../../fulltext.md#base-ranking-config). Each coefficient is effectively `configValue / FullMatch`, capped at 1.0:
    - keyboard layout correction: `proc *= KbLayoutCoeff()` (whether kb-layout variants are generated depends on `EnableKbLayout`, including heuristic skip for heavy prefix/suffix queries; see [Wrong keyboard layout](../../../../fulltext.md#wrong-keyboard-layout))
-   - translit: `proc *= TranslitCoeff()`
+   - transliteration multiplies `proc` by `TranslitCoeff()`. Variants derived solely from keyboard layout correction skip this step. When several typo corrections yield the same indexed word, the engine keeps the highest `proc` and allows transliteration if any of the paths allows it.
    - synonym: `proc *= SynonymsCoeff()`
    - term split by `EnableTermsSplit`: each part gets `(proc / 2) * SplitCoeff()`
    - term split by `WordPartDelimiters`: `proc *= DelimitedCoeff()`

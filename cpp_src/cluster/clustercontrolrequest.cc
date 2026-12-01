@@ -1,5 +1,6 @@
 #include "clustercontrolrequest.h"
 #include "core/cjson/jsonbuilder.h"
+#include "estl/overloaded.h"
 #include "gason/gason.h"
 
 namespace reindexer {
@@ -13,7 +14,17 @@ void ClusterControlRequestData::GetJSON(WrSerializer& ser) const {
 							  auto payloadBuilder = request.Object("payload");
 							  d.GetJSON(payloadBuilder);
 						  },
-						  [this](const ForceElectionsCommand) { assertrx_throw(Type::ForceElections == Type(type)); }},
+						  [this](const ForceElectionsCommand) { assertrx_throw(Type::ForceElections == Type(type)); },
+						  [&request, this](const ApplyLeaderAsyncReplConfigCommand& d) {
+							  assertrx_throw(Type::ApplyLeaderAsyncReplConfig == Type(type));
+							  auto payloadBuilder = request.Object("payload");
+							  d.GetJSON(payloadBuilder);
+						  },
+						  [&request, this](const GetAsyncReplConfigSourceCommand& d) {
+							  assertrx_throw(Type::GetAsyncReplConfigSource == Type(type));
+							  auto payloadBuilder = request.Object("payload");
+							  d.GetJSON(payloadBuilder);
+						  }},
 			   data);
 }
 Error ClusterControlRequestData::FromJSON(std::span<char> json) noexcept {
@@ -32,6 +43,18 @@ Error ClusterControlRequestData::FromJSON(std::span<char> json) noexcept {
 				data = ForceElectionsCommand{};
 				break;
 			}
+			case Type::ApplyLeaderAsyncReplConfig: {
+				data = ApplyLeaderAsyncReplConfigCommand{};
+				const auto& payloadNode = node["payload"];
+				std::get<ApplyLeaderAsyncReplConfigCommand>(data).FromJSON(payloadNode);
+				break;
+			}
+			case Type::GetAsyncReplConfigSource: {
+				data = GetAsyncReplConfigSourceCommand{};
+				const auto& payloadNode = node["payload"];
+				std::get<GetAsyncReplConfigSourceCommand>(data).FromJSON(payloadNode);
+				break;
+			}
 			case Type::Empty:
 			default:
 				return Error(errParams, "Unknown cluster command request. Command type [{}].", int(commandType));
@@ -47,5 +70,14 @@ Error ClusterControlRequestData::FromJSON(std::span<char> json) noexcept {
 
 void SetClusterLeaderCommand::GetJSON(JsonBuilder& json) const { json.Put("leaderId", leaderServerId); }
 void SetClusterLeaderCommand::FromJSON(const gason::JsonNode& payload) { leaderServerId = payload["leaderId"].As<int>(); }
+
+void AsyncReplConfigSource::GetJSON(JsonBuilder& json) const {
+	json.Put("config", config);
+	json.Put("source_id", sourceId);
+}
+void AsyncReplConfigSource::FromJSON(const gason::JsonNode& payload) {
+	config = payload["config"].As<std::string>();
+	sourceId = payload["source_id"].As<int64_t>(ShardingSourceId::NotSet);
+}
 
 }  // namespace reindexer

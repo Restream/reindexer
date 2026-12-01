@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/function/expression_ast.h"
+#include "core/function/function.h"
 
 #include <string>
 #include <string_view>
@@ -11,24 +12,29 @@ class WrSerializer;
 
 namespace expressions {
 
-/// Arithmetic expression: Bison-parsed AST + source string.
+/// Arithmetic expression: Bison-parsed AST + its text.
 class [[nodiscard]] ArithmeticExpression {
 public:
 	ArithmeticExpression() = default;
 	explicit ArithmeticExpression(std::string_view expr);
+	explicit ArithmeticExpression(const functions::FlatArrayLen& function);
 
 	void Serialize(WrSerializer& ser) const;
 
-	std::string Dump() const { return source_; }
-	std::string_view Source() const noexcept { return source_; }
+	const std::string& Dump() const& noexcept { return text_; }
 	const ExpressionAst& Ast() const noexcept { return ast_; }
 	bool UsesNow() const noexcept { return usesNow_; }
+	std::optional<functions::FunctionVariant> AsWhereFunction() const;
+	std::optional<std::string_view> AsField() const noexcept;
+	std::optional<Variant> AsLiteral() const;
 
-	bool operator==(const ArithmeticExpression& other) const noexcept { return source_ == other.source_; }
+	bool operator==(const ArithmeticExpression& other) const noexcept { return text_ == other.text_; }
+
+	const std::string& Dump() const&& = delete;
 
 private:
 	ExpressionAst ast_;
-	std::string source_;
+	std::string text_;
 	bool usesNow_{false};
 };
 

@@ -1,5 +1,6 @@
 #include <stdlib.h>
 #include <bit>
+#include <functional>
 #include <type_traits>
 
 #include "core/cjson/baseencoder.h"
@@ -18,6 +19,7 @@
 #include "core/namespace/stringsholder.h"
 #include "core/payload/payload_access.h"
 #include "core/queryresults/fields_filter.h"
+#include "payload_key.h"
 #include "payloadiface.h"
 #include "payloadvalue.h"
 #include "tools/unaligned.h"
@@ -450,7 +452,7 @@ std::string PayloadIface<T>::Dump(const TagsMatcher* tm) const {
 		printString += ": ";
 
 		if (Type().Field(i).IsArray()) {
-			printString += "[";
+			printString += '[';
 		}
 		for (size_t j = 0; j < fieldValues.size(); ++j) {
 			auto& fieldValue = fieldValues[j];
@@ -493,7 +495,7 @@ std::string PayloadIface<T>::Dump(const TagsMatcher* tm) const {
 			}
 		}
 		if (Type().Field(i).IsArray()) {
-			printString += "]";
+			printString += ']';
 		}
 		if (i != NumFields() - 1) {
 			printString += ", ";
@@ -519,37 +521,7 @@ std::string PayloadIface<const PayloadValue>::GetJSON(const TagsMatcher& tm, con
 // Get fields hash
 template <typename T>
 size_t PayloadIface<T>::GetHash(const FieldsSet& fields) const {
-	uint64_t ret = 0;
-	VariantArray keys1;
-	size_t tagPathIdx = 0;
-	for (auto field : fields) {
-		ret *= kHashMagic;
-		if (field != IndexValueType::SetByJsonPath) {
-			auto& f = t_.Field(field);
-			if (f.IsArray()) {
-				const auto arr = payload_access::readArrayMeta(v_->Ptr(), f.Offset());
-				ret ^= arr.len;
-				uint8_t* p = v_->Ptr() + arr.offset;
-				for (int i = 0; i < arr.len; i++, p += f.ElemSizeof()) {
-					ret ^= PayloadFieldValue(f, p).Hash();
-				}
-			} else {
-				assertrx_dbg(!f.Type().IsSame(KeyValueType::FloatVector{}));  // Calculation is not implemented for float vector
-				ret ^= Field(field).Hash();
-			}
-		} else {
-			assertrx(tagPathIdx < fields.getTagsPathsLength());
-			if (fields.isTagsPathIndexed(tagPathIdx)) {
-				const IndexedTagsPath& tagsPath = fields.getIndexedTagsPath(tagPathIdx++);
-				GetByJsonPath(tagsPath, keys1, KeyValueType::Undefined{});
-			} else {
-				const TagsPath& tagsPath = fields.getTagsPath(tagPathIdx++);
-				GetByJsonPath(tagsPath, keys1, KeyValueType::Undefined{});
-			}
-			ret ^= keys1.Hash();
-		}
-	}
-	return ret;
+	return payload_key::Hash(ConstPayload{t_, *v_}, fields, [](const VariantArray& values) { return values.Hash(); });
 }
 
 // Get complete hash
@@ -590,48 +562,7 @@ uint64_t PayloadIface<T>::GetChecksum(
 
 template <typename T>
 bool PayloadIface<T>::IsEQ(const T& other, const FieldsSet& fields) const {
-	size_t tagPathIdx = 0;
-	PayloadIface<const T> o(t_, other);
-	VariantArray keys1, keys2;
-	for (auto field : fields) {
-		if (field != IndexValueType::SetByJsonPath) {
-			auto& f = t_.Field(field);
-			if (f.IsArray()) {
-				const auto arr1 = payload_access::readArrayMeta(v_->Ptr(), f.Offset());
-				const auto arr2 = payload_access::readArrayMeta(o.v_->Ptr(), f.Offset());
-				if (arr1.len != arr2.len) {
-					return false;
-				}
-
-				uint8_t* p1 = v_->Ptr() + arr1.offset;
-				uint8_t* p2 = o.v_->Ptr() + arr2.offset;
-
-				for (int i = 0; i < arr1.len; i++, p1 += f.ElemSizeof(), p2 += f.ElemSizeof()) {
-					if (!PayloadFieldValue(f, p1).IsEQ(PayloadFieldValue(f, p2))) {
-						return false;
-					}
-				}
-			} else {
-				if (!Field(field).IsEQ(o.Field(field))) {
-					return false;
-				}
-			}
-		} else {
-			if (fields.isTagsPathIndexed(tagPathIdx)) {
-				const IndexedTagsPath& tagsPath = fields.getIndexedTagsPath(tagPathIdx++);
-				GetByJsonPath(tagsPath, keys1, KeyValueType::Undefined{});
-				o.GetByJsonPath(tagsPath, keys2, KeyValueType::Undefined{});
-			} else {
-				const TagsPath& tagsPath = fields.getTagsPath(tagPathIdx++);
-				GetByJsonPath(tagsPath, keys1, KeyValueType::Undefined{});
-				o.GetByJsonPath(tagsPath, keys2, KeyValueType::Undefined{});
-			}
-			if (keys1 != keys2) {
-				return false;
-			}
-		}
-	}
-	return true;
+	return payload_key::Equal(ConstPayload{t_, *v_}, ConstPayload{t_, other}, fields, std::equal_to<VariantArray>{});
 }
 
 template <typename T>

@@ -173,9 +173,7 @@ CostCalcResults calculateNormalCost(const QueryEntries& qentries, const SelectCt
 		next = qentries.Next(i);
 		const bool calculateEntry = CostCalculator.OnNewEntry(qentries, i, next);
 		qentries.Visit(
-			i,
-			[] RX_PRE_LMBD_ALWAYS_INLINE(const concepts::OneOf<SubQueryEntry, SubQueryFieldEntry, SubQueryFunctionEntry> auto&)
-				RX_POST_LMBD_ALWAYS_INLINE { throw_as_assert; },
+			i, [] RX_PRE_LMBD_ALWAYS_INLINE(const AnySubQueryEntry auto&) RX_POST_LMBD_ALWAYS_INLINE { throw_as_assert; },
 			Skip<AlwaysFalse, AlwaysTrue, MultiDistinctQueryEntry, QueryFunctionEntry, QueryArithmeticEntry>{},
 			[&CostCalculator] RX_PRE_LMBD_ALWAYS_INLINE(
 				const concepts::OneOf<QueryEntriesBracket, JoinQueryEntry, BetweenFieldsQueryEntry, KnnQueryEntry> auto&)
@@ -254,8 +252,7 @@ size_t calculateOptimizedCost(size_t costNormal, const QueryEntries& qentries, c
 		}
 		qentries.Visit(
 			i, Skip<AlwaysFalse, AlwaysTrue, MultiDistinctQueryEntry>{},
-			[] RX_PRE_LMBD_ALWAYS_INLINE(const concepts::OneOf<SubQueryEntry, SubQueryFieldEntry, SubQueryFunctionEntry> auto&)
-				RX_POST_LMBD_ALWAYS_INLINE { throw_as_assert; },
+			[] RX_PRE_LMBD_ALWAYS_INLINE(const AnySubQueryEntry auto&) RX_POST_LMBD_ALWAYS_INLINE { throw_as_assert; },
 			[&CostCalculator] RX_PRE_LMBD_ALWAYS_INLINE(
 				const concepts::OneOf<QueryEntriesBracket, JoinQueryEntry, BetweenFieldsQueryEntry, KnnQueryEntry, QueryFunctionEntry,
 									  QueryArithmeticEntry> auto&) RX_POST_LMBD_ALWAYS_INLINE noexcept { CostCalculator.MarkInapposite(); },
@@ -378,9 +375,7 @@ static void findOrderedIndexes(QueryEntries::const_iterator begin, QueryEntries:
 	bool hasUnorderedConds = false;
 	for (auto it = begin; it != end; ++it) {
 		const auto foundIdx = it->Visit(
-			[](const concepts::OneOf<SubQueryEntry, SubQueryFieldEntry, SubQueryFunctionEntry> auto&) -> FoundIndexInfo {
-				throw_as_assert;
-			},
+			[](const AnySubQueryEntry auto&) -> FoundIndexInfo { throw_as_assert; },
 			[&](const QueryEntry& entry) -> FoundIndexInfo {
 				// Consider only isolated root entries with ordered indexes
 				if (!entry.IsFieldIndexed()) {

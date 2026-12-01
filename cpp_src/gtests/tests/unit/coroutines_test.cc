@@ -390,7 +390,7 @@ TEST(Coroutines, FIFOChannels) {
 		terminationOrder.emplace_back(current());
 		std::ignore = chEnd.pop();
 	});
-	constexpr unsigned kPushRountinesBatch = 5;
+	constexpr size_t kPushRountinesBatch = 5;
 	constexpr unsigned kIntermediateReadSize = 2;
 	ASSERT_GT(ch.capacity(), kIntermediateReadSize);  // Particular read is essential test condition
 	ASSERT_LT(ch.capacity(), kPushRountinesBatch);	  // Channel overflow is essential test condition

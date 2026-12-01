@@ -42,8 +42,9 @@ Error RaftClient::SuggestLeader(const NodeData& suggestion, NodeData& response) 
 }
 
 Error RaftClient::SetDesiredLeaderId(int nextLeaderId) noexcept {
+	ClusterControlResponseData response;
 	RETURN_RESULT_NOEXCEPT(
-		impl_->ClusterControlRequest(ClusterControlRequestData{SetClusterLeaderCommand{nextLeaderId}}, ctx_.WithLSN(lsn_t{0})));
+		impl_->ClusterControlRequest(ClusterControlRequestData{SetClusterLeaderCommand{nextLeaderId}}, response, ctx_.WithLSN(lsn_t{0})));
 }
 
 Error RaftClient::LeadersPing(const NodeData& leader) noexcept {

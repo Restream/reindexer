@@ -54,12 +54,13 @@
 // Unqualified %code blocks.
 #line 29 "expression.y"
 
+	#include <limits>
 	#include <utility>
 	namespace reindexer::expr_yy {
 	Parser::symbol_type yylex(reindexer::ExprParseContext& ctx);
 	}  // namespace reindexer::expr_yy
 
-#line 62 "expression_yy.cc"
+#line 63 "expression_yy.cc"
 
 
 #ifndef YY_
@@ -133,7 +134,7 @@
 
 #line 6 "expression.y"
 namespace reindexer { namespace expr_yy {
-#line 136 "expression_yy.cc"
+#line 137 "expression_yy.cc"
 
   /// Build a parser object.
   Parser::Parser (reindexer::ExprParseContext& ctx_yyarg)
@@ -658,206 +659,218 @@ namespace reindexer { namespace expr_yy {
           switch (yyn)
             {
   case 2: // input: expr "end of expression"
-#line 67 "expression.y"
+#line 69 "expression.y"
                    {
 		ctx.SetResult(std::move(yystack_[1].value.as < reindexer::ExprNodePtr > ()));
 	}
-#line 665 "expression_yy.cc"
+#line 666 "expression_yy.cc"
     break;
 
   case 3: // expr: expr "+" expr
-#line 73 "expression.y"
+#line 75 "expression.y"
                          {
 		yylhs.value.as < reindexer::ExprNodePtr > () = std::make_unique<reindexer::ExprBinary>(reindexer::ExprBinOp::Add, std::move(yystack_[2].value.as < reindexer::ExprNodePtr > ()), std::move(yystack_[0].value.as < reindexer::ExprNodePtr > ()));
 	}
-#line 673 "expression_yy.cc"
+#line 674 "expression_yy.cc"
     break;
 
   case 4: // expr: expr "-" expr
-#line 76 "expression.y"
+#line 78 "expression.y"
                           {
 		yylhs.value.as < reindexer::ExprNodePtr > () = std::make_unique<reindexer::ExprBinary>(reindexer::ExprBinOp::Sub, std::move(yystack_[2].value.as < reindexer::ExprNodePtr > ()), std::move(yystack_[0].value.as < reindexer::ExprNodePtr > ()));
 	}
-#line 681 "expression_yy.cc"
+#line 682 "expression_yy.cc"
     break;
 
   case 5: // expr: expr "*" expr
-#line 79 "expression.y"
+#line 81 "expression.y"
                         {
 		yylhs.value.as < reindexer::ExprNodePtr > () = std::make_unique<reindexer::ExprBinary>(reindexer::ExprBinOp::Mul, std::move(yystack_[2].value.as < reindexer::ExprNodePtr > ()), std::move(yystack_[0].value.as < reindexer::ExprNodePtr > ()));
 	}
-#line 689 "expression_yy.cc"
+#line 690 "expression_yy.cc"
     break;
 
   case 6: // expr: expr "/" expr
-#line 82 "expression.y"
+#line 84 "expression.y"
                         {
 		yylhs.value.as < reindexer::ExprNodePtr > () = std::make_unique<reindexer::ExprBinary>(reindexer::ExprBinOp::Div, std::move(yystack_[2].value.as < reindexer::ExprNodePtr > ()), std::move(yystack_[0].value.as < reindexer::ExprNodePtr > ()));
 	}
-#line 697 "expression_yy.cc"
+#line 698 "expression_yy.cc"
     break;
 
   case 7: // expr: expr "||" expr
-#line 85 "expression.y"
+#line 87 "expression.y"
                          {
 		if (ctx.WhereMode()) {
 			ctx.ThrowError("Unsupported construct in WHERE arithmetic expression: '||'");
 		}
 		yylhs.value.as < reindexer::ExprNodePtr > () = std::make_unique<reindexer::ExprBinary>(reindexer::ExprBinOp::Concat, std::move(yystack_[2].value.as < reindexer::ExprNodePtr > ()), std::move(yystack_[0].value.as < reindexer::ExprNodePtr > ()));
 	}
-#line 708 "expression_yy.cc"
+#line 709 "expression_yy.cc"
     break;
 
   case 8: // expr: "-" expr
-#line 91 "expression.y"
+#line 93 "expression.y"
                                   {
-		yylhs.value.as < reindexer::ExprNodePtr > () = std::make_unique<reindexer::ExprUnaryMinus>(std::move(yystack_[0].value.as < reindexer::ExprNodePtr > ()));
+		yylhs.value.as < reindexer::ExprNodePtr > () = ctx.MakeUnaryMinus(std::move(yystack_[0].value.as < reindexer::ExprNodePtr > ()));
 	}
-#line 716 "expression_yy.cc"
+#line 717 "expression_yy.cc"
     break;
 
-  case 9: // expr: primary
-#line 94 "expression.y"
+  case 9: // expr: "+" expr
+#line 96 "expression.y"
+                                 { yylhs.value.as < reindexer::ExprNodePtr > () = std::move(yystack_[0].value.as < reindexer::ExprNodePtr > ()); }
+#line 723 "expression_yy.cc"
+    break;
+
+  case 10: // expr: primary
+#line 97 "expression.y"
                   { yylhs.value.as < reindexer::ExprNodePtr > () = std::move(yystack_[0].value.as < reindexer::ExprNodePtr > ()); }
-#line 722 "expression_yy.cc"
+#line 729 "expression_yy.cc"
     break;
 
-  case 10: // primary: NUMBER
-#line 98 "expression.y"
+  case 11: // primary: NUMBER
+#line 101 "expression.y"
                  {
 		yylhs.value.as < reindexer::ExprNodePtr > () = std::make_unique<reindexer::ExprNumber>(std::move(yystack_[0].value.as < reindexer::Variant > ()));
 	}
-#line 730 "expression_yy.cc"
+#line 737 "expression_yy.cc"
     break;
 
-  case 11: // primary: STRING
-#line 101 "expression.y"
+  case 12: // primary: INT64_MIN_ABS
+#line 104 "expression.y"
+                        { yylhs.value.as < reindexer::ExprNodePtr > () = ctx.MakeInt64MinAbs(); }
+#line 743 "expression_yy.cc"
+    break;
+
+  case 13: // primary: STRING
+#line 105 "expression.y"
                  {
 		if (ctx.WhereMode() && ctx.InternFieldNames()) {
 			ctx.ThrowError("Unsupported construct in WHERE arithmetic expression: string literal");
 		}
 		yylhs.value.as < reindexer::ExprNodePtr > () = std::make_unique<reindexer::ExprNumber>(reindexer::Variant{std::move(yystack_[0].value.as < std::string > ())});
 	}
-#line 741 "expression_yy.cc"
+#line 754 "expression_yy.cc"
     break;
 
-  case 12: // primary: TRUE
-#line 107 "expression.y"
+  case 14: // primary: TRUE
+#line 111 "expression.y"
                {
 		if (ctx.WhereMode() && ctx.InternFieldNames()) {
 			ctx.ThrowError("Unsupported construct in WHERE arithmetic expression: boolean literal");
 		}
 		yylhs.value.as < reindexer::ExprNodePtr > () = std::make_unique<reindexer::ExprNumber>(reindexer::Variant{true});
 	}
-#line 752 "expression_yy.cc"
+#line 765 "expression_yy.cc"
     break;
 
-  case 13: // primary: FALSE
-#line 113 "expression.y"
+  case 15: // primary: FALSE
+#line 117 "expression.y"
                 {
 		if (ctx.WhereMode() && ctx.InternFieldNames()) {
 			ctx.ThrowError("Unsupported construct in WHERE arithmetic expression: boolean literal");
 		}
 		yylhs.value.as < reindexer::ExprNodePtr > () = std::make_unique<reindexer::ExprNumber>(reindexer::Variant{false});
 	}
-#line 763 "expression_yy.cc"
+#line 776 "expression_yy.cc"
     break;
 
-  case 14: // primary: NULL_VALUE
-#line 119 "expression.y"
+  case 16: // primary: NULL_VALUE
+#line 123 "expression.y"
                      {
 		if (ctx.WhereMode() && ctx.InternFieldNames()) {
 			ctx.ThrowError("Unsupported construct in WHERE arithmetic expression: null literal");
 		}
 		yylhs.value.as < reindexer::ExprNodePtr > () = std::make_unique<reindexer::ExprNumber>(reindexer::Variant{});
 	}
-#line 774 "expression_yy.cc"
+#line 787 "expression_yy.cc"
     break;
 
-  case 15: // primary: NAME
-#line 125 "expression.y"
+  case 17: // primary: NAME
+#line 129 "expression.y"
                {
 		yylhs.value.as < reindexer::ExprNodePtr > () = ctx.MakeField(std::move(yystack_[0].value.as < std::string > ()));
 	}
-#line 782 "expression_yy.cc"
+#line 795 "expression_yy.cc"
     break;
 
-  case 16: // primary: QUOTED_NAME
-#line 128 "expression.y"
+  case 18: // primary: QUOTED_NAME
+#line 132 "expression.y"
                       {
 		yylhs.value.as < reindexer::ExprNodePtr > () = ctx.MakeField(std::move(yystack_[0].value.as < std::string > ()), true);
 	}
-#line 790 "expression_yy.cc"
+#line 803 "expression_yy.cc"
     break;
 
-  case 17: // primary: FUNCTION "(" opt_expr_args ")"
-#line 131 "expression.y"
+  case 19: // primary: FUNCTION "(" opt_expr_args ")"
+#line 135 "expression.y"
                                                {
 		yylhs.value.as < reindexer::ExprNodePtr > () = ctx.MakeFunction(std::move(yystack_[3].value.as < std::string > ()), std::move(yystack_[1].value.as < reindexer::ExprNodeArgs > ()));
 	}
-#line 798 "expression_yy.cc"
+#line 811 "expression_yy.cc"
     break;
 
-  case 18: // primary: "(" expr ")"
-#line 134 "expression.y"
+  case 20: // primary: "(" expr ")"
+#line 138 "expression.y"
                              { yylhs.value.as < reindexer::ExprNodePtr > () = std::move(yystack_[1].value.as < reindexer::ExprNodePtr > ()); }
-#line 804 "expression_yy.cc"
+#line 817 "expression_yy.cc"
     break;
 
-  case 19: // primary: array_lit
-#line 135 "expression.y"
+  case 21: // primary: array_lit
+#line 139 "expression.y"
                     {
 		if (ctx.WhereMode()) {
 			ctx.ThrowError("Unsupported construct in WHERE arithmetic expression: '['");
 		}
 		yylhs.value.as < reindexer::ExprNodePtr > () = std::move(yystack_[0].value.as < reindexer::ExprNodePtr > ());
 	}
-#line 815 "expression_yy.cc"
+#line 828 "expression_yy.cc"
     break;
 
-  case 20: // array_lit: "[" opt_array_elems "]"
-#line 144 "expression.y"
+  case 22: // array_lit: "[" opt_array_elems "]"
+#line 148 "expression.y"
                                         {
 		yylhs.value.as < reindexer::ExprNodePtr > () = std::make_unique<reindexer::ExprArrayLiteral>(std::move(yystack_[1].value.as < reindexer::VariantArray > ()));
 	}
-#line 823 "expression_yy.cc"
+#line 836 "expression_yy.cc"
     break;
 
-  case 21: // opt_array_elems: %empty
-#line 150 "expression.y"
+  case 23: // opt_array_elems: %empty
+#line 154 "expression.y"
                  { yylhs.value.as < reindexer::VariantArray > () = reindexer::VariantArray{}; }
-#line 829 "expression_yy.cc"
+#line 842 "expression_yy.cc"
     break;
 
-  case 22: // opt_array_elems: array_elems
-#line 151 "expression.y"
-                      { yylhs.value.as < reindexer::VariantArray > () = std::move(yystack_[0].value.as < reindexer::VariantArray > ()); }
-#line 835 "expression_yy.cc"
-    break;
-
-  case 23: // array_elems: array_elem
+  case 24: // opt_array_elems: array_elems
 #line 155 "expression.y"
+                      { yylhs.value.as < reindexer::VariantArray > () = std::move(yystack_[0].value.as < reindexer::VariantArray > ()); }
+#line 848 "expression_yy.cc"
+    break;
+
+  case 25: // array_elems: array_elem
+#line 159 "expression.y"
                      {
 		yylhs.value.as < reindexer::VariantArray > () = reindexer::VariantArray{};
 		yylhs.value.as < reindexer::VariantArray > ().emplace_back(std::move(yystack_[0].value.as < reindexer::Variant > ()));
 	}
-#line 844 "expression_yy.cc"
+#line 857 "expression_yy.cc"
     break;
 
-  case 24: // array_elems: array_elems "," array_elem
-#line 159 "expression.y"
-                                       { yylhs.value.as < reindexer::VariantArray > () = std::move(yystack_[2].value.as < reindexer::VariantArray > ()); yylhs.value.as < reindexer::VariantArray > ().emplace_back(std::move(yystack_[0].value.as < reindexer::Variant > ())); }
-#line 850 "expression_yy.cc"
-    break;
-
-  case 25: // array_elem: NUMBER
+  case 26: // array_elems: array_elems "," array_elem
 #line 163 "expression.y"
-                 { yylhs.value.as < reindexer::Variant > () = std::move(yystack_[0].value.as < reindexer::Variant > ()); }
-#line 856 "expression_yy.cc"
+                                       { yylhs.value.as < reindexer::VariantArray > () = std::move(yystack_[2].value.as < reindexer::VariantArray > ()); yylhs.value.as < reindexer::VariantArray > ().emplace_back(std::move(yystack_[0].value.as < reindexer::Variant > ())); }
+#line 863 "expression_yy.cc"
     break;
 
-  case 26: // array_elem: "-" NUMBER
-#line 164 "expression.y"
+  case 27: // array_elem: NUMBER
+#line 167 "expression.y"
+                 { yylhs.value.as < reindexer::Variant > () = std::move(yystack_[0].value.as < reindexer::Variant > ()); }
+#line 869 "expression_yy.cc"
+    break;
+
+  case 28: // array_elem: "-" NUMBER
+#line 168 "expression.y"
                        {
 		if (yystack_[0].value.as < reindexer::Variant > ().Type().IsOneOf<reindexer::KeyValueType::Int, reindexer::KeyValueType::Int64>()) {
 			yylhs.value.as < reindexer::Variant > () = reindexer::Variant{-yystack_[0].value.as < reindexer::Variant > ().As<int64_t>()};
@@ -865,68 +878,86 @@ namespace reindexer { namespace expr_yy {
 			yylhs.value.as < reindexer::Variant > () = reindexer::Variant{-yystack_[0].value.as < reindexer::Variant > ().As<double>()};
 		}
 	}
-#line 868 "expression_yy.cc"
+#line 881 "expression_yy.cc"
     break;
 
-  case 27: // array_elem: "+" NUMBER
-#line 171 "expression.y"
-                      { yylhs.value.as < reindexer::Variant > () = std::move(yystack_[0].value.as < reindexer::Variant > ()); }
-#line 874 "expression_yy.cc"
-    break;
-
-  case 28: // array_elem: STRING
-#line 172 "expression.y"
-                 { yylhs.value.as < reindexer::Variant > () = reindexer::Variant{std::move(yystack_[0].value.as < std::string > ())}; }
-#line 880 "expression_yy.cc"
-    break;
-
-  case 29: // array_elem: TRUE
-#line 173 "expression.y"
-               { yylhs.value.as < reindexer::Variant > () = reindexer::Variant{true}; }
-#line 886 "expression_yy.cc"
-    break;
-
-  case 30: // array_elem: FALSE
-#line 174 "expression.y"
-                { yylhs.value.as < reindexer::Variant > () = reindexer::Variant{false}; }
-#line 892 "expression_yy.cc"
-    break;
-
-  case 31: // array_elem: NULL_VALUE
+  case 29: // array_elem: "-" INT64_MIN_ABS
 #line 175 "expression.y"
-                     { yylhs.value.as < reindexer::Variant > () = reindexer::Variant{}; }
-#line 898 "expression_yy.cc"
+                              { yylhs.value.as < reindexer::Variant > () = reindexer::Variant{std::numeric_limits<int64_t>::min()}; }
+#line 887 "expression_yy.cc"
     break;
 
-  case 32: // opt_expr_args: %empty
+  case 30: // array_elem: INT64_MIN_ABS
+#line 176 "expression.y"
+                        { ctx.ThrowNumberOutOfRange(reindexer::kInt64MinAbs); }
+#line 893 "expression_yy.cc"
+    break;
+
+  case 31: // array_elem: "+" NUMBER
+#line 177 "expression.y"
+                      { yylhs.value.as < reindexer::Variant > () = std::move(yystack_[0].value.as < reindexer::Variant > ()); }
+#line 899 "expression_yy.cc"
+    break;
+
+  case 32: // array_elem: "+" INT64_MIN_ABS
+#line 178 "expression.y"
+                             { ctx.ThrowNumberOutOfRange(reindexer::kInt64MinAbs); }
+#line 905 "expression_yy.cc"
+    break;
+
+  case 33: // array_elem: STRING
 #line 179 "expression.y"
-                 { yylhs.value.as < reindexer::ExprNodeArgs > () = reindexer::ExprNodeArgs{}; }
-#line 904 "expression_yy.cc"
+                 { yylhs.value.as < reindexer::Variant > () = reindexer::Variant{std::move(yystack_[0].value.as < std::string > ())}; }
+#line 911 "expression_yy.cc"
     break;
 
-  case 33: // opt_expr_args: expr_args
+  case 34: // array_elem: TRUE
 #line 180 "expression.y"
-                    { yylhs.value.as < reindexer::ExprNodeArgs > () = std::move(yystack_[0].value.as < reindexer::ExprNodeArgs > ()); }
-#line 910 "expression_yy.cc"
+               { yylhs.value.as < reindexer::Variant > () = reindexer::Variant{true}; }
+#line 917 "expression_yy.cc"
     break;
 
-  case 34: // expr_args: expr
-#line 184 "expression.y"
+  case 35: // array_elem: FALSE
+#line 181 "expression.y"
+                { yylhs.value.as < reindexer::Variant > () = reindexer::Variant{false}; }
+#line 923 "expression_yy.cc"
+    break;
+
+  case 36: // array_elem: NULL_VALUE
+#line 182 "expression.y"
+                     { yylhs.value.as < reindexer::Variant > () = reindexer::Variant{}; }
+#line 929 "expression_yy.cc"
+    break;
+
+  case 37: // opt_expr_args: %empty
+#line 186 "expression.y"
+                 { yylhs.value.as < reindexer::ExprNodeArgs > () = reindexer::ExprNodeArgs{}; }
+#line 935 "expression_yy.cc"
+    break;
+
+  case 38: // opt_expr_args: expr_args
+#line 187 "expression.y"
+                    { yylhs.value.as < reindexer::ExprNodeArgs > () = std::move(yystack_[0].value.as < reindexer::ExprNodeArgs > ()); }
+#line 941 "expression_yy.cc"
+    break;
+
+  case 39: // expr_args: expr
+#line 191 "expression.y"
                {
 		yylhs.value.as < reindexer::ExprNodeArgs > () = reindexer::ExprNodeArgs{};
 		yylhs.value.as < reindexer::ExprNodeArgs > ().emplace_back(std::move(yystack_[0].value.as < reindexer::ExprNodePtr > ()));
 	}
-#line 919 "expression_yy.cc"
+#line 950 "expression_yy.cc"
     break;
 
-  case 35: // expr_args: expr_args "," expr
-#line 188 "expression.y"
+  case 40: // expr_args: expr_args "," expr
+#line 195 "expression.y"
                                { yylhs.value.as < reindexer::ExprNodeArgs > () = std::move(yystack_[2].value.as < reindexer::ExprNodeArgs > ()); yylhs.value.as < reindexer::ExprNodeArgs > ().emplace_back(std::move(yystack_[0].value.as < reindexer::ExprNodePtr > ())); }
-#line 925 "expression_yy.cc"
+#line 956 "expression_yy.cc"
     break;
 
 
-#line 929 "expression_yy.cc"
+#line 960 "expression_yy.cc"
 
             default:
               break;
@@ -1104,11 +1135,12 @@ namespace reindexer { namespace expr_yy {
   {
     static const char *const yy_sname[] =
     {
-    "end of expression", "error", "invalid token", "NUMBER", "NAME",
-  "QUOTED_NAME", "FUNCTION", "STRING", "TRUE", "FALSE", "NULL_VALUE", "||",
-  "+", "-", "*", "/", "(", ")", "[", "]", ",", "UMINUS", "$accept",
-  "input", "expr", "primary", "array_lit", "opt_array_elems",
-  "array_elems", "array_elem", "opt_expr_args", "expr_args", YY_NULLPTR
+    "end of expression", "error", "invalid token", "NUMBER",
+  "INT64_MIN_ABS", "NAME", "QUOTED_NAME", "FUNCTION", "STRING", "TRUE",
+  "FALSE", "NULL_VALUE", "||", "+", "-", "*", "/", "(", ")", "[", "]", ",",
+  "UMINUS", "$accept", "input", "expr", "primary", "array_lit",
+  "opt_array_elems", "array_elems", "array_elem", "opt_expr_args",
+  "expr_args", YY_NULLPTR
     };
     return yy_sname[yysymbol];
   }
@@ -1162,93 +1194,97 @@ namespace reindexer { namespace expr_yy {
 
 
 
-  const signed char Parser::yypact_ninf_ = -15;
+  const signed char Parser::yypact_ninf_ = -12;
 
   const signed char Parser::yytable_ninf_ = -1;
 
   const signed char
   Parser::yypact_[] =
   {
-      24,   -15,   -15,   -15,   -13,   -15,   -15,   -15,   -15,    24,
-      24,    36,     4,     2,   -15,   -15,    24,   -15,    39,   -15,
-     -15,   -15,   -15,   -15,     3,    15,   -14,    -1,   -15,   -15,
-     -15,    24,    24,    24,    24,    24,    -3,    18,     0,   -15,
-     -15,   -15,   -15,    36,   -15,    44,    44,    10,    10,   -15,
-      24,   -15,    -3
+      28,   -12,   -12,   -12,   -12,   -11,   -12,   -12,   -12,   -12,
+      28,    28,    28,    40,     7,     3,   -12,   -12,    28,   -12,
+     -12,    43,   -12,   -12,   -12,   -12,   -12,   -12,     1,    18,
+      -6,     9,   -12,   -12,   -12,    28,    28,    28,    28,    28,
+      -3,    22,    31,   -12,   -12,   -12,   -12,   -12,   -12,    40,
+     -12,     8,     8,    48,    48,   -12,    28,   -12,    -3
   };
 
   const signed char
   Parser::yydefact_[] =
   {
-       0,    10,    15,    16,     0,    11,    12,    13,    14,     0,
-       0,    21,     0,     0,     9,    19,    32,     8,     0,    25,
-      28,    29,    30,    31,     0,     0,     0,    22,    23,     1,
-       2,     0,     0,     0,     0,     0,    34,     0,    33,    18,
-      27,    26,    20,     0,     7,     3,     4,     5,     6,    17,
-       0,    24,    35
+       0,    11,    12,    17,    18,     0,    13,    14,    15,    16,
+       0,     0,     0,    23,     0,     0,    10,    21,    37,     9,
+       8,     0,    27,    30,    33,    34,    35,    36,     0,     0,
+       0,    24,    25,     1,     2,     0,     0,     0,     0,     0,
+      39,     0,    38,    20,    31,    32,    28,    29,    22,     0,
+       7,     3,     4,     5,     6,    19,     0,    26,    40
   };
 
   const signed char
   Parser::yypgoto_[] =
   {
-     -15,   -15,    -9,   -15,   -15,   -15,   -15,    -7,   -15,   -15
+     -12,   -12,   -10,   -12,   -12,   -12,   -12,    13,   -12,   -12
   };
 
   const signed char
   Parser::yydefgoto_[] =
   {
-       0,    12,    13,    14,    15,    26,    27,    28,    37,    38
+       0,    14,    15,    16,    17,    30,    31,    32,    41,    42
   };
 
   const signed char
   Parser::yytable_[] =
   {
-      17,    18,    30,    16,    29,    42,    40,    36,    31,    32,
-      33,    34,    35,    31,    32,    33,    34,    35,    41,    43,
-      50,    31,    44,    45,    46,    47,    48,     1,     2,     3,
-       4,     5,     6,     7,     8,    49,    51,     9,     0,    19,
-      10,    52,    11,    20,    21,    22,    23,     0,    24,    25,
-      31,    32,    33,    34,    35,    31,    39,     0,    34,    35
+      19,    20,    21,    34,    44,    45,    18,    33,    40,    35,
+      36,    37,    38,    39,    48,    35,    36,    37,    38,    39,
+      35,    46,    47,    38,    39,    50,    51,    52,    53,    54,
+      49,     1,     2,     3,     4,     5,     6,     7,     8,     9,
+      55,    10,    11,    22,    23,    12,    58,    13,    24,    25,
+      26,    27,    56,    28,    29,    35,    36,    37,    38,    39,
+      35,    43,    57
   };
 
   const signed char
   Parser::yycheck_[] =
   {
-       9,    10,     0,    16,     0,    19,     3,    16,    11,    12,
-      13,    14,    15,    11,    12,    13,    14,    15,     3,    20,
-      20,    11,    31,    32,    33,    34,    35,     3,     4,     5,
-       6,     7,     8,     9,    10,    17,    43,    13,    -1,     3,
-      16,    50,    18,     7,     8,     9,    10,    -1,    12,    13,
-      11,    12,    13,    14,    15,    11,    17,    -1,    14,    15
+      10,    11,    12,     0,     3,     4,    17,     0,    18,    12,
+      13,    14,    15,    16,    20,    12,    13,    14,    15,    16,
+      12,     3,     4,    15,    16,    35,    36,    37,    38,    39,
+      21,     3,     4,     5,     6,     7,     8,     9,    10,    11,
+      18,    13,    14,     3,     4,    17,    56,    19,     8,     9,
+      10,    11,    21,    13,    14,    12,    13,    14,    15,    16,
+      12,    18,    49
   };
 
   const signed char
   Parser::yystos_[] =
   {
-       0,     3,     4,     5,     6,     7,     8,     9,    10,    13,
-      16,    18,    23,    24,    25,    26,    16,    24,    24,     3,
-       7,     8,     9,    10,    12,    13,    27,    28,    29,     0,
-       0,    11,    12,    13,    14,    15,    24,    30,    31,    17,
-       3,     3,    19,    20,    24,    24,    24,    24,    24,    17,
-      20,    29,    24
+       0,     3,     4,     5,     6,     7,     8,     9,    10,    11,
+      13,    14,    17,    19,    24,    25,    26,    27,    17,    25,
+      25,    25,     3,     4,     8,     9,    10,    11,    13,    14,
+      28,    29,    30,     0,     0,    12,    13,    14,    15,    16,
+      25,    31,    32,    18,     3,     4,     3,     4,    20,    21,
+      25,    25,    25,    25,    25,    18,    21,    30,    25
   };
 
   const signed char
   Parser::yyr1_[] =
   {
-       0,    22,    23,    24,    24,    24,    24,    24,    24,    24,
-      25,    25,    25,    25,    25,    25,    25,    25,    25,    25,
-      26,    27,    27,    28,    28,    29,    29,    29,    29,    29,
-      29,    29,    30,    30,    31,    31
+       0,    23,    24,    25,    25,    25,    25,    25,    25,    25,
+      25,    26,    26,    26,    26,    26,    26,    26,    26,    26,
+      26,    26,    27,    28,    28,    29,    29,    30,    30,    30,
+      30,    30,    30,    30,    30,    30,    30,    31,    31,    32,
+      32
   };
 
   const signed char
   Parser::yyr2_[] =
   {
-       0,     2,     2,     3,     3,     3,     3,     3,     2,     1,
-       1,     1,     1,     1,     1,     1,     1,     4,     3,     1,
-       3,     0,     1,     1,     3,     1,     2,     2,     1,     1,
-       1,     1,     0,     1,     1,     3
+       0,     2,     2,     3,     3,     3,     3,     3,     2,     2,
+       1,     1,     1,     1,     1,     1,     1,     1,     1,     4,
+       3,     1,     3,     0,     1,     1,     3,     1,     2,     2,
+       1,     2,     2,     1,     1,     1,     1,     0,     1,     1,
+       3
   };
 
 
@@ -1258,10 +1294,11 @@ namespace reindexer { namespace expr_yy {
   const unsigned char
   Parser::yyrline_[] =
   {
-       0,    67,    67,    73,    76,    79,    82,    85,    91,    94,
-      98,   101,   107,   113,   119,   125,   128,   131,   134,   135,
-     144,   150,   151,   155,   159,   163,   164,   171,   172,   173,
-     174,   175,   179,   180,   184,   188
+       0,    69,    69,    75,    78,    81,    84,    87,    93,    96,
+      97,   101,   104,   105,   111,   117,   123,   129,   132,   135,
+     138,   139,   148,   154,   155,   159,   163,   167,   168,   175,
+     176,   177,   178,   179,   180,   181,   182,   186,   187,   191,
+     195
   };
 
   void
@@ -1294,9 +1331,9 @@ namespace reindexer { namespace expr_yy {
 
 #line 6 "expression.y"
 } } // reindexer::expr_yy
-#line 1297 "expression_yy.cc"
+#line 1334 "expression_yy.cc"
 
-#line 191 "expression.y"
+#line 198 "expression.y"
 
 
 void reindexer::expr_yy::Parser::error(const std::string& msg) {
@@ -1319,6 +1356,9 @@ void reindexer::expr_yy::Parser::report_syntax_error(const context& yyctx) const
 			break;
 		case symbol_kind::S_NUMBER:
 			tok = std::string{la.value.as<reindexer::Variant>().As<std::string>()};
+			break;
+		case symbol_kind::S_INT64_MIN_ABS:
+			tok = reindexer::kInt64MinAbs;
 			break;
 		default:
 			tok = la.name();

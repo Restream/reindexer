@@ -17,7 +17,7 @@ static_assert(false, "Macros conflict");
 #define logTraceSimple(str) log_.Trace([] { rtstr(str); }, __FILE__, __LINE__, __FUNCTION__)
 #define logInfoSimple(str) log_.Info([] { rtstr(str); }, __FILE__, __LINE__, __FUNCTION__)
 #define logWarnSimple(str) log_.Warn([] { rtstr(str); }, __FILE__, __LINE__, __FUNCTION__)
-#define logErrorSimple(str) log_.Error([] { rtfmt(str); }, __FILE__, __LINE__, __FUNCTION__)
+#define logErrorSimple(str) log_.Error([] { rtstr(str); }, __FILE__, __LINE__, __FUNCTION__)
 #define logTrace(f, ...) log_.Trace([&] { rtfmt(f, __VA_ARGS__); }, __FILE__, __LINE__, __FUNCTION__)
 #define logInfo(f, ...) log_.Info([&] { rtfmt(f, __VA_ARGS__); }, __FILE__, __LINE__, __FUNCTION__)
 #define logWarn(f, ...) log_.Warn([&] { rtfmt(f, __VA_ARGS__); }, __FILE__, __LINE__, __FUNCTION__)

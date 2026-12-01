@@ -24,6 +24,7 @@ struct ClusterOperationStatus;
 class SnapshotChunk;
 struct SnapshotOpts;
 struct ClusterControlRequestData;
+struct ClusterControlResponseData;
 struct SQLSuggestions;
 
 namespace sharding {
@@ -147,8 +148,9 @@ public:
 	Error EnumMeta(std::string_view nsName, std::vector<std::string>& keys, const InternalRdxContext& ctx);
 	Error DeleteMeta(std::string_view nsName, const std::string& key, const InternalRdxContext& ctx);
 	Error GetSqlSuggestions(std::string_view query, int pos, SQLSuggestions& suggests);
-	Error Status(bool forceCheck, const InternalRdxContext& ctx);
+	Error Status(bool forceCheck, const InternalRdxContext& ctx) noexcept;
 	Error Version(std::string& version, const InternalRdxContext& ctx);
+	Error GetServerCapabilities(BindingCapabilities& caps, const InternalRdxContext& ctx) noexcept;
 	bool RequiresStatusCheck() const noexcept { return conn_.IsRunning() && conn_.RequiresStatusCheck(); }
 
 	// This method must be noexcept for public API
@@ -164,7 +166,8 @@ public:
 	Error SuggestLeader(const NodeData& suggestion, NodeData& response, const InternalRdxContext& ctx);
 	Error LeadersPing(const NodeData& leader, const InternalRdxContext& ctx);
 	Error GetRaftInfo(RaftInfo& info, const InternalRdxContext& ctx);
-	Error ClusterControlRequest(const ClusterControlRequestData& request, const InternalRdxContext& ctx);
+	Error ClusterControlRequest(const ClusterControlRequestData& request, ClusterControlResponseData& response,
+								const InternalRdxContext& ctx);
 
 	int64_t AddConnectionStateObserver(ConnectionStateHandlerT callback);
 	Error RemoveConnectionStateObserver(int64_t id);
@@ -196,6 +199,7 @@ protected:
 	cproto::CommandParams mkCommand(cproto::CmdCode cmd, cproto::CoroClientConnection::TimePointT requiredTs,
 									const InternalRdxContext* ctx) const noexcept;
 	static cproto::CommandParams mkCommand(cproto::CmdCode cmd, milliseconds netTimeout, const InternalRdxContext* ctx) noexcept;
+	static cproto::CommandParams mkCommand(cproto::CmdCode cmd, const CoroTransaction& tx, lsn_t lsn) noexcept;
 	Expected<BindingCapabilities> getRemoteCaps(const InternalRdxContext& ctx);
 
 	INamespaces::PtrT namespaces_;

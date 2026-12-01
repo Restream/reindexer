@@ -1,6 +1,7 @@
 #include "snapshothandler.h"
 #include "core/ft/functions/ft_function.h"
 #include "core/id_type.h"
+#include "core/namespace/indexes/ddl_transaction.h"
 #include "core/namespace/namespace.h"
 #include "core/namespace/namespaceimpl.h"
 #include "core/namespace/system_index_names.h"
@@ -72,10 +73,52 @@ void SnapshotHandler::ApplyChunk(const SnapshotChunk& ch, bool isInitialLeaderSy
 	ctx.shallow = ch.IsShallow();
 	ctx.initialLeaderSync = isInitialLeaderSync;
 
-	for (auto& rec : ch.Records()) {
-		applyRecord(rec, ctx, repl);
+	auto it = ch.Records().begin();
+	if (!ctx.wal) {
+		// RAW schema is contained in the first chunk. Bind its conditions before any documents are loaded.
+		for (; it != ch.Records().end(); ++it) {
+			const auto type = it->Unpack().type;
+			if (type == WalRawItem || type == WalItemModify || type == WalResetLocalWal) {
+				break;
+			}
+			applyRecord(*it, ctx, repl);
+		}
+		applyRawIndexingConditions(std::span<const SnapshotRecord>{ch.Records().begin(), it});
+	}
+	for (; it != ch.Records().end(); ++it) {
+		applyRecord(*it, ctx, repl);
 	}
 	ns_.storage_.TryForceFlush();
+}
+
+void SnapshotHandler::applyRawIndexingConditions(std::span<const SnapshotRecord> records) {
+	bool updated = false;
+	enum { kDisableTmVersionIncrement = true };
+	for (const auto& record : records) {
+		const auto rec = record.Unpack();
+		if (rec.type != WalIndexAdd) {
+			continue;
+		}
+		auto indexDef = IndexDef::FromJSON(giftStr(rec.data));
+		if (!indexDef) {
+			throw indexDef.error();
+		}
+		if (indexDef->IndexingCondition().empty()) {
+			continue;
+		}
+		assertrx_dbg(ns_.itemsCount() == 0);
+		try {
+			// Complete the RAW schema without adding synthetic updates to the restored WAL.
+			std::ignore = ns_indexes::TransactionDDL{ns_}.UpdateIndex(*indexDef, kDisableTmVersionIncrement);
+			updated = true;
+		} catch (const Error& err) {
+			throw Error(err.code(), "Cannot apply RAW snapshot indexing_condition of index '{}' in namespace '{}': {}", indexDef->Name(),
+						ns_.name_, err.what());
+		}
+	}
+	if (updated) {
+		ns_.saveIndexesToStorage();
+	}
 }
 
 void SnapshotHandler::applyRecord(const SnapshotRecord& snRec, const ChunkContext& ctx, UpdatesContainer& pendedRepl) {
@@ -155,9 +198,19 @@ void SnapshotHandler::applyRealRecord(lsn_t lsn, const SnapshotRecord& snRec, co
 		}
 		// Index added
 		case WalIndexAdd: {
-			auto iDef = IndexDef::FromJSON(giftStr(rec.data));
+			assertrx_dbg(chCtx.wal || ns_.itemsCount() == 0);
+			// Preserve RAW JSON for the second pass that binds conditions against the complete schema.
+			auto iDef = chCtx.wal ? IndexDef::FromJSON(giftStr(rec.data)) : IndexDef::FromJSON(rec.data);
 			if (iDef) {
-				ns_.doAddIndex(*iDef, false, pendedRepl, ctx);
+				enum { kSkipEqualityCheck = false };
+				if (!chCtx.wal && !iDef->IndexingCondition().empty()) {
+					IndexDef unconditional{iDef->Name(),	  iDef->JsonPaths(), iDef->IndexTypeStr(),
+										   iDef->FieldType(), iDef->Opts(),		 iDef->ExpireAfter()};
+					// ApplyChunk binds the condition after all schema records in this chunk have been applied.
+					ns_.doAddIndex(unconditional, kSkipEqualityCheck, pendedRepl, ctx);
+				} else {
+					ns_.doAddIndex(*iDef, kSkipEqualityCheck, pendedRepl, ctx);
+				}
 				ns_.saveIndexesToStorage();
 			} else {
 				throw iDef.error();
@@ -177,6 +230,7 @@ void SnapshotHandler::applyRealRecord(lsn_t lsn, const SnapshotRecord& snRec, co
 		}
 		// Index updated
 		case WalIndexUpdate: {
+			assertrx_dbg(chCtx.wal || ns_.itemsCount() == 0);
 			auto iDef = IndexDef::FromJSON(giftStr(rec.data));
 			if (iDef) {
 				std::ignore = ns_.doUpdateIndex(*iDef, pendedRepl, ctx);

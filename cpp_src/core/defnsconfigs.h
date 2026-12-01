@@ -81,7 +81,6 @@ constexpr std::string_view kDefAsyncReplicationConfig = R"json({
 		"type":"async_replication",
 		"async_replication":{
 			"role": "none",
-			"replication_mode": "default",
 			"app_name": "rx_repl_leader",
 			"sync_threads":4,
 			"syncs_per_thread":2,
@@ -90,7 +89,7 @@ constexpr std::string_view kDefAsyncReplicationConfig = R"json({
 			"enable_compression":true,
 			"force_sync_on_logic_error": false,
 			"force_sync_on_wrong_data_hash": false,
-			"retry_sync_interval_msec":30000,
+			"retry_sync_interval_msec":20000,
 			"batching_routines_count":100,
 			"max_wal_depth_on_force_sync":1000,
 			"online_updates_delay_msec":100,
@@ -149,6 +148,7 @@ const NamespaceDef kSystemNsDefs[] = {
 		.AddIndex("query_start", "-", "string", IndexOpts().Dense().NoIndexColumn())
 		.AddIndex("state", "-", "string", IndexOpts().Dense().NoIndexColumn())
 		.AddIndex("lock_description", "-", "string", IndexOpts().Sparse()),
+	// No need to create index for longest_query - it usually useless
 	NamespaceDef(kQueriesPerfStatsNamespace, StorageOpts())
 		.AddIndex("query", "hash", "string", IndexOpts().PK())
 		.AddIndex("total_queries_count", "-", "int64", IndexOpts().Dense().NoIndexColumn())
@@ -157,7 +157,9 @@ const NamespaceDef kSystemNsDefs[] = {
 		.AddIndex("last_sec_qps", "-", "int64", IndexOpts().Dense().NoIndexColumn())
 		.AddIndex("last_sec_avg_latency_us", "-", "int64", IndexOpts().Dense().NoIndexColumn())
 		.AddIndex("last_sec_avg_lock_time_us", "-", "int64", IndexOpts().Dense().NoIndexColumn())
-		.AddIndex("latency_stddev", "-", "double", IndexOpts().Dense().NoIndexColumn()),
+		.AddIndex("latency_stddev", "-", "double", IndexOpts().Dense().NoIndexColumn())
+		.AddIndex("min_latency_us", "-", "int64", IndexOpts().Dense().NoIndexColumn())
+		.AddIndex("max_latency_us", "-", "int64", IndexOpts().Dense().NoIndexColumn()),
 	NamespaceDef(kNamespacesNamespace, StorageOpts()).AddIndex(kNsNameField, "hash", "string", IndexOpts().PK()),
 	NamespaceDef(kMemStatsNamespace, StorageOpts())
 		.AddIndex(kNsNameField, "hash", "string", IndexOpts().PK())

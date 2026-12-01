@@ -1,5 +1,6 @@
 #include "reindexerimpl.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <thread>
@@ -47,16 +48,16 @@ namespace reindexer {
 
 constexpr std::string_view kStoragePlaceholderFilename{".reindexer.storage"};
 const std::string kReplicationConfFilename{"replication.conf"};
-const std::string kAsyncReplicationConfFilename{"async_replication.conf"};
 constexpr std::string_view kClusterConfFilename{"cluster.conf"};
 constexpr std::string_view kShardingConfFilename{"sharding.conf"};
 constexpr char kReplicationConfigType[] = "replication";
-constexpr char kAsyncReplicationConfigType[] = "async_replication";
 constexpr char kShardingConfigType[] = "sharding";
 constexpr std::string_view kActionConfigType{"action"};
 constexpr std::string_view kWildcard{"*"};
 
 constexpr unsigned kStorageLoadingThreads = 6;
+constexpr auto kLocalCallsTimeout = std::chrono::seconds(300);
+constexpr uint32_t kDefaultEmbeddingBatchSize = 100;
 
 static unsigned ConcurrentNamespaceLoaders() noexcept {
 	const auto hwConc = hardware_concurrency();
@@ -77,7 +78,8 @@ static unsigned ConcurrentNamespaceLoaders() noexcept {
 }
 
 ReindexerImpl::ReindexerImpl(ReindexerConfig cfg, ActivityContainer& activities, CallbackMap&& proxyCallbacks)
-	: clusterManager_(std::make_unique<cluster::ClusterManager>(*this, cfg.maxReplUpdatesSize)),
+	: asyncReplConfig_(*this),
+	  clusterManager_(std::make_unique<cluster::ClusterManager>(*this, cfg.maxReplUpdatesSize)),
 	  nsLock_(*clusterManager_, *this),
 	  activities_(activities),
 	  storageType_(StorageType::LevelDB),
@@ -394,6 +396,12 @@ Error ReindexerImpl::Connect(const std::string& dsn, ConnectOpts opts) {
 		const auto replConfig = configProvider_.GetReplicationConfig();
 		clusterManager_->Enable();
 		clusterManager_->Configure(replConfig);
+		// Is configured before the async replicator's start: the replicator with the role 'leader' claims only the local namespaces,
+		// which are out of the cluster's config
+		auto clusterConfig = clusterConfig_.get();
+		if (clusterConfig) {
+			clusterManager_->Configure(*clusterConfig);
+		}
 
 		clusterManager_->Configure(configProvider_.GetAsyncReplicationConfig());
 		err = clusterManager_->IsExpectingAsyncReplStartup() ? clusterManager_->StartAsyncRepl() : errOK;
@@ -409,9 +417,7 @@ Error ReindexerImpl::Connect(const std::string& dsn, ConnectOpts opts) {
 				}
 			}
 		}
-		auto clusterConfig = clusterConfig_.get();
 		if (clusterConfig) {
-			clusterManager_->Configure(*clusterConfig);
 			if (clusterManager_->IsExpectingClusterStartup()) {
 				logFmt(LogTrace, "{}: ClusterManager was started after connect", storagePath_);
 				err = clusterManager_->StartClusterRepl();
@@ -426,12 +432,15 @@ Error ReindexerImpl::Connect(const std::string& dsn, ConnectOpts opts) {
 	return err;
 }
 
-Error ReindexerImpl::AddNamespace(const NamespaceDef& nsDef, std::optional<NsReplicationOpts> replOpts, const RdxContext& rdxCtx) {
-	const bool allowSpecialChars = false;
-	if (!validateObjectName(nsDef.name, allowSpecialChars)) {
-		return Error(errParams, "Namespace name '{}' contains invalid character. Only alphas, digits,'_' and '-' are allowed", nsDef.name);
-	}
-	return addNamespace(nsDef, std::move(replOpts), nullptr, rdxCtx);
+Error ReindexerImpl::AddNamespace(const NamespaceDef& nsDef, std::optional<NsReplicationOpts> replOpts, const RdxContext& rdxCtx) noexcept {
+	try {
+		const bool allowSpecialChars = false;
+		if (!validateObjectName(nsDef.name, allowSpecialChars)) {
+			return Error(errParams, "Namespace name '{}' contains invalid character. Only alphas, digits,'_' and '-' are allowed",
+						 nsDef.name);
+		}
+		return addNamespace(nsDef, std::move(replOpts), nullptr, rdxCtx);
+	} CATCH_AND_RETURN
 }
 
 Error ReindexerImpl::OpenNamespace(std::string_view name, const StorageOpts& storageOpts, const NsReplicationOpts& replOpts,
@@ -456,7 +465,7 @@ Error ReindexerImpl::CreateTemporaryNamespace(std::string_view baseName, std::st
 	try {
 		tmpNsDef.storage = opts;
 		tmpNsDef.storage.CreateIfMissing();
-		if (err = configProvider_.CheckAsyncReplicationToken(baseName, rdxCtx.LeaderReplicationToken()); !err.ok()) {
+		if (err = checkReplicationToken(baseName, rdxCtx); !err.ok()) {
 			return Error(err.code(), "Unable to create temporary namespace for '{}': {}", baseName, err.what());
 		}
 		if (resultName.empty()) {
@@ -503,7 +512,7 @@ Error ReindexerImpl::closeNamespace(std::string_view nsName, const RdxContext& c
 
 		const bool isTemporary = isTmpNamespaceName(nsName);
 		if (!isTemporary) {
-			checkDBClusterRole(nsName, ctx.GetOriginLSN());
+			checkDBClusterRole(nsName, ctx);
 		}
 
 		if (dropStorage) {
@@ -546,6 +555,7 @@ Error ReindexerImpl::closeNamespace(std::string_view nsName, const RdxContext& c
 Error ReindexerImpl::openNamespace(std::string_view name, IsDBInitCall isDBInitCall, const StorageOpts& storageOpts,
 								   std::optional<NsReplicationOpts> replOpts, const RdxContext& rdxCtx) {
 	NsCreationLockerT::Locks nsCreationLock;  // In case of error this lock should be destroyed after Namespace pointer
+	bool storageDirExisted = true;			  // Storage is not removed on error, until its absence is checked
 	auto awaitReplication = [this, &rdxCtx, &nsCreationLock](const Namespace::Ptr& ns, auto&& lock) -> Error {
 		lock.unlock();
 		nsCreationLock.UnlockIfOwns();
@@ -567,7 +577,7 @@ Error ReindexerImpl::openNamespace(std::string_view name, IsDBInitCall isDBInitC
 		if (!isDBInitCall && !validateUserNsName(name)) {
 			return Error(errParams, "Namespace name '{}' contains invalid character. Only alphas, digits,'_','-', are allowed", name);
 		}
-		NamespaceDef nsDef(std::string(name), storageOpts);
+		NamespaceDef nsDef(name, storageOpts);
 		assertrx(clusterManager_);
 		auto ns = std::make_shared<Namespace>(nsDef.name, replOpts.has_value() ? replOpts->tmStateToken : std::optional<int32_t>(),
 											  *clusterManager_, observers_, embeddersCache_);
@@ -578,6 +588,7 @@ Error ReindexerImpl::openNamespace(std::string_view name, IsDBInitCall isDBInitC
 		nsCreationLock = isDBInitCall ? NsCreationLockerT::Locks() : nsLock_.CreationLock(name, rdxCtx);
 		rdxCtx.WithNoWaitSync(true);  // Do not wait sync after nsCreationLock
 
+		storageDirExisted = storageDirExists(name);
 		if (storageOpts.IsEnabled() && !storagePath_.empty()) {
 			{
 				auto rlck = nsLock_.RLock(rdxCtx);
@@ -591,12 +602,6 @@ Error ReindexerImpl::openNamespace(std::string_view name, IsDBInitCall isDBInitC
 		} else {
 			ns->OnConfigUpdated(configProvider_, rdxCtx);
 		}
-		if (!rdxCtx.GetOriginLSN().isEmpty()) {
-			ClusterOperationStatus clStatus;
-			clStatus.role = ClusterOperationStatus::Role::ClusterReplica;  // TODO: It may be a simple replica
-			clStatus.leaderId = rdxCtx.GetOriginLSN().Server();
-			ns->SetClusterOperationStatus(std::move(clStatus), rdxCtx);
-		}
 		const int64_t stateToken = ns->NewItem(rdxCtx).GetStateToken();
 		{
 			auto wlck = nsLock_.DataWLock(rdxCtx, name);
@@ -605,9 +610,9 @@ Error ReindexerImpl::openNamespace(std::string_view name, IsDBInitCall isDBInitC
 				return awaitReplication(nsIt->second, std::move(wlck));
 			}
 
-			checkDBClusterRole(name, rdxCtx.GetOriginLSN());
-
+			checkDBClusterRole(name, rdxCtx);
 			const lsn_t version = setNsVersion(ns, replOpts, rdxCtx);
+			setReplicatedNsClusterStatus(*ns, rdxCtx);
 
 			auto [nsIt, inserted] = namespaces_.insert({nsDef.name, std::move(ns)});
 			(void)inserted;
@@ -628,6 +633,9 @@ Error ReindexerImpl::openNamespace(std::string_view name, IsDBInitCall isDBInitC
 			}
 		}
 	} catch (std::exception& err) {
+		if (nsCreationLock.OwnsLock() && !storageDirExisted) {
+			removeCreatedStorage(name);
+		}
 		return err;
 	}
 
@@ -685,6 +693,7 @@ Error ReindexerImpl::SubscribeUpdates(IEventsObserver& observer, EventSubscriber
 
 Error ReindexerImpl::UnsubscribeUpdates(IEventsObserver& observer) { return observers_.Remove(observer); }
 
+// TODO: #2730 Follow-up: split the rest of the method. Only the leadership loss handling is extracted for now to keep the diff small
 Error ReindexerImpl::renameNamespace(std::string_view srcNsName, const std::string& dstNsName, bool fromReplication, bool skipResync,
 									 const RdxContext& rdxCtx) {
 	Namespace::Ptr dstNs, srcNs;
@@ -735,7 +744,7 @@ Error ReindexerImpl::renameNamespace(std::string_view srcNsName, const std::stri
 		//   Using wlock here to relock it later ignoring the context's timeout. It's slower, but that does not matter in the rename context
 		auto wlck = nsLock_.DataWLock(rdxCtx, srcNsName);
 
-		checkDBClusterRole(srcNsName, rdxCtx.GetOriginLSN());
+		checkDBClusterRole(srcNsName, rdxCtx);
 
 		auto srcIt = namespaces_.find(srcNsName);
 		if (srcIt == namespaces_.end()) {
@@ -784,17 +793,6 @@ Error ReindexerImpl::renameNamespace(std::string_view srcNsName, const std::stri
 					replicationError = std::move(e);
 				}
 			};
-		} else if (!skipResync) {
-			replicateCb = [this, &dstNsName, &rdxCtx, &replicationError](const std::function<void()>&) noexcept {
-				try {
-					const auto replWard = rdxCtx.BeforeSimpleState(Activity::WaitReplication);
-					replicationError = observers_.SendAsyncUpdate({updates::URType::ResyncNamespaceGeneric, NamespaceName(dstNsName),
-																   lsn_t(0, 0), lsn_t(0, 0), rdxCtx.EmitterServerId()},
-																  rdxCtx);
-				} catch (std::exception& e) {
-					replicationError = std::move(e);
-				}
-			};
 		}
 		try {
 			wlck.unlock();
@@ -805,6 +803,7 @@ Error ReindexerImpl::renameNamespace(std::string_view srcNsName, const std::stri
 				srcNs->Rename(dstNsName, storagePath_, replicateCb, rdxCtx);
 			}
 
+			Error leadershipError;
 			try {
 				// Can not cancel here
 				wlck.lock(ignore_cancel_ctx{});
@@ -820,9 +819,28 @@ Error ReindexerImpl::renameNamespace(std::string_view srcNsName, const std::stri
 				/// inconsistency may appear during replication's force syncs, where temporary namespace becomes regular namespace. And
 				/// also type 2 inconsistency may be avoided with current rename logic.
 				namespaces_.erase(srcNsName);
-				namespaces_[dstNsName] = std::move(srcNs);
+				if (isTemporary && rdxCtx.IsClusterTargetReplication() && !clusterManager_->IsInitialSyncDone()) {
+					leadershipError = handleLeadershipLossOnRename(srcNsName, dstNsName, srcNs, dstNs, rdxCtx);
+				} else {
+					namespaces_[dstNsName] = std::move(srcNs);
+				}
 			} catch (...) {
 				std::abort();  // No way to handle exception here
+			}
+			if (isTemporary && !skipResync) {
+				// Replication threads look the namespace up by name, so the resync is queued after its publication. Its writers look it up
+				// too, so the map's lock keeps their updates behind the resync
+				try {
+					const auto replWard = rdxCtx.BeforeSimpleState(Activity::WaitReplication);
+					replicationError = observers_.SendAsyncUpdate({updates::URType::ResyncNamespaceGeneric, NamespaceName(dstNsName),
+																   lsn_t(0, 0), lsn_t(0, 0), rdxCtx.EmitterServerId()},
+																  rdxCtx);
+				} catch (std::exception& e) {
+					replicationError = std::move(e);
+				}
+			}
+			if (!leadershipError.ok()) {
+				return leadershipError;
 			}
 			// Special handling for replication errors - local rename has to be finished anyway
 			if (!replicationError.ok()) {
@@ -856,6 +874,40 @@ Error ReindexerImpl::renameNamespace(std::string_view srcNsName, const std::stri
 		return err;
 	}
 	return {};
+}
+
+// Is called under 'nsLock_', the lock of the namespaces map: the role switch changes the node's role under it too and may not reach
+// the namespace, published after that. The existing namespace is not dropped, so its readers never see it missing
+Error ReindexerImpl::handleLeadershipLossOnRename(std::string_view srcNsName, const std::string& dstNsName, const Namespace::Ptr& srcNs,
+												  const Namespace::Ptr& dstNs, const RdxContext& ctx) noexcept {
+	Error err(errWrongReplicationData,
+			  "Can't rename ns '{}' to '{}' from the primary cluster: node is not a synchronized RAFT leader anymore", srcNsName,
+			  dstNsName);
+	// The request's deadline may be expired already
+	const RdxDeadlineContext localCtx(kLocalCallsTimeout);
+	if (dstNs) {
+		// The rename's creation lock keeps the destination's entry in the map
+		const auto dstIt = namespaces_.find(dstNsName);
+		assertrx(dstIt != namespaces_.end());
+		dstIt.value() = srcNs;
+		if (clusterManager_->NamespaceIsInClusterConfig(dstNsName)) {
+			logFmt(LogWarning, "[rename] {}. Setting the node's role to the namespace", err.what());
+			try {
+				srcNs->SetClusterOperationStatus(ClusterRoleStatus(clusterStatus_), ctx.WithCancelCtx(localCtx));
+			} catch (std::exception& e) {
+				logFmt(LogError, "[rename] Unable to set the role of '{}': {}", dstNsName, e.what());
+			}
+		}
+	} else {
+		logFmt(LogWarning, "[rename] {}. Dropping the namespace", err.what());
+		try {
+			srcNs->DeleteStorage(ctx.WithCancelCtx(localCtx));
+		} catch (std::exception& e) {
+			logFmt(LogError, "[rename] Unable to drop the storage of '{}': {}", dstNsName, e.what());
+		}
+		bgDeleter_.Add(srcNs->atomicLoadMainNs());
+	}
+	return err;
 }
 
 Error ReindexerImpl::readClusterConfigFile() {
@@ -905,23 +957,46 @@ void ReindexerImpl::saveNewShardingConfigFile(const cluster::ShardingConfig& con
 	}
 }
 
-void ReindexerImpl::checkDBClusterRole(std::string_view nsName, lsn_t originLsn) const {
+// Server IDs are unique inside the cluster only, so the primary cluster's requests are told apart by the flag
+static bool isFromOwnRaftLeader(const ClusterRoleStatus& dbStatus, const RdxContext& ctx) noexcept {
+	const lsn_t originLsn = ctx.GetOriginLSN();
+	return (dbStatus.role == ClusterOperationStatus::Role::ClusterReplica) && !originLsn.isEmpty() && !ctx.IsClusterTargetReplication() &&
+		   (originLsn.Server() == dbStatus.leaderId);
+}
+
+void ReindexerImpl::checkDBClusterRole(std::string_view nsName, const RdxContext& ctx) const {
 	if (!clusterManager_->NamespaceIsInClusterConfig(nsName)) {
+		if (ctx.IsClusterTargetReplication()) {
+			const std::string_view baseName = demangleTmpNamespaceName(nsName);
+			if (!clusterManager_->NamespaceIsInClusterConfig(baseName)) [[unlikely]] {
+				cluster::throwNotInSecondaryRaftConfig(baseName);
+			}
+		}
 		return;
 	}
 
+	const lsn_t originLsn = ctx.GetOriginLSN();
 	switch (clusterStatus_.role) {
 		case ClusterOperationStatus::Role::None:
-			if (!originLsn.isEmpty()) {
+			if (originLsn.isEmpty()) {
+				// Namespaces, replicated from the primary cluster, are protected from the users by NamespaceImpl::checkClusterRole.
+				// The user may create a new namespace, the primary cluster overwrites it on the names conflict
+				break;
+			}
+			if (!ctx.IsClusterTargetReplication()) [[unlikely]] {
 				throw Error(errWrongReplicationData, "Can't modify database with 'None' replication status from node {}",
 							originLsn.Server());
+			}
+			if (!clusterManager_->IsInitialSyncDone()) [[unlikely]] {
+				throw Error(errWrongReplicationData,
+							"Can't modify database from the primary cluster: node is not a synchronized RAFT leader");
 			}
 			break;
 		case ClusterOperationStatus::Role::SimpleReplica:
 			assertrx(false);  // This role is unavailable for database
 			break;
 		case ClusterOperationStatus::Role::ClusterReplica:
-			if (originLsn.isEmpty() || originLsn.Server() != clusterStatus_.leaderId) {
+			if (!isFromOwnRaftLeader(clusterStatus_, ctx)) [[unlikely]] {
 				throw Error(errWrongReplicationData, "Can't modify cluster database replica with incorrect origin LSN: ({}) (s1:{} s2:{})",
 							originLsn, originLsn.Server(), clusterStatus_.leaderId);
 			}
@@ -929,21 +1004,80 @@ void ReindexerImpl::checkDBClusterRole(std::string_view nsName, lsn_t originLsn)
 	}
 }
 
-void ReindexerImpl::setClusterOperationStatus(ClusterOperationStatus&& status, const RdxContext& ctx) {
+Error ReindexerImpl::checkReplicationToken(std::string_view nsName, const RdxContext& ctx) const noexcept {
+	try {
+		// Lock-free conditions go first, so the other requests do not take the lock
+		if (!ctx.GetOriginLSN().isEmpty() && !ctx.IsClusterTargetReplication() &&
+			clusterManager_->NamespaceIsInClusterConfig(demangleTmpNamespaceName(nsName))) {
+			ClusterRoleStatus dbStatus;
+			{
+				auto rlck = nsLock_.RLock(ctx);
+				dbStatus = clusterStatus_;
+			}
+			if (isFromOwnRaftLeader(dbStatus, ctx)) {
+				return {};
+			}
+		}
+		return configProvider_.CheckAsyncReplicationToken(nsName, ctx.LeaderReplicationToken());
+	} CATCH_AND_RETURN
+}
+
+void ReindexerImpl::setReplicatedNsClusterStatus(Namespace& ns, const RdxContext& ctx) {
+	if (ctx.GetOriginLSN().isEmpty()) {
+		return;
+	}
+	if (ctx.IsClusterTargetReplication()) {
+		ns.SetIsPrimary(IsPrimary_False, ctx);
+	} else {
+		// TODO: It may be a simple replica
+		ns.SetClusterOperationStatus(
+			ClusterRoleStatus{.leaderId = ctx.GetOriginLSN().Server(), .role = ClusterRoleStatus::Role::ClusterReplica}, ctx);
+	}
+}
+
+void ReindexerImpl::setClusterOperationStatus(ClusterRoleStatus&& status, const RdxContext& ctx) {
 	auto wlck = nsLock_.SimpleWLock(ctx);
 	clusterStatus_ = std::move(status);
+}
+
+static bool isConfigItemOfType(std::string_view nsName, const Item& item, std::string_view type) {
+	if (!iequals(nsName, kConfigNamespace) || !item.Status().ok()) {
+		return false;
+	}
+	const VariantArray itemType = item["type"];
+	return itemType.size() == 1 && itemType[0].Type().Is<KeyValueType::String>() && std::string_view(itemType[0]) == type;
+}
+
+static bool isConfigChange(std::string_view nsName, const Item& item) noexcept {
+	return item.GetID().IsValid() && iequals(nsName, kConfigNamespace);
 }
 
 template <bool needUpdateSystemNs, typename MemFnType, MemFnType Namespace::* MemFn, typename Arg, typename... Args>
 Error ReindexerImpl::applyNsFunction(std::string_view nsName, const RdxContext& rdxCtx, Arg arg, Args&&... args) {
 	Error err;
 	try {
-		auto ns = getNamespace(nsName, rdxCtx);
-		(*ns.*MemFn)(arg, std::forward<Args>(args)..., rdxCtx);
+		const auto modifyItem = [&] {
+			auto ns = getNamespace(nsName, rdxCtx);
+			(*ns.*MemFn)(arg, std::forward<Args>(args)..., rdxCtx);
+		};
+		if (isConfigItemOfType(nsName, arg, kAsyncReplicationConfigType)) {
+			AsyncReplConfigManager::Lock lock(asyncReplConfig_, rdxCtx);
+			modifyItem();
+			if constexpr (needUpdateSystemNs) {
+				asyncReplConfig_.ApplyConfigItem(arg, rdxCtx);
+			}
+		} else {
+			modifyItem();
+			if constexpr (needUpdateSystemNs) {
+				if (isSystemNamespaceNameFast(nsName)) [[unlikely]] {
+					updateToSystemNamespace(nsName, arg, rdxCtx);
+				}
+			}
+		}
 		if constexpr (needUpdateSystemNs) {
-			RdxContext rdxCtxNoCancel = rdxCtx.NoCancel();
-			rdxCtxNoCancel.WithNoWaitSync(true);
-			updateToSystemNamespace(nsName, arg, rdxCtxNoCancel);
+			if (isConfigChange(nsName, arg)) [[unlikely]] {
+				configProvider_.ThrowIfConfigParseErrors();
+			}
 		}
 	} catch (std::exception& e) {
 		err = std::move(e);
@@ -1006,15 +1140,17 @@ Error ReindexerImpl::Update(std::string_view nsName, Item& item, LocalQueryResul
 }
 
 static void securityCheck(ConstQueryImpl query, const RdxContext& rdxCtx) {
-	if (query.NsName() != kConfigNamespace || !rdxCtx.NeedMaskingDSN()) {
+	if (!iequals(query.NsName(), kConfigNamespace) || !rdxCtx.NeedMaskingDSN()) {
 		return;
 	}
 
 	auto generateProtectedPaths = [] {
 		std::vector<std::string> paths;
+		const auto asyncNodesPath = fmt::format("{}.{}", kAsyncReplicationCfgName, kAsyncReplicationNodesCfgName);
 		paths.emplace_back(kAsyncReplicationCfgName);
-		paths.emplace_back(fmt::format("{}.{}", paths.back(), kAsyncReplicationNodesCfgName));
-		paths.emplace_back(fmt::format("{}.{}", paths.back(), kAsyncReplicationDSNCfgName));
+		paths.emplace_back(asyncNodesPath);
+		paths.emplace_back(fmt::format("{}.{}", asyncNodesPath, kAsyncReplicationDSNCfgName));
+		paths.emplace_back(fmt::format("{}.{}", asyncNodesPath, kAsyncReplicationDSNsCfgName));
 		paths.emplace_back(kShardingCfgName);
 		paths.emplace_back(fmt::format("{}.{}", paths.back(), kShardingShardsCfgName));
 		paths.emplace_back(fmt::format("{}.{}", paths.back(), kShardingDSNsCfgName));
@@ -1023,24 +1159,29 @@ static void securityCheck(ConstQueryImpl query, const RdxContext& rdxCtx) {
 	const static auto kProtectedPaths = generateProtectedPaths();
 
 	static constexpr auto errMsg = "Requests to system namespaces with filtering conditions by DSN-fields are prohibited for your role";
+	const auto checkField = [](std::string_view field) {
+		if (std::ranges::find(kProtectedPaths, field) != kProtectedPaths.cend()) {
+			throw Error(errForbidden, errMsg);
+		}
+	};
+	const auto checkExpression = [&checkField](const expressions::ArithmeticExpression& expression) {
+		for (const std::string_view field : expression.Ast().ReferencedFields()) {
+			checkField(field);
+		}
+	};
 	query.Entries().VisitForEach([](const KnnRawSelectResult&) { throw_as_assert; },
 								 Skip<QueryEntriesBracket, JoinQueryEntry, AlwaysFalse, AlwaysTrue, SubQueryEntry, KnnQueryEntry,
 									  MultiDistinctQueryEntry, QueryFunctionEntry>{},
-								 [](const QueryArithmeticEntry& qe) {
-									 const auto checkField = [](std::string_view field) {
-										 if (std::ranges::find(kProtectedPaths, field) != kProtectedPaths.cend()) {
-											 throw Error(errForbidden, errMsg);
-										 }
-									 };
-									 const auto checkExpression = [&checkField](const expressions::ArithmeticExpression& expression) {
-										 for (const std::string_view field : expression.Ast().ReferencedFields()) {
-											 checkField(field);
-										 }
-									 };
-									 if (qe.GetLeftKind() == QueryArithmeticEntry::LeftKind::Field) {
-										 checkField(qe.LeftField().FieldName());
-									 } else {
-										 checkExpression(qe.LeftExpr());
+								 [&](const QueryArithmeticEntry& qe) {
+									 switch (qe.GetLeftKind()) {
+										 case QueryArithmeticEntry::LeftKind::Field:
+											 checkField(qe.LeftField().FieldName());
+											 break;
+										 case QueryArithmeticEntry::LeftKind::Arithmetic:
+											 checkExpression(qe.LeftExpr());
+											 break;
+										 case QueryArithmeticEntry::LeftKind::Values:
+											 break;
 									 }
 									 switch (qe.GetRightKind()) {
 										 case QueryArithmeticEntry::RightKind::Values:
@@ -1058,6 +1199,7 @@ static void securityCheck(ConstQueryImpl query, const RdxContext& rdxCtx) {
 										 throw Error(errForbidden, errMsg);
 									 }
 								 },
+								 [&](const SubQueryArithmeticEntry& sqe) { checkExpression(sqe.Expression()); },
 								 [](const SubQueryFunctionEntry& sqe) {
 									 for (size_t i = 0; i < sqe.Fields(); ++i) {
 										 if (std::ranges::find(kProtectedPaths, sqe.FieldData(i).FieldName()) != kProtectedPaths.cend()) {
@@ -1077,11 +1219,10 @@ template <QueryType TP>
 Error ReindexerImpl::modifyQ(ConstQueryImpl query, LocalQueryResults& result, const RdxContext& rdxCtx,
 							 void (NamespaceImpl::*fn)(LocalQueryResults&, UpdatesContainer&, ConstQueryImpl, const NsContext&,
 													   const functions::PrecomputedValues&)) {
-	// std::cout << query.GetSQL(QueryUpdate) << std::endl;
 	try {
 		securityCheck(query, rdxCtx);
-		const std::string& nsName = query.NsName();
-		{
+		const auto& nsName = query.NsName();
+		const auto modifyItems = [&] {
 			Namespace::Ptr mainNs = getNamespace(nsName, rdxCtx);
 			query.VerifyForUpdate();
 			functions::PrecomputedValues precomputedValues;
@@ -1114,22 +1255,54 @@ Error ReindexerImpl::modifyQ(ConstQueryImpl query, LocalQueryResults& result, co
 			}
 
 			UpdatesContainer pendedRepl;
-			NsContext nsCtx(rdxCtx);
+			Error storageError;
+			NsContext nsCtx{rdxCtx, storageError};
 
 			ConstQueryImpl q = queryCopy ? Impl(*queryCopy) : query;
 			(*(unlockData.second).*fn)(result, pendedRepl, q, nsCtx, precomputedValues);
 			unlockData.second->replicate(std::move(pendedRepl), std::move(unlockData.first), true, std::move(statCalculator), nsCtx);
-		}
-		if (isSystemNamespaceNameFast(nsName)) {
-			RdxContext rdxCtxNoCancel = rdxCtx.NoCancel();
-			rdxCtxNoCancel.WithNoWaitSync(true);
-			for (auto& it : result) {
-				auto item = it.GetItem(false);
-				updateToSystemNamespace(nsName, item, rdxCtxNoCancel);
+		};
+		bool configChanged = false;
+		if (iequals(nsName, kConfigNamespace)) {
+			std::vector<Item> actions;
+			{
+				AsyncReplConfigManager::Lock lock(asyncReplConfig_, rdxCtx);
+				modifyItems();
+				for (auto& it : result) {
+					auto item = it.GetItem(false);
+					if (isConfigItemOfType(nsName, item, kActionConfigType)) {
+						if constexpr (TP != QueryType::QueryDelete) {
+							actions.emplace_back(std::move(item));
+						}
+						continue;
+					}
+					if (isConfigItemOfType(nsName, item, kAsyncReplicationConfigType)) {
+						asyncReplConfig_.ApplyConfigItem(item, rdxCtx);
+					} else {
+						updateToSystemNamespace(nsName, item, rdxCtx);
+					}
+					configChanged |= isConfigChange(nsName, item);
+				}
+			}
+			// Run actions outside the query lock: their initial sync may need this lock
+			for (auto& item : actions) {
+				updateToSystemNamespace(nsName, item, rdxCtx);
+				configChanged |= isConfigChange(nsName, item);
+			}
+		} else {
+			modifyItems();
+			if (isSystemNamespaceNameFast(nsName)) {
+				for (auto& it : result) {
+					auto item = it.GetItem(false);
+					updateToSystemNamespace(nsName, item, rdxCtx);
+				}
 			}
 		}
 		if (rdxCtx.NeedMaskingDSN()) {
 			maskingAsyncConfig(result);
+		}
+		if (configChanged) [[unlikely]] {
+			configProvider_.ThrowIfConfigParseErrors();
 		}
 	} catch (const Error& err) {
 		return err;
@@ -1178,19 +1351,37 @@ Error ReindexerImpl::CommitTransaction(LocalTransaction& tr, LocalQueryResults& 
 	return err;
 }
 
+static Error checkMetaKey(std::string_view nsName, std::string_view key) noexcept {
+	if (isReservedSystemMetaKey(nsName, key)) [[unlikely]] {
+		return Error(errForbidden, "Meta key '{}' of the system namespace is reserved", key);
+	}
+	return {};
+}
+
 Error ReindexerImpl::GetMeta(std::string_view nsName, const std::string& key, std::string& data, const RdxContext& ctx) {
+	if (auto err = checkMetaKey(nsName, key); !err.ok()) {
+		return err;
+	}
 	return applyNsFunction<&Namespace::GetMeta>(nsName, ctx, data, key);
 }
 
 Error ReindexerImpl::PutMeta(std::string_view nsName, const std::string& key, std::string_view data, const RdxContext& ctx) {
+	if (auto err = checkMetaKey(nsName, key); !err.ok()) {
+		return err;
+	}
 	return applyNsFunction<&Namespace::PutMeta>(nsName, ctx, key, data);
 }
 
 Error ReindexerImpl::EnumMeta(std::string_view nsName, std::vector<std::string>& keys, const RdxContext& ctx) {
-	return applyNsFunction<&Namespace::EnumMeta>(nsName, ctx, keys);
+	auto err = applyNsFunction<&Namespace::EnumMeta>(nsName, ctx, keys);
+	std::erase_if(keys, [nsName](std::string_view key) { return isReservedSystemMetaKey(nsName, key); });
+	return err;
 }
 
 Error ReindexerImpl::DeleteMeta(std::string_view nsName, const std::string& key, const RdxContext& ctx) {
+	if (auto err = checkMetaKey(nsName, key); !err.ok()) {
+		return err;
+	}
 	return applyNsFunction<&Namespace::DeleteMeta>(nsName, ctx, key);
 }
 
@@ -1304,7 +1495,7 @@ void ReindexerImpl::maskingAsyncConfig(LocalQueryResults& result) const {
 	}
 
 	const auto& pt = result.getPayloadType(0);
-	if (pt.Name() == kConfigNamespace) {
+	if (iequals(pt.Name(), kConfigNamespace)) {
 		WrSerializer ser;
 		auto maskingConfig = [&](auto config, auto& it, const auto& type) {
 			ser.Reset();
@@ -1353,14 +1544,16 @@ void ReindexerImpl::maskingAsyncConfig(LocalQueryResults& result) const {
 	}
 }
 
+// clang-format off: clang-format-22 misplaces the namespace comment after expanding CATCH_AND_RETURN.
 namespace {
+// clang-format on
 struct [[nodiscard]] EmbeddingData {
 	EmbeddingData(size_t id, const std::shared_ptr<const QueryEmbedder>& e, const KnnQueryEntry& kqe) : entryId(id), embedder(e), qe(kqe) {}
 
 	const size_t entryId{std::numeric_limits<size_t>::max()};
 	const std::shared_ptr<const QueryEmbedder> embedder;
 	const KnnQueryEntry& qe;
-};
+};	// namespace
 
 h_vector<FloatVector, 1> calculateEmbedding(const EmbeddingData& embed, const RdxContext& ctx) {
 	h_vector<FloatVector, 1> products;
@@ -1378,17 +1571,17 @@ std::optional<Q> ReindexerImpl::embedKNNQueries(const Q& query, const RdxContext
 	h_vector<EmbeddingData, 1> embedHolder;
 	ConstQueryImpl queryImpl = Impl(query);
 	for (size_t i = 0, s = queryImpl.Entries().Size(); i < s; ++i) {
-		queryImpl.Entries().Visit(
-			i,
-			Skip<QueryEntriesBracket, QueryEntry, BetweenFieldsQueryEntry, JoinQueryEntry, AlwaysTrue, AlwaysFalse, SubQueryEntry,
-				 SubQueryFieldEntry, MultiDistinctQueryEntry, QueryFunctionEntry, QueryArithmeticEntry, SubQueryFunctionEntry>{},
-			[&](const KnnQueryEntry& qe) {
-				if (qe.Format() == KnnQueryEntry::DataFormatType::String) {
-					auto ns = getNamespace(queryImpl.NsName(), ctx);
-					auto embedder = ns->QueryEmbedder(qe.FieldName(), ctx);
-					embedHolder.emplace_back(i, embedder, qe);
-				}
-			});
+		queryImpl.Entries().Visit(i,
+								  Skip<QueryEntriesBracket, QueryEntry, BetweenFieldsQueryEntry, JoinQueryEntry, AlwaysTrue, AlwaysFalse,
+									   SubQueryEntry, SubQueryFieldEntry, MultiDistinctQueryEntry, QueryFunctionEntry, QueryArithmeticEntry,
+									   SubQueryFunctionEntry, SubQueryArithmeticEntry>{},
+								  [&](const KnnQueryEntry& qe) {
+									  if (qe.Format() == KnnQueryEntry::DataFormatType::String) {
+										  auto ns = getNamespace(queryImpl.NsName(), ctx);
+										  auto embedder = ns->QueryEmbedder(qe.FieldName(), ctx);
+										  embedHolder.emplace_back(i, embedder, qe);
+									  }
+								  });
 	}
 
 	std::optional<Q> queryCopy;
@@ -1828,10 +2021,6 @@ void ReindexerImpl::handleRebuildIVFIndexAction(const gason::JsonNode& action, c
 	}
 }
 
-namespace {
-constexpr uint32_t kDefaultEmbeddingBatchSize = 100;
-}  // namespace
-
 void ReindexerImpl::createEmbeddings(const Namespace::Ptr& ns, uint32_t batchSize, const RdxContext& ctx) {
 	bool embeddersDetected = false;
 	auto payloadType = ns->GetPayloadType(ctx);
@@ -2060,6 +2249,7 @@ Error ReindexerImpl::initSystemNamespaces() {
 			logFmt(LogError, "Config load errors:\n{}", configLoadErrors.what());
 		}
 	}
+	asyncReplConfig_.PublishInitial();
 
 	auto replConfig = configProvider_.GetReplicationConfig();
 	// FIXME: Validate serverId before setting it and make SetServer noexcept
@@ -2122,13 +2312,34 @@ Error ReindexerImpl::tryLoadConfFromYAML(const std::string& yamlConf) {
 	}
 }
 
-void ReindexerImpl::updateToSystemNamespace(std::string_view nsName, Item& item, const RdxContext& ctx) {
-	if (item.GetID().IsValid() && nsName == kConfigNamespace) {
+void ReindexerImpl::completeConfigUpdate(const RdxContext& ctx) {
+	for (auto& ns : getNamespaces(ctx)) {
+		ns.second->OnConfigUpdated(configProvider_, ctx);
+	}
+	if (replicationEnabled_ && !dbDestroyed_) {
+		if (clusterManager_->IsExpectingAsyncReplStartup()) {
+			if (Error err = clusterManager_->StartAsyncRepl()) {
+				throw err;
+			}
+		}
+		if (clusterManager_->IsExpectingClusterStartup()) {
+			if (Error err = clusterManager_->StartClusterRepl()) {
+				throw err;
+			}
+		}
+	}
+}
+
+void ReindexerImpl::updateToSystemNamespace(std::string_view nsName, Item& item, const RdxContext& rdxCtx) {
+	const RdxContext ctx = rdxCtx.NoCancel();
+	ctx.WithNoWaitSync(true);
+	if (isConfigChange(nsName, item)) {
 		try {
 			gason::JsonParser parser;
 			gason::JsonNode configJson = parser.Parse(item.GetJSON());
-			if (!ctx.NoWaitSync()) {
-				throw Error(errLogic, "Expecting no wait sync flag for config update");
+			const auto type = configJson["type"].As<std::string_view>();
+			if (type == kAsyncReplicationConfigType) {
+				throw Error(errLogic, "Async replication config requires the locked config update path");
 			}
 			bool isChangedActivityStats = configProvider_.ActivityStatsEnabled();
 			updateConfigProvider(configJson);
@@ -2138,7 +2349,7 @@ void ReindexerImpl::updateToSystemNamespace(std::string_view nsName, Item& item,
 				activities_.Reset();
 			}
 
-			if (!configJson[kReplicationConfigType].isEmpty()) {
+			if (type == kReplicationConfigType && !configJson[kReplicationConfigType].isEmpty()) {
 				auto replConf = configProvider_.GetReplicationConfig();
 				updateConfFile(replConf, kReplicationConfFilename);
 				{
@@ -2148,38 +2359,15 @@ void ReindexerImpl::updateToSystemNamespace(std::string_view nsName, Item& item,
 				}
 				clusterManager_->Configure(std::move(replConf));
 			}
-			if (!configJson[kAsyncReplicationConfigType].isEmpty()) {
-				auto asyncReplConf = configProvider_.GetAsyncReplicationConfig();
-				updateConfFile(asyncReplConf, kAsyncReplicationConfFilename);
-				clusterManager_->Configure(std::move(asyncReplConf));
-			}
-			if (!configJson[kShardingConfigType].isEmpty()) {
+
+			if (type == kShardingConfigType && !configJson[kShardingConfigType].isEmpty()) {
 				throw Error(errLogic, "Sharding configuration can not be updated directly. Use 'apply_sharding_config' action instead");
 			}
 
-			const auto namespaces = getNamespaces(ctx);
-			for (auto& ns : namespaces) {
-				ns.second->OnConfigUpdated(configProvider_, ctx);
+			if (type == kActionConfigType) {
+				handleConfigAction(configJson[kActionConfigType], getNamespaces(ctx), ctx);
 			}
-			const auto& actionNode = configJson[kActionConfigType];
-			handleConfigAction(actionNode, namespaces, ctx);
-
-			if (replicationEnabled_ && !dbDestroyed_) {
-				if (clusterManager_->IsExpectingAsyncReplStartup()) {
-					if (Error err = clusterManager_->StartAsyncRepl()) {
-						throw err;
-					}
-				}
-				if (clusterManager_->IsExpectingClusterStartup()) {
-					if (Error err = clusterManager_->StartClusterRepl()) {
-						throw err;
-					}
-				}
-			}
-
-			if (Error err = configProvider_.GetConfigParseErrors()) {
-				throw err;
-			}
+			completeConfigUpdate(ctx);
 		} catch (gason::Exception& e) {
 			throw Error(errParseJson, "JSON parsing error: {}", e.what());
 		}
@@ -2222,21 +2410,34 @@ void ReindexerImpl::handleConfigAction(const gason::JsonNode& action, const std:
 			clusterManager_->SetDesiredLeaderId(newLeaderId, true);
 		} else if (command == "restart_replication"sv) {
 			clusterManager_->StopAsyncRepl();
+		} else if (command == "synchronize_replication_roles"sv) {
+			const auto result{clusterManager_->SynchronizeReplicationRoles()};
+			for (const auto& node : result.nodes) {
+				logFmt(LogWarning,
+					   "Replication roles synchronization on '{}': namespaces_attempted={}, namespaces_reset={}, last_error='{}'", node.dsn,
+					   node.namespacesAttempted, node.namespacesReset, node.lastError.what());
+			}
 		} else if (command == "reset_replication_role"sv) {
-			std::string_view name = action["namespace"].As<std::string_view>();
+			std::string_view name{action["namespace"].As<std::string_view>()};
 			if (name.empty()) {
 				for (auto& ns : namespaces) {
-					if (!clusterManager_->NamespaceIsInClusterConfig(ns.first)) {
-						ns.second->SetClusterOperationStatus(ClusterOperationStatus(), ctx);
+					if (!isTmpNamespaceName(ns.first)) {
+						resetReplicationRole(ns.first, *ns.second, ctx);
 					}
 				}
 			} else {
-				if (clusterManager_->NamespaceIsInClusterConfig(name)) {
-					throw Error(errLogic, "Role of the cluster namespace may not be dropped");
-				}
 				auto ns = getNamespaceNoThrow(name, ctx);
+				if (clusterManager_->NamespaceIsInClusterConfig(name)) {
+					const auto status = ns ? ns->GetReplState(ctx).clusterStatus : ClusterOperationStatus();
+					if (!ns || status.isPrimary) {
+						throw Error(errLogic, "Role of the cluster namespace may not be dropped");
+					}
+					if (status.role != ClusterOperationStatus::Role::None) {
+						throw Error(errLogic, "Ownership of the cluster namespace '{}' may be reset on the RAFT leader only", name);
+					}
+				}
 				if (ns) {
-					ns->SetClusterOperationStatus(ClusterOperationStatus(), ctx);
+					resetReplicationRole(name, *ns, ctx);
 				}
 			}
 		} else if (command == "set_log_level"sv) {
@@ -2265,15 +2466,44 @@ void ReindexerImpl::handleConfigAction(const gason::JsonNode& action, const std:
 	}
 }
 
-void ReindexerImpl::updateConfigProvider(const gason::JsonNode& config, bool autoCorrect) {
-	Error err;
-	try {
-		err = configProvider_.FromJSON(config, autoCorrect);
-	} catch (const gason::Exception& ex) {
-		err = Error(errParseJson, ex.what());
+void ReindexerImpl::resetReplicationRole(std::string_view nsName, Namespace& ns, const RdxContext& ctx) {
+	if (!clusterManager_->NamespaceIsInClusterConfig(nsName)) {
+		ns.SetClusterOperationStatus(ClusterRoleStatus(), ctx);
 	}
+	// RAFT followers get the ownership from the leader
+	const auto status = ns.GetReplState(ctx).clusterStatus;
+	if (!status.isPrimary && status.role == ClusterOperationStatus::Role::None) {
+		setNsIsPrimary(nsName, ns, IsPrimary_True, ctx);
+	}
+}
 
-	if (!err.ok()) {
+void ReindexerImpl::setNsIsPrimary(std::string_view nsName, Namespace& ns, IsPrimary isPrimary, const RdxContext& ctx) {
+	ns.SetIsPrimary(isPrimary, ctx);
+	if (clusterManager_->NamespaceIsInClusterConfig(nsName)) {
+		// RAFT followers get the namespace ownership from the leader on the namespace resync
+		// TODO: #2550 Replicate the ownership via consensus as an ordered record, which moves the namespace's LSN. The resync is a
+		// stand-in: it is not awaited, the new leader's initial sync does not see it, and the async replicas resync the namespace too
+		const auto replWard = ctx.BeforeSimpleState(Activity::WaitReplication);
+		auto err = observers_.SendAsyncUpdate(
+			{updates::URType::ResyncNamespaceGeneric, NamespaceName(nsName), lsn_t(0, 0), lsn_t(0, 0), ctx.EmitterServerId()}, ctx);
+		if (!err.ok()) {
+			throw err;
+		}
+	}
+}
+
+void ReindexerImpl::setIsPrimaryFromClusterTargetReplication(std::string_view nsName, IsPrimary isPrimary, const RdxContext& ctx) {
+	if (!clusterManager_->IsInitialSyncDone()) {
+		throw Error(errWrongReplicationData, "Can't change ownership from the primary cluster: node is not a synchronized RAFT leader");
+	}
+	if (!clusterManager_->NamespaceIsInClusterConfig(nsName)) {
+		cluster::throwNotInSecondaryRaftConfig(nsName);
+	}
+	setNsIsPrimary(nsName, *getNamespace(nsName, ctx), isPrimary, ctx);
+}
+
+void ReindexerImpl::updateConfigProvider(const gason::JsonNode& config, bool autoCorrect) {
+	if (auto err = configProvider_.FromJSONItem(config, autoCorrect); !err.ok()) {
 		if (autoCorrect) {
 			logFmt(LogError, "DBConfigProvider: Non fatal error {} \"{}\"", int(err.code()), err.what());
 			return;
@@ -2302,6 +2532,8 @@ void ReindexerImpl::updateConfFile(const ConfigT& newConf, std::string_view file
 		break;
 	}
 }
+
+template void ReindexerImpl::updateConfFile(const cluster::AsyncReplConfigData&, std::string_view);
 
 ReindexerImpl::FilterNsNamesT ReindexerImpl::detectFilterNsNames(ConstQueryImpl q) {
 	FilterNsNamesT res;
@@ -2529,7 +2761,7 @@ ReindexerImpl::StatsLocker::StatsLockT ReindexerImpl::syncSystemNamespaces(std::
 			items.reserve(2);
 			std::array<cluster::ReplicationStats, 2> stats;
 			stats[0] = clusterManager_->GetAsyncReplicationStats();
-			stats[1] = clusterManager_->GetClusterReplicationStats();
+			stats[1] = clusterManager_->GetClusterReplicationStats(asyncReplConfig_.GetSource()->sourceId);
 			auto replStatsNs = getNamespace(kReplicationStatsNamespace, ctx);
 			for (const auto& stat : stats) {
 				ser.Reset();
@@ -2715,7 +2947,7 @@ Error ReindexerImpl::GetReplState(std::string_view nsName, ReplicationStateV2& s
 			state.dataCount = 0;
 			state.nsVersion = lsn_t();
 			auto rlck = nsLock_.RLock(rdxCtx);
-			state.clusterStatus = clusterStatus_;
+			state.clusterStatus = ClusterOperationStatus{clusterStatus_};
 		}
 	} CATCH_AND_RETURN;
 	return {};
@@ -2757,12 +2989,39 @@ Error ReindexerImpl::GetNamespacePresence(std::string_view nsName, NamespacePres
 Error ReindexerImpl::SetClusterOperationStatus(std::string_view nsName, const ClusterOperationStatus& status,
 											   const RdxContext& rdxCtx) noexcept {
 	try {
-		if (auto err = configProvider_.CheckAsyncReplicationToken(nsName, rdxCtx.LeaderReplicationToken()); !err.ok()) [[unlikely]] {
-			return Error(err.code(), "Unable to set cluster operation status for '{}': {}", nsName, err.what());
+		if (status.role == ClusterOperationStatus::Role::None && status.leaderId >= 0 && !rdxCtx.IsClusterTargetReplication() &&
+			rdxCtx.GetOriginLSN().isEmpty()) {
+			return resetClusterOperationStatus(nsName, status.leaderId, rdxCtx);
 		}
-		getNamespace(nsName, rdxCtx)->SetClusterOperationStatus(ClusterOperationStatus(status), rdxCtx);
+		return setClusterOperationStatus(nsName, status, rdxCtx);
 	} CATCH_AND_RETURN;
-	return {};
+}
+
+Error ReindexerImpl::setClusterOperationStatus(std::string_view nsName, const ClusterOperationStatus& status, const RdxContext& ctx) {
+	if (auto err = checkReplicationToken(nsName, ctx); !err.ok()) [[unlikely]] {
+		return Error(err.code(), "Unable to set cluster operation status for '{}': {}", nsName, err.what());
+	}
+	if (ctx.IsClusterTargetReplication()) {
+		setIsPrimaryFromClusterTargetReplication(nsName, IsPrimary(status.isPrimary), ctx);
+	} else if (ctx.GetOriginLSN().isEmpty()) {
+		getNamespace(nsName, ctx)->SetClusterOperationStatus(ClusterRoleStatus(status), ctx);
+	} else {
+		// Namespace ownership, relayed by the RAFT leader.
+		getNamespace(nsName, ctx)->SetIsPrimary(IsPrimary(status.isPrimary), ctx);
+	}
+	return errOK;
+}
+
+Error ReindexerImpl::resetClusterOperationStatus(std::string_view nsName, int expectedLeaderId, const RdxContext& ctx) {
+	if (nsName.empty()) {
+		return Error{errParams, "Namespace name must not be empty when resetting replication role"};
+	}
+	auto ns{getNamespace(nsName, ctx)};
+	if (auto err{configProvider_.CheckAsyncReplicationToken(nsName, ctx.LeaderReplicationToken())}; !err.ok()) [[unlikely]] {
+		return Error{err.code(), "Unable to modify cluster operation status for '{}': {}", nsName, err.what()};
+	}
+	ns->ResetClusterOperationStatus(expectedLeaderId, ctx);
+	return errOK;
 }
 
 Error ReindexerImpl::GetSnapshot(std::string_view nsName, const SnapshotOpts& opts, Snapshot& snapshot, const RdxContext& rdxCtx) noexcept {
@@ -2805,7 +3064,7 @@ Error ReindexerImpl::GetRaftInfo(bool allowTransitState, cluster::RaftInfo& info
 	return {};
 }
 
-Error ReindexerImpl::ClusterControlRequest(const ClusterControlRequestData& request) noexcept {
+Error ReindexerImpl::ClusterControlRequest(const ClusterControlRequestData& request, ClusterControlResponseData& response) noexcept {
 	try {
 		switch (request.type) {
 			case ClusterControlRequestData::Type::ChangeLeader:
@@ -2813,6 +3072,16 @@ Error ReindexerImpl::ClusterControlRequest(const ClusterControlRequestData& requ
 				break;
 			case ClusterControlRequestData::Type::ForceElections:
 				clusterManager_->ForceElections();
+				break;
+			case ClusterControlRequestData::Type::ApplyLeaderAsyncReplConfig:
+				asyncReplConfig_.ApplyClusterPart(std::get<ApplyLeaderAsyncReplConfigCommand>(request.data), RdxContext());
+				// The leader shows the source in its stats. It is published on the unlock in ApplyClusterPart, so is read afterwards
+				response.type = request.type;
+				response.data = ApplyLeaderAsyncReplConfigCommand{{.config = {}, .sourceId = asyncReplConfig_.GetSource()->sourceId}};
+				break;
+			case ClusterControlRequestData::Type::GetAsyncReplConfigSource:
+				response.type = request.type;
+				response.data = GetAsyncReplConfigSourceCommand{*asyncReplConfig_.GetSource()};
 				break;
 			case ClusterControlRequestData::Type::Empty:
 				break;
@@ -2823,19 +3092,31 @@ Error ReindexerImpl::ClusterControlRequest(const ClusterControlRequestData& requ
 	return {};
 }
 
+bool ReindexerImpl::storageDirExists(std::string_view nsName) const {
+	if (storagePath_.empty()) {
+		return false;
+	}
+	const auto st = fs::Stat(fs::JoinPath(storagePath_, nsName));
+	return st == fs::StatDir || st == fs::StatFile;
+}
+
+// Storage, created by the failed namespace's creation, would be loaded as the namespace on the next start
+void ReindexerImpl::removeCreatedStorage(std::string_view nsName) noexcept {
+	try {
+		if (storageDirExists(nsName) && fs::RmDirAll(fs::JoinPath(storagePath_, nsName)) < 0) {
+			logFmt(LogError, "Unable to remove the storage of '{}' on its creation error: '{}'", nsName, strerror(errno));
+		}
+	} catch (std::exception& e) {
+		logFmt(LogError, "Exception on the storage removal of '{}' on its creation error: '{}'", nsName, e.what());
+	}
+}
+
 Error ReindexerImpl::addNamespace(const NamespaceDef& nsDef, std::optional<NsReplicationOpts> replOpts, bool* wasCreatedOut,
 								  const RdxContext& rdxCtx) noexcept {
 	NsCreationLockerT::Locks nsCreationLock;  // In case of error this lock should be destroyed after Namespace pointer
 	Namespace::Ptr ns;
-	bool storageDirExisted = false;
+	bool storageDirExisted = true;	// Storage is not removed on error, until its absence is checked
 	bool nsWasCreated = false;
-	auto checkStorageDirExists = [this, &nsDef] {
-		if (storagePath_.empty()) {
-			return false;
-		}
-		const auto st = fs::Stat(fs::JoinPath(storagePath_, nsDef.name));
-		return st == fs::StatDir || st == fs::StatFile;
-	};
 	auto checkAlreadyExistsLocking = [this, &nsDef](const RdxContext& rdxCtx) {
 		auto rlck = nsLock_.RLock(rdxCtx);
 		if (namespaces_.find(nsDef.name) != namespaces_.end()) {
@@ -2861,7 +3142,11 @@ Error ReindexerImpl::addNamespace(const NamespaceDef& nsDef, std::optional<NsRep
 		nsCreationLock = nsLock_.CreationLock(nsDef.name, rdxCtx);
 		rdxCtx.WithNoWaitSync(true);  // Do not wait sync after nsCreationLock
 
-		storageDirExisted = checkStorageDirExists();
+		storageDirExisted = storageDirExists(nsDef.name);
+		// System namespaces restore their stored data before applying the built-in index definitions.
+		if (storageDirExisted && !isSystem) {
+			return Error(errParams, "Namespace '{}' already exists in storage. Use OpenNamespace to open it", nsDef.name);
+		}
 		if (nsDef.storage.IsEnabled() && !storagePath_.empty()) {
 			checkAlreadyExistsLocking(rdxCtx);
 
@@ -2872,17 +3157,14 @@ Error ReindexerImpl::addNamespace(const NamespaceDef& nsDef, std::optional<NsRep
 			ns->OnConfigUpdated(configProvider_, rdxCtx);
 		}
 
-		if (!rdxCtx.GetOriginLSN().isEmpty()) {
-			// TODO: It may be a simple replica
-			ns->SetClusterOperationStatus(
-				ClusterOperationStatus{rdxCtx.GetOriginLSN().Server(), ClusterOperationStatus::Role::ClusterReplica}, rdxCtx);
-		}
+		assertrx_dbg(isSystem || ns->GetItemsCount() == 0);
 
 		const int64_t stateToken = ns->NewItem(rdxCtx).GetStateToken();
 		{
 			auto wlck = nsLock_.DataWLock(rdxCtx, nsDef.name);
 
-			checkDBClusterRole(nsDef.name, rdxCtx.GetOriginLSN());
+			checkDBClusterRole(nsDef.name, rdxCtx);
+			setReplicatedNsClusterStatus(*ns, rdxCtx);
 
 			auto [it, inserted] = namespaces_.insert({nsDef.name, ns});
 			if (!inserted) {
@@ -2916,34 +3198,25 @@ Error ReindexerImpl::addNamespace(const NamespaceDef& nsDef, std::optional<NsRep
 		}
 		try {
 			rdxCtx.WithNoWaitSync(isTemporary || isSystem);	 // We do not own any locks now and have to use general sync logic
-			for (auto& indexDef : nsDef.indexes) {
+			for (const auto& indexDef : nsDef.indexes) {
 				ns->AddIndex(indexDef, rdxCtx);
 			}
 			if (nsDef.HasSchema()) {
 				ns->SetSchema(nsDef.schemaJson, rdxCtx);
 			}
 		} catch (Error& err) {
-			if (rdxCtx.GetOriginLSN().isEmpty() && err.code() == errWrongReplicationData) {
-				auto replState = ns->GetReplStateV2(rdxCtx);
-				if (replState.clusterStatus.role == ClusterOperationStatus::Role::SimpleReplica ||
-					replState.clusterStatus.role == ClusterOperationStatus::Role::ClusterReplica) {
+			if (rdxCtx.GetOriginLSN().isEmpty() && (err.code() == errWrongReplicationData || err.code() == errForbidden)) {
+				if (ns->GetReplStateV2(rdxCtx).clusterStatus.IsReplica()) {
 					return Error();	 // In this case we have leader, who concurrently creates indexes and so on
 				}
 			}
 			return err;
 		}
 	} catch (std::exception& err) {
-		try {
-			if (!nsWasCreated && nsCreationLock.OwnsLock() && !storageDirExisted && checkStorageDirExists()) {
-				if (fs::RmDirAll(fs::JoinPath(storagePath_, nsDef.name)) < 0) {
-					logFmt(LogError, "fs::RmDirAll erro during AddNamespace error handling: '{}'", strerror(errno));
-				}
-			}
-			return err;
-		} catch (std::exception& err2) {
-			logFmt(LogError, "Exception during AddNamespace error handling: '{}'", err2.what());
-			return err2;
+		if (!nsWasCreated && nsCreationLock.OwnsLock() && !storageDirExisted) {
+			removeCreatedStorage(nsDef.name);
 		}
+		return err;
 	}
 
 	return {};

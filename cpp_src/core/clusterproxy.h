@@ -69,7 +69,9 @@ public:
 	Error CreateTemporaryNamespace(std::string_view baseName, std::string& resultName, const StorageOpts& opts, lsn_t nsVersion,
 								   const RdxContext& ctx);
 	Error GetSnapshot(std::string_view nsName, const SnapshotOpts& opts, Snapshot& snapshot, const RdxContext& ctx);
-	Error ClusterControlRequest(const ClusterControlRequestData& request) { return impl_.ClusterControlRequest(request); }
+	Error ClusterControlRequest(const ClusterControlRequestData& request, ClusterControlResponseData& response) {
+		return impl_.ClusterControlRequest(request, response);
+	}
 	Error SetTagsMatcher(std::string_view nsName, TagsMatcher&& tm, const RdxContext& ctx);
 	Error DumpIndex(std::ostream& os, std::string_view nsName, std::string_view index, const RdxContext& ctx);
 	void ShutdownCluster();
@@ -167,7 +169,8 @@ private:
 								   LocalQueryResults& qr);
 	void clientToCoreQueryResults(client::QueryResults&, LocalQueryResults&);
 	bool shouldProxyQuery(ConstQueryImpl q);
+	void applyAsyncReplicationConfig(const gason::JsonNode& action, const RdxContext& ctx) RX_REQUIRES(!mtx_);
 
-	static ReindexerImpl::CallbackMap addCallbacks(ReindexerImpl::CallbackMap&& callbackMap);
+	ReindexerImpl::CallbackMap addCallbacks(ReindexerImpl::CallbackMap&& callbackMap);
 };
 }  // namespace reindexer

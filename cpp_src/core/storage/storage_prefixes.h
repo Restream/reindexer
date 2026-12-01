@@ -23,10 +23,5 @@ static_assert(false, "Redefinition of kStorageHashTablesStatsPrefix");
 #define kStorageHashTablesStatsPrefix "hash_tables_stats"
 
 namespace reindexer {
-constexpr inline std::string_view kStorageIndexesPrefix{"indexes"};
-constexpr inline std::string_view kStorageSchemaPrefix{"schema"};
-constexpr inline std::string_view kStorageReplStatePrefix{"repl"};
-constexpr inline std::string_view kStorageTagsPrefix{"tags"};
-
 static const inline std::string kStorageMetaPrefix{"meta"};
 }  // namespace reindexer

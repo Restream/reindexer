@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -189,11 +190,12 @@ int scenarioValid(const char* modelDir) {
 	check(info.dimension > 0, "the model reports a dimension");
 
 	const std::string_view texts[] = {"hello", "world"};
-	std::vector<float> vectors(2 * info.dimension);
+	const auto expectedCount = std::size(texts) * info.dimension;
+	std::vector<float> vectors(expectedCount);
 	size_t written = 0;
 	const Error encoded = Module::Encode(handle, texts, "query: ", vectors, written);
 	check(encoded.ok(), "Encode succeeds");
-	check(written == 2 * size_t(info.dimension), "Encode reports the expected number of floats");
+	check(written == expectedCount, "Encode reports the expected number of floats");
 
 	// A prefix that breaks the precondition of the ABI is refused here, before the module is reached.
 	size_t ignored = 12345;

@@ -60,8 +60,8 @@ void ClusterDataReplicator::Run(const std::shared_ptr<NamespacesSyncScheduler>& 
 	std::unordered_set<int> ids;
 	// NOLINTBEGIN (bugprone-unchecked-optional-access) Optionals were checked in isExpectingStartup()
 	bool serverIsInCluster = config_->nodes.empty();
-	if (config_->nodes.size() && config_->nodes.size() < 3) {
-		throw Error(errParams, "Minimal cluster size is 3, but only {} nodes were in config", config_->nodes.size());
+	if (config_->nodes.size() && config_->nodes.size() < kMinClusterSize) {
+		throw Error(errParams, "Minimal cluster size is {}, but only {} nodes were in config", kMinClusterSize, config_->nodes.size());
 	}
 	if (config_->nodes.size() > UpdatesQueueT::kMaxReplicas) {
 		throw Error(errParams, "Sync cluster nodes limit was reached: {}", UpdatesQueueT::kMaxReplicas);
@@ -107,11 +107,9 @@ void ClusterDataReplicator::Run(const std::shared_ptr<NamespacesSyncScheduler>& 
 	syncList_.Init(std::vector<int64_t>(nodes.size(), SynchronizationList::kUnsynchronizedID));
 
 	updatesQueue_.ReinitSyncQueue(statsCollector_, std::optional<NsNamesHashSetT>(config_->namespaces), log_);
-	const bool isSyncCluster = config_->nodes.size() > 1;
-	sharedSyncState_.Reset(config_->namespaces, 1, isSyncCluster);
-	if (isSyncCluster) {
-		onRoleChanged(RaftInfo::Role::Candidate, -1);
-	}
+	assertrx_dbg(sharedSyncState_.IsRaftCluster());
+	sharedSyncState_.Reset(1);
+	onRoleChanged(RaftInfo::Role::Candidate, -1);
 
 	assert(replThreads_.empty());
 	ReplThreadConfig threadsConfig(baseConfig_.value(), config_.value());
@@ -253,8 +251,14 @@ bool ClusterDataReplicator::NamespaceIsInClusterConfig(std::string_view nsName) 
 	return config.namespaces.empty() || (config.namespaces.find(nsName) != config.namespaces.end());
 }
 
-ReplicationStats ClusterDataReplicator::GetReplicationStats() const {
-	auto stats = statsCollector_.Get();
+ReplicationStats ClusterDataReplicator::GetReplicationStats(std::optional<int64_t> thisNodeSourceId) const {
+	ReplicationStatCounter::ThisNodeOverrides thisNodeOverrides;
+	thisNodeOverrides.asyncReplConfig.sourceId = thisNodeSourceId;
+	if (const auto rejected = sharedSyncState_.GetRejectedAsyncReplConfig(); rejected.has_value()) {
+		thisNodeOverrides.asyncReplConfig.applyError = rejected->cause;
+		thisNodeOverrides.lastError = rejected->CauseWithContext();
+	}
+	auto stats = statsCollector_.Get(thisNodeOverrides);
 	stats.logLevel = log_.GetLevel();
 	auto raftInfo = sharedSyncState_.CurrentRole();
 	const bool isInitialSyncDone = sharedSyncState_.IsInitialSyncDone();
