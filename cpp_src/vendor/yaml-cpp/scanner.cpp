@@ -265,7 +265,7 @@ void Scanner::EndStream() {
 }
 
 Token* Scanner::PushToken(Token::TYPE type) {
-	m_tokens.push(Token(type, INPUT.mark()));
+	m_tokens.emplace(type, INPUT.mark());
 	return &m_tokens.back();
 }
 
@@ -361,9 +361,9 @@ void Scanner::PopIndent() {
 	}
 
 	if (indent.type == IndentMarker::SEQ) {
-		m_tokens.push(Token(Token::BLOCK_SEQ_END, INPUT.mark()));
+		m_tokens.emplace(Token::BLOCK_SEQ_END, INPUT.mark());
 	} else if (indent.type == IndentMarker::MAP) {
-		m_tokens.push(Token(Token::BLOCK_MAP_END, INPUT.mark()));
+		m_tokens.emplace(Token::BLOCK_MAP_END, INPUT.mark());
 	}
 }
 

@@ -1,8 +1,5 @@
 #pragma once
 
-#include <iostream>
-#include "debug/backtrace.h"
-
 namespace reindexer {
 
 #if defined(RX_WITH_STDLIB_DEBUG) && defined(__GNUC__) && !defined(__INTEL_COMPILER) && !defined(__clang__)

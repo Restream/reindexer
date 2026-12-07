@@ -1,6 +1,8 @@
 #include "ttl_index_api.h"
 #include <vector>
 
+namespace reindexer_tests {
+
 TEST_F(TtlIndexApi, ItemsSimpleVanishing) {
 	std::this_thread::sleep_for(std::chrono::milliseconds(2000));
 	size_t count = WaitForVanishing();
@@ -23,9 +25,9 @@ TEST_F(TtlIndexApi, ItemsVanishingAfterInsertRemove) {
 	std::vector<std::thread> threads;
 	threads.reserve(3);
 
-	threads.emplace_back(std::thread(&TtlIndexApi::InsertItemsSlowly, this));
-	threads.emplace_back(std::thread(&TtlIndexApi::RemoveItemsSlowly, this));
-	threads.emplace_back(std::thread(&TtlIndexApi::SelectData, this));
+	threads.emplace_back(&TtlIndexApi::InsertItemsSlowly, this);
+	threads.emplace_back(&TtlIndexApi::RemoveItemsSlowly, this);
+	threads.emplace_back(&TtlIndexApi::SelectData, this);
 
 	for (size_t i = 0; i < threads.size(); ++i) {
 		threads[i].join();
@@ -35,3 +37,5 @@ TEST_F(TtlIndexApi, ItemsVanishingAfterInsertRemove) {
 	count = WaitForVanishing();
 	ASSERT_EQ(count, 0);
 }
+
+}  // namespace reindexer_tests
