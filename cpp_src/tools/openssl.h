@@ -1,11 +1,13 @@
 #pragma once
 #ifdef WITH_OPENSSL
 
+// NOLINTBEGIN(misc-include-cleaner)
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/sha.h>
 
 #include <openssl/ssl.h>
+// NOLINTEND(misc-include-cleaner)
 
 #ifdef _WIN32
 // Thank's to windows.h include
@@ -15,10 +17,11 @@
 #endif
 
 #else
+// NOLINTNEXTLINE(misc-include-cleaner)
 #include <fmt/printf.h>
 #include "tools/assertrx.h"
 
-struct TLSDummy {
+struct [[nodiscard]] TLSDummy {
 	template <typename... Args>
 	const TLSDummy& operator()(Args&&...) const noexcept {
 		assertrx(false);
@@ -39,7 +42,7 @@ Cout& operator<<(Cout& cout, TLSDummy) {
 }
 
 template <>
-struct fmt::formatter<TLSDummy> {
+struct [[nodiscard]] fmt::formatter<TLSDummy> {
 	template <typename ContextT>
 	constexpr auto parse(ContextT& ctx) {
 		return ctx.begin();

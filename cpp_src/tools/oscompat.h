@@ -27,6 +27,8 @@
 #endif
 
 #else
+// NOLINTBEGIN(misc-include-cleaner)
+
 #include <arpa/inet.h>
 #include <dirent.h>
 #include <fcntl.h>
@@ -47,6 +49,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 
+// NOLINTEND(misc-include-cleaner)
 #ifndef SOL_TCP
 #define SOL_TCP IPPROTO_TCP
 #endif
