@@ -19,14 +19,14 @@ class UpdatesCollection;
 /// Particular state of DB. Iterators created with
 /// this handle will all observe a stable snapshot
 /// of the current DB.
-class Snapshot {
+class [[nodiscard]] Snapshot {
 public:
 	virtual ~Snapshot() = default;
 	using Ptr = shared_ptr<const Snapshot>;
 };
 
 /// Low-level data storage abstraction.
-class IDataStorage {
+class [[nodiscard]] IDataStorage {
 public:
 	virtual ~IDataStorage() = default;
 
@@ -109,7 +109,7 @@ public:
 /// Buffer for a Batch Write.
 /// Holds a collection of updates
 /// to apply to Storage.
-class UpdatesCollection {
+class [[nodiscard]] UpdatesCollection {
 public:
 	virtual ~UpdatesCollection() = default;
 
@@ -125,12 +125,17 @@ public:
 	/// Clears collection.
 	virtual void Clear() = 0;
 
+	/// Set batch id
+	virtual void Id(uint64_t) noexcept = 0;
+	/// Get batch id
+	virtual uint64_t Id() const noexcept = 0;
+
 	using Ptr = shared_ptr<UpdatesCollection>;
 };
 
 /// Cursor to iterate
 /// over a Storage.
-class Cursor {
+class [[nodiscard]] Cursor {
 public:
 	virtual ~Cursor() = default;
 
@@ -163,6 +168,11 @@ public:
 	/// @return Value for the current entry.
 	virtual std::string_view Value() const = 0;
 
+	/// Returns the error that the cursor has met. On a read error the cursor may skip the unreadable data or stop as if the data had
+	/// ended, so a caller that needs every record checks the status after the scan.
+	/// @return errOK, or the error of the storage.
+	virtual Error Status() const noexcept = 0;
+
 	/// Returns default comparator object.
 	/// @return reference to a Comparator object.
 	virtual Comparator& GetComparator() = 0;
@@ -170,7 +180,7 @@ public:
 
 /// Comparator object. Used for iterating
 /// over a Storage along with a Cursor object.
-class Comparator {
+class [[nodiscard]] Comparator {
 public:
 	virtual ~Comparator() = default;
 

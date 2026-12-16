@@ -3,6 +3,7 @@
 #include <chrono>
 #include <string>
 #include <vector>
+#include "core/reindexerconfig.h"
 #include "tools/errors.h"
 
 using reindexer::Error;
@@ -13,9 +14,10 @@ class Node;
 
 namespace reindexer_server {
 
-enum class ServerMode { Standalone, Builtin };
+enum class [[nodiscard]] ServerMode { Standalone, Builtin };
 
-struct ServerConfig {
+// NOLINTBEGIN(clang-analyzer-optin.performance.Padding)
+struct [[nodiscard]] ServerConfig {
 	// This timeout is required to avoid locks, when raft leader does not exist
 	constexpr static auto kDefaultHttpWriteTimeout = std::chrono::seconds(60);
 
@@ -46,15 +48,21 @@ struct ServerConfig {
 	std::string RPCUnixThreadingMode;
 	std::string HttpThreadingMode;
 	std::string LogLevel;
+	std::string ServerLogLevel;
+	std::string CoreLogLevel;
+	std::string HttpLogLevel;
+	std::string RpcLogLevel;
+	std::string GrpcLogLevel;
 	std::string ServerLog;
 	std::string CoreLog;
 	std::string HttpLog;
 	std::string RpcLog;
+	std::string GrpcLog;
 	std::string StoragePath;
 	std::string SslCertPath;
 	std::string SslKeyPath;
+	/// A database opens despite load errors of its namespaces and embedder models.
 	bool StartWithErrors;
-	bool Autorepair;
 	bool AllowNamespaceLeak;
 #ifndef _WIN32
 	std::string UserName;
@@ -77,9 +85,13 @@ struct ServerConfig {
 	bool EnableGRPC;
 	std::string GRPCAddr;
 	size_t MaxHttpReqSize;
+	size_t MaxHttpRspSize;
 	std::chrono::seconds RPCQrIdleTimeout;
 	int64_t AllocatorCacheLimit;
 	float AllocatorCachePart;
+	size_t BackgroundThreads;
+	/// Mirror of the core embedding configuration, passed to every database. YAML section 'embedders', CLI flags '--embedders-*'.
+	reindexer::EmbeddingRuntimeConfig Embedders;
 
 	constexpr static std::string_view kDedicatedThreading = "dedicated";
 	constexpr static std::string_view kSharedThreading = "shared";
@@ -92,6 +104,7 @@ struct ServerConfig {
 
 protected:
 	Error fromYaml(YAML::Node& root);
+	void embeddersFromYaml(const YAML::Node& node);
 
 private:
 	bool defaultHttpWriteTimeout_ = true;
@@ -101,5 +114,6 @@ private:
 	bool tcMallocIsAvailable_;
 #endif	// REINDEX_WITH_GPERFTOOLS
 };
+// NOLINTEND(clang-analyzer-optin.performance.Padding)
 
 }  // namespace reindexer_server

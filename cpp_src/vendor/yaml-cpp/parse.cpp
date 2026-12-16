@@ -4,6 +4,7 @@
 #include <sstream>
 
 #include "nodebuilder.h"
+// NOLINTNEXTLINE(misc-include-cleaner)
 #include "yaml-cpp/node/impl.h"
 #include "yaml-cpp/node/node.h"
 #include "yaml-cpp/parser.h"
