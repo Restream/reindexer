@@ -151,7 +151,7 @@ int fast_gmtime_r(const time_t *timer, struct tm *ptm) {
 	ctimer -= (time_t)ptm->tm_hour * 3600L;
 
 	ptm->tm_min = (int)(ctimer / 60);
-	ptm->tm_sec = (int)(ctimer - (ptm->tm_min) * 60);
+	ptm->tm_sec = (int)(ctimer - (time_t)ptm->tm_min * 60);
 
 	ptm->tm_isdst = 0;
 	return 0;

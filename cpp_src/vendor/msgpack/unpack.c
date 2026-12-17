@@ -8,6 +8,7 @@
  *    http://www.boost.org/LICENSE_1_0.txt)
  */
 #include "msgpack/unpack.h"
+// NOLINTNEXTLINE(misc-include-cleaner)
 #include "msgpack/unpack_define.h"
 #include "msgpack/util.h"
 #include <stdlib.h>
