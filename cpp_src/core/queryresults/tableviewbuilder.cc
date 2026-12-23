@@ -1,35 +1,42 @@
 #include "tableviewbuilder.h"
 
-#include <wchar.h>
+#include <algorithm>
+#include <cstdlib>
+#include <exception>
 #include <iomanip>
+#include <ostream>
 
-#include "client/coroqueryresults.h"
-#include "core/queryresults/queryresults.h"
+#include "estl/gift_str.h"
 #include "tools/jsontools.h"
-#include "tools/serializer.h"
+#include "tools/serilize/wrserializer.h"
 #include "tools/terminalutils.h"
 #include "vendor/gason/gason.h"
 #include "vendor/utf8cpp/utf8.h"
 #include "vendor/wcwidth/wcwidth.h"
 
-namespace reindexer {
+namespace reindexer::table_view {
 
 const std::string kSeparator = " | ";
 const int kSuppositiveScreenWidth = 100;
 
-bool ColumnData::IsNumber() const noexcept { return (type == gason::JSON_NUMBER) || (type == gason::JSON_DOUBLE); }
+bool ColumnData::IsNumber() const noexcept {
+	return (gason::JsonTag(type) == gason::JsonTag::NUMBER) || (gason::JsonTag(type) == gason::JsonTag::DOUBLE);
+}
 
-bool ColumnData::IsBoolean() const noexcept { return (type == gason::JSON_TRUE) || (type == gason::JSON_FALSE); }
+bool ColumnData::IsBoolean() const noexcept {
+	return (gason::JsonTag(type) == gason::JsonTag::JTRUE) || (gason::JsonTag(type) == gason::JsonTag::JFALSE);
+}
 
 bool ColumnData::PossibleToBreakTheLine() const noexcept {
-	return IsBoolean() || (type == gason::JSON_STRING) /*|| (type == gason::JSON_OBJECT) */ || (type == gason::JSON_ARRAY);
+	return IsBoolean() || (gason::JsonTag(type) == gason::JsonTag::STRING) /*|| (gason::JsonTag(type) == gason::JsonTag::OBJECT) */ ||
+		   (gason::JsonTag(type) == gason::JsonTag::ARRAY);
 }
 
-TableCalculator::TableCalculator(std::vector<std::string>&& jsonData, int outputWidth) : outputWidth_(outputWidth) {
-	calculate(std::move(jsonData));
+TableCalculator::TableCalculator(std::vector<std::string>&& jsonData, int outputWidth, int columnsOpts) : outputWidth_(outputWidth) {
+	calculate(std::move(jsonData), columnsOpts);
 }
 
-void TableCalculator::calculate(std::vector<std::string>&& jsonData) {
+void TableCalculator::calculate(std::vector<std::string>&& jsonData, int columnsOpts) {
 	rows_.reserve(jsonData.size());
 	for (auto&& json : jsonData) {
 		gason::JsonParser parser;
@@ -43,7 +50,7 @@ void TableCalculator::calculate(std::vector<std::string>&& jsonData) {
 			std::string fieldName = std::string(elem.key);
 			ColumnData& columnData = columnsData_[fieldName];
 
-			columnData.type = elem.value.getTag();
+			columnData.type = int(elem.value.getTag());
 			columnData.maxWidthCh = std::max(columnData.maxWidthCh, reindexer::getStringTerminalWidth(fieldValue));
 			if (columnData.entries == 0) {
 				header_.push_back(fieldName);
@@ -70,7 +77,9 @@ void TableCalculator::calculate(std::vector<std::string>&& jsonData) {
 	for (auto it = header_.begin(); it != header_.end();) {
 		std::string columnName = *it;
 		ColumnData& columnData = columnsData_[columnName];
-		if ((columnData.entries <= int(rows_.size() / 3)) || (columnData.emptyValues == int(rows_.size()))) {
+		const bool removeEmptyColumn = (columnData.emptyValues == int(rows_.size())) && (columnsOpts & ColumnsOpts::kRemoveRareColumns);
+		const bool removeRareColumn = (columnData.entries <= int(rows_.size() / 3)) && (columnsOpts & ColumnsOpts::kRemoveEmptyColumns);
+		if (removeEmptyColumn || removeRareColumn) {
 			it = header_.erase(it);
 			columnsData_.erase(columnName);
 		} else {
@@ -80,7 +89,7 @@ void TableCalculator::calculate(std::vector<std::string>&& jsonData) {
 		}
 	}
 
-	bool needToRecalculateWidth = (currentLength > outputWidth_);
+	const bool needToRecalculateWidth = (currentLength > outputWidth_);
 
 	int currPos = 0;
 	size_t columnIdx = 0;
@@ -97,7 +106,7 @@ void TableCalculator::calculate(std::vector<std::string>&& jsonData) {
 					double widthPercentage = (double(columnData.maxWidthCh) / outputWidth_) * 100;
 					if (widthPercentage > 70.0) {
 						if (header_.size() == 2) {
-							columnData.widthCh = outputWidth_ * 0.7f;
+							columnData.widthCh = static_cast<int>(outputWidth_ * 0.7f);
 						} else if (header_.size() == 3) {
 							columnData.widthCh = outputWidth_ / 2;
 						} else {
@@ -112,12 +121,12 @@ void TableCalculator::calculate(std::vector<std::string>&& jsonData) {
 	}
 }
 
-void TableViewBuilder::Build(std::ostream& o, std::vector<std::string>&& jsonData, const std::function<bool(void)>& isCanceled) {
+void TableViewBuilder::Build(std::ostream& o, std::vector<std::string>&& jsonData, int outputWidth,
+							 const std::function<bool(void)>& isCanceled, int columnsOpts) {
 	if (isCanceled()) {
 		return;
 	}
-	TerminalSize terminalSize = reindexer::getTerminalSize();
-	TableCalculator tableCalculator(std::move(jsonData), terminalSize.width);
+	TableCalculator tableCalculator(std::move(jsonData), outputWidth, columnsOpts);
 	BuildHeader(o, tableCalculator, isCanceled);
 	BuildTable(o, tableCalculator, isCanceled);
 }
@@ -290,4 +299,4 @@ void TableViewBuilder::ensureFieldWidthIsOk(std::string& str, int maxWidth) {
 	}
 }
 
-}  // namespace reindexer
+}  // namespace reindexer::table_view
