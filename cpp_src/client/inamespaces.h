@@ -1,5 +1,6 @@
 #pragma once
 
+#include <memory>
 #include <string_view>
 #include "estl/intrusive_ptr.h"
 
@@ -8,7 +9,7 @@ namespace client {
 
 class Namespace;
 
-class INamespaces {
+class [[nodiscard]] INamespaces {
 public:
 	using IntrusiveT = intrusive_atomic_rc_wrapper<INamespaces>;
 	using PtrT = intrusive_ptr<IntrusiveT>;

@@ -1,19 +1,22 @@
 #pragma once
 
 #include "core/queryresults/tableviewbuilder.h"
+#include "tools/terminalutils.h"
+
+namespace rx_tv = reindexer::table_view;
 
 namespace reindexer_tool {
 
 class Output;
 
-class TableViewScroller {
+class [[nodiscard]] TableViewScroller {
 public:
-	TableViewScroller(reindexer::TableViewBuilder& tableBuilder, int linesOnPage);
-	void Scroll(Output& o, std::vector<std::string>&& jsonData, const std::function<bool(void)>& isCanceled);
+	TableViewScroller(rx_tv::TableViewBuilder& tableBuilder, reindexer::TerminalSize terminalSize);
+	void Scroll(Output& o, std::vector<std::string>&& jsonData, const std::function<bool(void)>& isCanceled, int columnsOpts);
 
 private:
-	reindexer::TableViewBuilder& tableBuilder_;
-	int linesOnPage_;
+	rx_tv::TableViewBuilder& tableBuilder_;
+	reindexer::TerminalSize terminalSize_;
 };
 
 void WaitEnterToContinue(std::ostream& o, int terminalWidth, const std::function<bool(void)>& isCanceled);

@@ -1,7 +1,9 @@
+// NOLINTNEXTLINE(misc-include-cleaner)
 #include <sstream>
 
 #include "exp.h"
 #include "regex_yaml.h"
+// NOLINTNEXTLINE(misc-include-cleaner)
 #include "regeximpl.h"
 #include "scanner.h"
 #include "scanscalar.h"
@@ -60,7 +62,7 @@ void Scanner::ScanDocStart() {
 	// eat
 	Mark mark = INPUT.mark();
 	INPUT.eat(3);
-	m_tokens.push(Token(Token::DOC_START, mark));
+	m_tokens.emplace(Token::DOC_START, mark);
 }
 
 // DocEnd
@@ -73,7 +75,7 @@ void Scanner::ScanDocEnd() {
 	// eat
 	Mark mark = INPUT.mark();
 	INPUT.eat(3);
-	m_tokens.push(Token(Token::DOC_END, mark));
+	m_tokens.emplace(Token::DOC_END, mark);
 }
 
 // FlowStart
@@ -89,7 +91,7 @@ void Scanner::ScanFlowStart() {
 	FLOW_MARKER flowType = (ch == Keys::FlowSeqStart ? FLOW_SEQ : FLOW_MAP);
 	m_flows.push(flowType);
 	Token::TYPE type = (flowType == FLOW_SEQ ? Token::FLOW_SEQ_START : Token::FLOW_MAP_START);
-	m_tokens.push(Token(type, mark));
+	m_tokens.emplace(type, mark);
 }
 
 // FlowEnd
@@ -99,7 +101,7 @@ void Scanner::ScanFlowEnd() {
 	// we might have a solo entry in the flow context
 	if (InFlowContext()) {
 		if (m_flows.top() == FLOW_MAP && VerifySimpleKey())
-			m_tokens.push(Token(Token::VALUE, INPUT.mark()));
+			m_tokens.emplace(Token::VALUE, INPUT.mark());
 		else if (m_flows.top() == FLOW_SEQ)
 			InvalidateSimpleKey();
 	}
@@ -117,7 +119,7 @@ void Scanner::ScanFlowEnd() {
 	m_flows.pop();
 
 	Token::TYPE type = (flowType ? Token::FLOW_SEQ_END : Token::FLOW_MAP_END);
-	m_tokens.push(Token(type, mark));
+	m_tokens.emplace(type, mark);
 }
 
 // FlowEntry
@@ -125,7 +127,7 @@ void Scanner::ScanFlowEntry() {
 	// we might have a solo entry in the flow context
 	if (InFlowContext()) {
 		if (m_flows.top() == FLOW_MAP && VerifySimpleKey())
-			m_tokens.push(Token(Token::VALUE, INPUT.mark()));
+			m_tokens.emplace(Token::VALUE, INPUT.mark());
 		else if (m_flows.top() == FLOW_SEQ)
 			InvalidateSimpleKey();
 	}
@@ -136,7 +138,7 @@ void Scanner::ScanFlowEntry() {
 	// eat
 	Mark mark = INPUT.mark();
 	INPUT.eat(1);
-	m_tokens.push(Token(Token::FLOW_ENTRY, mark));
+	m_tokens.emplace(Token::FLOW_ENTRY, mark);
 }
 
 // BlockEntry
@@ -154,7 +156,7 @@ void Scanner::ScanBlockEntry() {
 	// eat
 	Mark mark = INPUT.mark();
 	INPUT.eat(1);
-	m_tokens.push(Token(Token::BLOCK_ENTRY, mark));
+	m_tokens.emplace(Token::BLOCK_ENTRY, mark);
 }
 
 // Key
@@ -172,7 +174,7 @@ void Scanner::ScanKey() {
 	// eat
 	Mark mark = INPUT.mark();
 	INPUT.eat(1);
-	m_tokens.push(Token(Token::KEY, mark));
+	m_tokens.emplace(Token::KEY, mark);
 }
 
 // Value
@@ -200,7 +202,7 @@ void Scanner::ScanValue() {
 	// eat
 	Mark mark = INPUT.mark();
 	INPUT.eat(1);
-	m_tokens.push(Token(Token::VALUE, mark));
+	m_tokens.emplace(Token::VALUE, mark);
 }
 
 // AnchorOrAlias

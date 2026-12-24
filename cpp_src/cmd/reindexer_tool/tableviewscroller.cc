@@ -1,11 +1,10 @@
 #include "tableviewscroller.h"
-#include "client/coroqueryresults.h"
-#include "core/queryresults/queryresults.h"
 #include "iotools.h"
 #include "tools/oscompat.h"
 
 #include <stdio.h>
-#include <iomanip>
+#include <algorithm>
+#include <ostream>
 #include <sstream>
 
 namespace reindexer_tool {
@@ -55,23 +54,24 @@ void WaitEnterToContinue(std::ostream& o, int terminalWidth, const std::function
 	}
 }
 
-TableViewScroller::TableViewScroller(reindexer::TableViewBuilder& tableBuilder, int linesOnPage)
-	: tableBuilder_(tableBuilder), linesOnPage_(linesOnPage) {}
+TableViewScroller::TableViewScroller(rx_tv::TableViewBuilder& tableBuilder, reindexer::TerminalSize terminalSize)
+	: tableBuilder_(tableBuilder), terminalSize_(terminalSize) {}
 
-void TableViewScroller::Scroll(Output& output, std::vector<std::string>&& jsonData, const std::function<bool(void)>& isCanceled) {
+void TableViewScroller::Scroll(Output& output, std::vector<std::string>&& jsonData, const std::function<bool(void)>& isCanceled,
+							   int columnsOpts) {
 	if (isCanceled()) {
 		return;
 	}
 
-	reindexer::TerminalSize terminalSize = reindexer::getTerminalSize();
-	reindexer::TableCalculator tableCalculator(std::move(jsonData), terminalSize.width);
+	rx_tv::TableCalculator tableCalculator(std::move(jsonData), terminalSize_.width, columnsOpts);
 	auto& rows = tableCalculator.GetRows();
-	bool viaMoreCmd = (int(rows.size()) > linesOnPage_);
+	const size_t linesOnPage = std::max(terminalSize_.height - 1, 1);
+	bool viaMoreCmd = (rows.size() > linesOnPage);
 
 #ifndef WIN32
 	FILE* pfile = nullptr;
 	if (viaMoreCmd) {
-		pfile = popen("more", "w");
+		pfile = popen("more", "w");	 // NOLINT(bugprone-command-processor)
 	}
 #else
 	viaMoreCmd = false;
@@ -84,8 +84,8 @@ void TableViewScroller::Scroll(Output& output, std::vector<std::string>&& jsonDa
 	for (size_t i = 0; i < rows.size() && !isCanceled(); ++i) {
 		tableBuilder_.BuildRow(o, i, tableCalculator);
 #ifdef WIN32
-		if ((i != 0) && (i % linesOnPage_ == 0)) {
-			WaitEnterToContinue(o, terminalSize.width, isCanceled);
+		if ((i != 0) && (i % linesOnPage == 0)) {
+			WaitEnterToContinue(o, terminalSize_.width, isCanceled);
 		}
 #else
 		if (viaMoreCmd && pfile) {
