@@ -11,6 +11,8 @@ bool TCMallocIsAvailable();
 bool TCMallocHooksAreAvailable();
 MallocExtension* instance();
 
+// Hooks run inside malloc and free. An allocation in a hook calls the hook again, which can overflow the stack and crash the process.
+// On macOS the first access to a thread_local in a thread calls malloc.
 int MallocHook_AddNewHook(MallocHook_NewHook hook);
 int MallocHook_AddDeleteHook(MallocHook_DeleteHook hook);
 

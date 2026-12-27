@@ -5,8 +5,11 @@
 #include <leveldb/comparator.h>
 #include <leveldb/db.h>
 #include <leveldb/slice.h>
+#include <cerrno>
+#include <cstring>
 #include "leveldblogger.h"
 #include "tools/assertrx.h"
+#include "tools/catch_and_return.h"
 #include "tools/fsops.h"
 
 namespace reindexer {
@@ -24,6 +27,42 @@ static void toReadOptions(const StorageOpts& opts, leveldb::ReadOptions& ropts) 
 }
 
 LevelDbStorage::LevelDbStorage() = default;
+
+Error LevelDbStorage::Open(const std::string& path, const StorageOpts& opts) {
+	if (path.empty()) {
+		return Error(errParams, "Cannot enable storage: the path is empty");
+	}
+
+	leveldb::Options options;
+	options.create_if_missing = opts.IsCreateIfMissing();
+	options.max_open_files = 50;
+	SetDummyLogger(options);
+
+	leveldb::DB* db = nullptr;
+	leveldb::Status status = leveldb::DB::Open(options, path, &db);
+	if (status.ok()) {
+		db_.reset(db);
+		opts_ = opts;
+		dbpath_ = path;
+		return Error();
+	}
+
+	return Error(errLogic, status.ToString());
+}
+
+void LevelDbStorage::Destroy(const std::string& path) {
+	leveldb::Options options;
+	options.create_if_missing = true;
+	db_.reset();
+	leveldb::Status status = leveldb::DestroyDB(path.c_str(), options);
+	if (!status.ok()) {
+		fprintf(stderr, "reindexer error: unable to remove LevelDB's storage: %s, %s. Trying to remove files using backup mechanism...\n",
+				path.c_str(), status.ToString().c_str());
+	}
+	if (fs::RmDirAll(path) != 0 && errno != ENOENT) {
+		fprintf(stderr, "reindexer error: unable to remove LevelDB's storage: %s, %s\n", path.c_str(), strerror(errno));
+	}
+}
 
 Error LevelDbStorage::Read(const StorageOpts& opts, std::string_view key, std::string& value) {
 	if (!db_) {
@@ -60,7 +99,7 @@ Error LevelDbStorage::Write(const StorageOpts& opts, UpdatesCollection& buffer) 
 
 	leveldb::WriteOptions options;
 	toWriteOptions(opts, options);
-	LevelDbBatchBuffer* batchBuffer = static_cast<LevelDbBatchBuffer*>(&buffer);
+	auto batchBuffer = static_cast<LevelDbBatchBuffer*>(&buffer);
 	leveldb::Status status = db_->Write(options, &batchBuffer->batchWrite_);
 	if (status.ok()) {
 		return Error();
@@ -107,8 +146,8 @@ void LevelDbStorage::ReleaseSnapshot(Snapshot::Ptr snapshot) {
 	if (!snapshot) {
 		throw Error(errParams, "Storage pointer is null");
 	}
-	const LevelDbSnapshot* levelDbSnpshot = static_cast<const LevelDbSnapshot*>(snapshot.get());
-	db_->ReleaseSnapshot(levelDbSnpshot->snapshot_);
+	const LevelDbSnapshot* levelDbSnapshot = static_cast<const LevelDbSnapshot*>(snapshot.get());
+	db_->ReleaseSnapshot(levelDbSnapshot->snapshot_);
 	snapshot.reset();
 }
 
@@ -145,42 +184,6 @@ Cursor* LevelDbStorage::GetCursor(StorageOpts& opts) {
 
 UpdatesCollection* LevelDbStorage::GetUpdatesCollection() { return new LevelDbBatchBuffer(); }
 
-Error LevelDbStorage::doOpen(const std::string& path, const StorageOpts& opts) {
-	if (path.empty()) {
-		return Error(errParams, "Cannot enable storage: the path is empty '%s'", path);
-	}
-
-	leveldb::Options options;
-	options.create_if_missing = opts.IsCreateIfMissing();
-	options.max_open_files = 50;
-	SetDummyLogger(options);
-
-	leveldb::DB* db = nullptr;
-	leveldb::Status status = leveldb::DB::Open(options, path, &db);
-	if (status.ok()) {
-		db_.reset(db);
-		opts_ = opts;
-		dbpath_ = path;
-		return Error();
-	}
-
-	return Error(errLogic, status.ToString());
-}
-
-void LevelDbStorage::doDestroy(const std::string& path) {
-	leveldb::Options options;
-	options.create_if_missing = true;
-	db_.reset();
-	leveldb::Status status = leveldb::DestroyDB(path.c_str(), options);
-	if (!status.ok()) {
-		fprintf(stderr, "Cannot destroy LevelDB's storage: %s, %s. Trying to remove files by the backup mechanism...\n", path.c_str(),
-				status.ToString().c_str());
-		if (fs::RmDirAll(path) != 0) {
-			fprintf(stderr, "Unable to remove LevelDB's storage: %s, %s", path.c_str(), strerror(errno));
-		}
-	}
-}
-
 std::string_view LevelDbIterator::Key() const {
 	leveldb::Slice key = iterator_->key();
 	return std::string_view(key.data(), key.size());
@@ -189,6 +192,13 @@ std::string_view LevelDbIterator::Key() const {
 std::string_view LevelDbIterator::Value() const {
 	leveldb::Slice key = iterator_->value();
 	return std::string_view(key.data(), key.size());
+}
+
+Error LevelDbIterator::Status() const noexcept {
+	try {
+		const leveldb::Status status = iterator_->status();
+		return status.ok() ? Error() : Error(errLogic, status.ToString());
+	} CATCH_AND_RETURN
 }
 
 int LevelDbComparator::Compare(std::string_view a, std::string_view b) const {

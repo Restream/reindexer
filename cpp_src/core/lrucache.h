@@ -1,10 +1,10 @@
 #pragma once
 
-#include <list>
-#include <mutex>
 #include <unordered_map>
-#include "dbconfig.h"
 #include "estl/atomic_unique_ptr.h"
+#include "estl/elist.h"
+#include "estl/lock.h"
+#include "estl/mutex.h"
 #include "namespace/namespacestat.h"
 
 namespace reindexer {
@@ -12,12 +12,12 @@ namespace reindexer {
 constexpr size_t kElemSizeOverhead = 256;
 
 template <typename K, typename V, typename HashT, typename EqualT>
-class LRUCacheImpl {
+class [[nodiscard]] LRUCacheImpl {
 public:
 	using Key = K;
 	using Value = V;
 	LRUCacheImpl(size_t sizeLimit, uint32_t hitCount) noexcept;
-	struct Iterator {
+	struct [[nodiscard]] Iterator {
 		Iterator(bool k = false, const V& v = V()) : valid(k), val(v) {}
 		Iterator(const Iterator& other) = delete;
 		Iterator& operator=(const Iterator& other) = delete;
@@ -33,20 +33,20 @@ public:
 		bool valid;
 		V val;
 	};
-	// Get cached val. Create new entry in cache if does not exist
+	// Get cached val. Create new entry in cache if it does not exist
 	Iterator Get(const K& k);
 	// Put cached val
 	void Put(const K& k, V&& v);
+	bool CanFit(const K& k, const V& v) const noexcept { return entrySize(k, v) <= cacheSizeLimit_; }
 	LRUCacheMemStat GetMemStat() const;
 	void Clear();
-	void Clear(std::function<bool(const Key&)> cond);
 
 	template <typename T>
 	void Dump(T& os, std::string_view step, std::string_view offset) const {
 		std::string newOffset{offset};
 		newOffset += step;
 		os << "{\n" << newOffset << "totalCacheSize: ";
-		std::lock_guard lock{lock_};
+		lock_guard lock{lock_};
 		os << totalCacheSize_ << ",\n"
 		   << newOffset << "cacheSizeLimit: " << cacheSizeLimit_ << ",\n"
 		   << newOffset << "hitCountToCache: " << hitCountToCache_ << ",\n"
@@ -76,23 +76,26 @@ public:
 	}
 
 private:
-	typedef std::list<const K*> LRUList;
-	struct Entry {
+	typedef elist<const K*> LRUList;
+	struct [[nodiscard]] Entry {
 		V val;
 		typename LRUList::iterator lruPos;
 		int hitCount = 0;
 		template <typename T>
 		void Dump(T& os) const {
-			os << "{val: " << val << ", hitCount: " << hitCount << '}';
+			os << "{val: ";
+			val.Dump(os);
+			os << ", hitCount: " << hitCount << '}';
 		}
 	};
 
+	static size_t entrySize(const K& k, const V& v) noexcept { return sizeof(Entry) + kElemSizeOverhead + k.Size() + v.Size(); }
 	bool eraseLRU();
-	bool clearAll();
+	void clearAll();
 
 	std::unordered_map<K, Entry, HashT, EqualT> items_;
 	LRUList lru_;
-	mutable std::mutex lock_;
+	mutable mutex lock_;
 	size_t totalCacheSize_;
 	const size_t cacheSizeLimit_;
 	uint32_t hitCountToCache_;
@@ -100,10 +103,10 @@ private:
 	uint64_t getCount_ = 0, putCount_ = 0, eraseCount_ = 0;
 };
 
-enum class LRUWithAtomicPtr : bool { Yes, No };
+enum class [[nodiscard]] LRUWithAtomicPtr : bool { Yes, No };
 
 template <typename CacheT, LRUWithAtomicPtr withAtomicPtr>
-class LRUCache {
+class [[nodiscard]] LRUCache {
 	using CachePtrT = std::conditional_t<withAtomicPtr == LRUWithAtomicPtr::Yes, atomic_unique_ptr<CacheT>, std::unique_ptr<CacheT>>;
 
 public:
@@ -114,29 +117,36 @@ public:
 	LRUCache(Args&&... args) noexcept : ptr_(makePtr(std::forward<Args>(args)...)) {
 		(void)alignment1_;
 		(void)alignment2_;
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(_M_X64) || defined(_M_IX86)
 		static_assert(sizeof(LRUCache) == 128, "Unexpected size. Check alignment");
-#endif	// defined(__x86_64__)
+#endif	// defined(__x86_64__) || defined(_M_X64) || defined(_M_IX86)
 	}
 	virtual ~LRUCache() = default;
 
 	typename CacheT::Iterator Get(const typename CacheT::Key& k) const {
-		typename CacheT::Iterator it;
-		if (ptr_) {
-			it = ptr_->Get(k);
-			if (it.valid && it.val.IsInitialized()) {
-				stats_.hits.fetch_add(1, std::memory_order_relaxed);
-			} else {
-				stats_.misses.fetch_add(1, std::memory_order_relaxed);
-			}
+		if (auto* cache = ptr_.get()) {
+			auto it = cache->Get(k);
+			stats_.RecordLookup(it.valid && it.val.IsInitialized());
+			return it;
 		}
-		return it;
+		return {};
+	}
+	// When using a cached value requires an additional check, record the result after that check.
+	Iterator GetWithoutStats(const typename CacheT::Key& k) const {
+		auto* cache = ptr_.get();
+		return cache ? cache->Get(k) : Iterator{};
+	}
+	void RecordLookup(bool hit) const noexcept {
+		if (ptr_) {
+			stats_.RecordLookup(hit);
+		}
 	}
 	void Put(const typename CacheT::Key& k, typename CacheT::Value&& v) const {
 		if (ptr_) {
 			ptr_->Put(k, std::move(v));
 		}
 	}
+	bool CanFit(const typename CacheT::Key& k, const typename CacheT::Value& v) const noexcept { return ptr_ && ptr_->CanFit(k, v); }
 	LRUCacheMemStat GetMemStat() const { return ptr_ ? ptr_->GetMemStat() : LRUCacheMemStat(); }
 	LRUCachePerfStat GetPerfStat() const noexcept {
 		auto stats = stats_.GetPerfStat();
@@ -178,10 +188,11 @@ private:
 		return CachePtrT(new CacheT(std::forward<Args>(args)...));
 	}
 
-	class Stats {
+	class [[nodiscard]] Stats {
 	public:
 		Stats(uint64_t _hits = 0, uint64_t _misses = 0) noexcept : hits{_hits}, misses{_misses} {}
 		Stats(const Stats& o) : hits(o.hits.load(std::memory_order_relaxed)), misses(o.misses.load(std::memory_order_relaxed)) {}
+		void RecordLookup(bool hit) noexcept { (hit ? hits : misses).fetch_add(1, std::memory_order_relaxed); }
 		LRUCachePerfStat GetPerfStat() const noexcept {
 			return LRUCachePerfStat{.hits = hits.load(std::memory_order_relaxed), .misses = misses.load(std::memory_order_relaxed)};
 		}
@@ -201,7 +212,7 @@ private:
 		std::atomic_uint64_t misses;
 	};
 
-	// Cache line alignment to avoid contention betwee atomic cache ptr and cache stats (alignas would be better, but it does not work
+	// Cache line alignment to avoid contention between atomic cache ptr and cache stats (alignas would be better, but it does not work
 	// properly with tcmalloc on CentOS7)
 	uint8_t alignment1_[48];
 	CachePtrT ptr_;

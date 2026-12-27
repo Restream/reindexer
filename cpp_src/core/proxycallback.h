@@ -1,7 +1,5 @@
 #pragma once
 #include <estl/fast_hash_map.h>
-#include <unordered_map>
-#include <variant>
 #include "tools/errors.h"
 
 namespace reindexer {
@@ -10,12 +8,12 @@ class RdxContext;
 
 namespace reindexer::proxycb {
 
-enum class Type {
+enum class [[nodiscard]] Type {
 	kSharding,
 	kCluster,
 };
 
-enum class ActionType {
+enum class [[nodiscard]] ActionType {
 	kApplyShardingConfig,
 	kNone,
 };

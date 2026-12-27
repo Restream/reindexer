@@ -4,12 +4,15 @@
 
 namespace reindexer {
 
-struct TerminalSize {
+struct [[nodiscard]] TerminalSize {
 	int width = 0;
 	int height = 0;
 };
-TerminalSize getTerminalSize();
+TerminalSize getTerminalSize() noexcept;
 int getStringTerminalWidth(std::string_view str);
 bool isStdoutRedirected();
 bool isStdinRedirected();
+bool isStdoutAnsiSupported();
+bool isStderrRedirected();
+bool isStderrAnsiSupported();
 }  // namespace reindexer
