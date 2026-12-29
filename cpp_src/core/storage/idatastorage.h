@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <memory>
 #include "storagetype.h"
 #include "tools/errors.h"
@@ -19,14 +20,14 @@ class UpdatesCollection;
 /// Particular state of DB. Iterators created with
 /// this handle will all observe a stable snapshot
 /// of the current DB.
-class Snapshot {
+class [[nodiscard]] Snapshot {
 public:
 	virtual ~Snapshot() = default;
 	using Ptr = shared_ptr<const Snapshot>;
 };
 
 /// Low-level data storage abstraction.
-class IDataStorage {
+class [[nodiscard]] IDataStorage {
 public:
 	virtual ~IDataStorage() = default;
 
@@ -109,8 +110,14 @@ public:
 /// Buffer for a Batch Write.
 /// Holds a collection of updates
 /// to apply to Storage.
-class UpdatesCollection {
+class [[nodiscard]] UpdatesCollection {
+	static constexpr size_t kMaxVarint32Size = 5;
+	static constexpr size_t kTagSize = 1;
+
 public:
+	static constexpr size_t kMaxPutOverhead = kTagSize + 2 * kMaxVarint32Size;
+	static constexpr size_t kMaxRemoveOverhead = kTagSize + kMaxVarint32Size;
+
 	virtual ~UpdatesCollection() = default;
 
 	/// Puts data to collection.
@@ -122,15 +129,31 @@ public:
 	/// @param key - key of data to be removed.
 	virtual void Remove(std::string_view key) = 0;
 
-	/// Clears collection.
-	virtual void Clear() = 0;
+	/// Upper bound on the serialized size, including the batch header.
+	virtual size_t DataSize() const noexcept = 0;
+
+	/// Largest size estimate over the lifetime of this batch, including previous uses.
+	size_t PeakDataSize() const noexcept { return std::max(peakDataSize_, DataSize()); }
+	void Clear() {
+		peakDataSize_ = PeakDataSize();
+		clear();
+	}
+
+	/// Set batch id
+	virtual void Id(uint64_t) noexcept = 0;
+	/// Get batch id
+	virtual uint64_t Id() const noexcept = 0;
 
 	using Ptr = shared_ptr<UpdatesCollection>;
+
+private:
+	virtual void clear() = 0;
+	size_t peakDataSize_ = 0;
 };
 
 /// Cursor to iterate
 /// over a Storage.
-class Cursor {
+class [[nodiscard]] Cursor {
 public:
 	virtual ~Cursor() = default;
 
@@ -163,6 +186,11 @@ public:
 	/// @return Value for the current entry.
 	virtual std::string_view Value() const = 0;
 
+	/// Returns the error that the cursor has met. On a read error the cursor may skip the unreadable data or stop as if the data had
+	/// ended, so a caller that needs every record checks the status after the scan.
+	/// @return errOK, or the error of the storage.
+	virtual Error Status() const noexcept = 0;
+
 	/// Returns default comparator object.
 	/// @return reference to a Comparator object.
 	virtual Comparator& GetComparator() = 0;
@@ -170,7 +198,7 @@ public:
 
 /// Comparator object. Used for iterating
 /// over a Storage along with a Cursor object.
-class Comparator {
+class [[nodiscard]] Comparator {
 public:
 	virtual ~Comparator() = default;
 

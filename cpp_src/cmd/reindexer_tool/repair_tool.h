@@ -1,22 +1,21 @@
 #pragma once
 
-#include "core/storage/idatastorage.h"
 #include "core/storage/storagetype.h"
 #include "tools/errors.h"
 
+namespace reindexer::datastorage {
+class IDataStorage;
+}  // namespace reindexer::datastorage
+
 namespace reindexer_tool {
 
-using reindexer::datastorage::IDataStorage;
-using reindexer::datastorage::StorageType;
-using reindexer::Error;
-
-class RepairTool {
+class [[nodiscard]] RepairTool {
 public:
-	static Error RepairStorage(const std::string& dsn) noexcept;
+	static reindexer::Error RepairStorage(const std::string& dsn) noexcept;
 
 private:
-	static Error repairNamespace(IDataStorage* storage, const std::string& storagePath, const std::string& name,
-								 StorageType storageType) noexcept;
+	static reindexer::Error repairNamespace(reindexer::datastorage::IDataStorage* storage, const std::string& storagePath,
+											const std::string& name, reindexer::datastorage::StorageType storageType) noexcept;
 };
 
 }  // namespace reindexer_tool

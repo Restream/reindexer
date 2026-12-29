@@ -4,10 +4,11 @@
 
 namespace reindexer {
 
-class Query;
+class ConstQueryImpl;
 
 namespace dsl {
-std::string toDsl(const Query& query);
-}  // namespace dsl
 
+std::string toDsl(ConstQueryImpl query);
+
+}  // namespace dsl
 }  // namespace reindexer

@@ -1,11 +1,14 @@
 #pragma once
 
-#include "tools/errors.h"
+#include <string>
+
 #include "tools/openssl.h"
 
 namespace reindexer {
 
-enum class HashAlgorithm { MD5, SHA256, SHA512 };
+class Error;
+
+enum class [[nodiscard]] HashAlgorithm { MD5, SHA256, SHA512 };
 
 Error ParseCryptString(const std::string& input, std::string& outHash, std::string& outSalt, HashAlgorithm& hashAlgorithm);
 

@@ -1,6 +1,10 @@
 #include "storagefactory.h"
+#include <utility>
+#include "idatastorage.h"
 #include "leveldbstorage.h"
 #include "rocksdbstorage.h"
+#include "storagetype.h"
+#include "tools/fsops.h"
 
 namespace reindexer {
 namespace datastorage {
@@ -35,6 +39,11 @@ std::vector<StorageType> StorageFactory::getAvailableTypes() {
 	types.emplace_back(StorageType::RocksDB);
 #endif	// REINDEX_WITH_ROCKSDB
 	return types;
+}
+
+bool StorageFactory::HasStorageMarker(std::string path) {
+	// Both LevelDB and RocksDB use CURRENT to point to the active manifest.
+	return fs::Stat(fs::JoinPath(std::move(path), "CURRENT")) == fs::StatFile;
 }
 
 }  // namespace datastorage

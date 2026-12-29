@@ -3,23 +3,20 @@
 #include <memory>
 #include <string>
 #include "config.h"
-#include "tools/errors.h"
 
 namespace reindexer_server {
-
-using reindexer::Error;
 
 class ServerImpl;
 class DBManager;
 
-class Server {
+class [[nodiscard]] Server {
 public:
 	Server(ServerMode mode = ServerMode::Builtin);
 	~Server();
 
-	Error InitFromCLI(int argc, char* argv[]);
-	Error InitFromYAML(const std::string& yaml);
-	Error InitFromFile(const char* filepath);
+	reindexer::Error InitFromCLI(int argc, char* argv[]);
+	reindexer::Error InitFromYAML(const std::string& yaml);
+	reindexer::Error InitFromFile(const char* filepath);
 	int Start();
 	void Stop();
 	void EnableHandleSignals(bool enable = true) noexcept;

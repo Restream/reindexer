@@ -1,19 +1,23 @@
-
 #include "fsops.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
-#include <memory>
-#include <mutex>
+#include <sys/stat.h>
+#include <sys/types.h>
+
+#include <algorithm>
+#include <limits>
 
 #include "errors.h"
+#include "estl/lock.h"
+#include "estl/shared_mutex.h"
 #include "tools/oscompat.h"
 
 namespace reindexer {
 namespace fs {
 
-[[nodiscard]] int MkDirAll(const std::string& path) noexcept {
+int MkDirAll(const std::string& path) noexcept {
 	try {
 		std::string tmpStr = path;
 		char *p = nullptr, *tmp = tmpStr.data();
@@ -38,46 +42,68 @@ namespace fs {
 	}
 }
 
+#ifdef _WIN32
+static int failWithWin32Error(DWORD err) noexcept {
+	switch (err) {
+		case ERROR_FILE_NOT_FOUND:
+		case ERROR_PATH_NOT_FOUND:
+			errno = ENOENT;
+			break;
+		case ERROR_ACCESS_DENIED:
+		case ERROR_SHARING_VIOLATION:
+		case ERROR_LOCK_VIOLATION:
+		case ERROR_CURRENT_DIRECTORY:
+			errno = EACCES;
+			break;
+		default:
+			errno = EIO;
+			break;
+	}
+	return -1;
+}
+#endif	// _WIN32
+
 int RmDirAll(const std::string& path) noexcept {
 #ifndef _WIN32
 	return nftw(
 		path.c_str(), [](const char* fpath, const struct stat*, int, struct FTW*) { return ::remove(fpath); }, 64, FTW_DEPTH | FTW_PHYS);
-#else
+#else	// _WIN32
 	WIN32_FIND_DATA entry;
-	if (HANDLE hFind = FindFirstFile((path + "/*.*").c_str(), &entry); hFind != INVALID_HANDLE_VALUE) {
-		std::string dirPath;
-		do {
-			if (strncmp(entry.cFileName, ".", 2) == 0 || strncmp(entry.cFileName, "..", 3) == 0) {
-				continue;
-			}
-			const bool isDir = entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY;
-			dirPath.clear();
-			dirPath.append(path).append("/").append(entry.cFileName);
-			if (isDir) {
-				if (int ret = RmDirAll(dirPath); ret < 0) {
-					FindClose(hFind);
-					return ret;
-				}
-			} else {
-				if (!DeleteFile(dirPath.c_str())) {
-					FindClose(hFind);
-					fprintf(stderr, "Unable to remove file '%s'\n", dirPath.c_str());
-					return -1;
-				}
-			}
-		} while (FindNextFile(hFind, &entry));
-		FindClose(hFind);
-		if (!RemoveDirectory(path.c_str())) {
-			fprintf(stderr, "Unable to remove directory '%s'\n", path.c_str());
-			return -1;
-		}
+	HANDLE hFind = FindFirstFile((path + "/*.*").c_str(), &entry);
+	if (hFind == INVALID_HANDLE_VALUE) {
+		return failWithWin32Error(GetLastError());
 	}
-
+	std::string dirPath;
+	do {
+		if (strncmp(entry.cFileName, ".", 2) == 0 || strncmp(entry.cFileName, "..", 3) == 0) {
+			continue;
+		}
+		const bool isDir = entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY;
+		dirPath.clear();
+		dirPath.append(path).append("/").append(entry.cFileName);
+		if (isDir) {
+			if (int ret = RmDirAll(dirPath); ret < 0) {
+				FindClose(hFind);
+				return ret;
+			}
+		} else if (!DeleteFile(dirPath.c_str())) {
+			const DWORD err = GetLastError();
+			FindClose(hFind);
+			fprintf(stderr, "reindexer error: unable to remove file '%s'\n", dirPath.c_str());
+			return failWithWin32Error(err);
+		}
+	} while (FindNextFile(hFind, &entry));
+	FindClose(hFind);
+	if (!RemoveDirectory(path.c_str())) {
+		const DWORD err = GetLastError();
+		fprintf(stderr, "reindexer error: unable to remove directory '%s'\n", path.c_str());
+		return failWithWin32Error(err);
+	}
 	return 0;
-#endif
+#endif	// _WIN32
 }
 
-[[nodiscard]] int ReadFile(const std::string& path, std::string& content) noexcept {
+int ReadFile(const std::string& path, std::string& content) noexcept {
 	try {
 		FILE* f = fopen(path.c_str(), "rb");
 		if (!f) {
@@ -95,7 +121,7 @@ int RmDirAll(const std::string& path) noexcept {
 	}
 }
 
-[[nodiscard]] int64_t WriteFile(const std::string& path, std::string_view content) noexcept {
+int64_t WriteFile(const std::string& path, std::string_view content) noexcept {
 	FILE* f = fopen(path.c_str(), "w");
 	if (!f) {
 		return -1;
@@ -106,7 +132,164 @@ int RmDirAll(const std::string& path) noexcept {
 	return static_cast<int64_t>((written > 0) ? content.size() : written);
 }
 
-[[nodiscard]] int ReadDir(const std::string& path, std::vector<DirEntry>& content) noexcept {
+int CreateExclusive(const std::string& path) noexcept {
+#ifndef _WIN32
+	return ::open(path.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0644);
+#else	// _WIN32
+	return ::_open(path.c_str(), _O_CREAT | _O_EXCL | _O_WRONLY | _O_BINARY | _O_NOINHERIT, _S_IREAD | _S_IWRITE);
+#endif	// _WIN32
+}
+
+int Preallocate(int fd, uint64_t size) noexcept {
+	// The branches below treat a non-empty file differently, so only an empty one is accepted.
+#ifndef _WIN32
+	struct stat st;
+	if (::fstat(fd, &st) < 0) {
+		return -1;
+	}
+#else	// _WIN32
+	struct _stat64 st;
+	if (::_fstat64(fd, &st) < 0) {
+		return -1;
+	}
+#endif	// _WIN32
+	if (st.st_size != 0) {
+		errno = EINVAL;
+		return -1;
+	}
+	if (size == 0) {
+		return 0;
+	}
+#if defined(__linux__)
+	if (size > uint64_t(std::numeric_limits<off_t>::max())) {
+		errno = EFBIG;
+		return -1;
+	}
+	int res = 0;
+	do {
+		res = ::fallocate(fd, 0, 0, off_t(size));
+	} while (res < 0 && errno == EINTR);
+	if (res < 0 && errno == ENOSYS) {
+		errno = EOPNOTSUPP;
+	}
+	return res;
+#elif defined(__APPLE__)
+	if (size > uint64_t(std::numeric_limits<off_t>::max())) {
+		errno = EFBIG;
+		return -1;
+	}
+	fstore_t store = {};
+	store.fst_flags = F_ALLOCATECONTIG | F_ALLOCATEALL;
+	store.fst_posmode = F_PEOFPOSMODE;
+	store.fst_offset = 0;
+	store.fst_length = off_t(size);
+	if (::fcntl(fd, F_PREALLOCATE, &store) < 0) {
+		// A contiguous range is only a preference.
+		store.fst_flags = F_ALLOCATEALL;
+		if (::fcntl(fd, F_PREALLOCATE, &store) < 0) {
+			if (errno == ENOTSUP) {
+				errno = EOPNOTSUPP;
+			}
+			return -1;
+		}
+	}
+	// The space is allocated past the end of the file; the size keeps it after the file is closed.
+	return ::ftruncate(fd, off_t(size));
+#elif defined(_WIN32)
+	if (size > uint64_t(std::numeric_limits<LONGLONG>::max())) {
+		errno = EFBIG;
+		return -1;
+	}
+	const HANDLE handle = reinterpret_cast<HANDLE>(::_get_osfhandle(fd));
+	if (handle == INVALID_HANDLE_VALUE) {
+		errno = EBADF;
+		return -1;
+	}
+	LARGE_INTEGER end;
+	end.QuadPart = LONGLONG(size);
+	LARGE_INTEGER start;
+	start.QuadPart = 0;
+	// The pointer goes back to the start, where the writes begin.
+	if (!SetFilePointerEx(handle, end, nullptr, FILE_BEGIN) || !SetEndOfFile(handle) ||
+		!SetFilePointerEx(handle, start, nullptr, FILE_BEGIN)) {
+		const DWORD err = GetLastError();
+		if (err == ERROR_DISK_FULL || err == ERROR_HANDLE_DISK_FULL) {
+			errno = ENOSPC;
+			return -1;
+		}
+		return failWithWin32Error(err);
+	}
+	return 0;
+#else
+	errno = EOPNOTSUPP;
+	return -1;
+#endif
+}
+
+int WriteAll(int fd, std::string_view data) noexcept {
+	while (!data.empty()) {
+		// macOS refuses to write more than INT_MAX bytes at once, and _write on Windows takes an unsigned int.
+		const size_t chunk = std::min(data.size(), size_t(std::numeric_limits<int>::max()));
+#ifndef _WIN32
+		const ssize_t written = ::write(fd, data.data(), chunk);
+#else	// _WIN32
+		const int written = ::_write(fd, data.data(), unsigned(chunk));
+#endif	// _WIN32
+		if (written < 0) {
+			if (errno == EINTR) {
+				continue;
+			}
+			return -1;
+		}
+		data.remove_prefix(size_t(written));
+	}
+	return 0;
+}
+
+int CloseFile(int fd) noexcept {
+#ifndef _WIN32
+	return ::close(fd);
+#else	// _WIN32
+	return ::_close(fd);
+#endif	// _WIN32
+}
+
+int SyncFile(int fd) noexcept {
+#ifdef __APPLE__
+	// fsync on macOS leaves the data in the cache of the drive. Some filesystems do not support F_FULLFSYNC, then fsync is used.
+	if (::fcntl(fd, F_FULLFSYNC) == 0) {
+		return 0;
+	}
+#endif	// __APPLE__
+#ifndef _WIN32
+	int res = 0;
+	do {
+		res = ::fsync(fd);
+	} while (res < 0 && errno == EINTR);
+	return res;
+#else	// _WIN32
+	return _commit(fd);
+#endif	// _WIN32
+}
+
+int SyncDir([[maybe_unused]] const std::string& path) noexcept {
+#ifndef _WIN32
+	const int fd = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (fd < 0) {
+		return -1;
+	}
+	const int res = SyncFile(fd);
+	const int errnoSv = errno;
+	::close(fd);
+	errno = errnoSv;
+	return res;
+#else	// _WIN32
+	// Windows has no supported way to flush a directory.
+	return 0;
+#endif	// _WIN32
+}
+
+int ReadDir(const std::string& path, std::vector<DirEntry>& content) noexcept {
 #ifndef _WIN32
 	struct dirent* entry;
 	auto dir = opendir(path.c_str());
@@ -183,11 +366,11 @@ std::string GetCwd() {
 }
 
 static std::string tmpDir;
-static std::mutex tmpDirMtx;
+static shared_timed_mutex tmpDirMtx;
 
-std::string GetTempDir() {
+std::string GetTempDir() RX_REQUIRES(!tmpDirMtx) {
 	{
-		std::lock_guard lck(tmpDirMtx);
+		shared_lock lck(tmpDirMtx);
 		if (!tmpDir.empty()) {
 			return tmpDir;
 		}
@@ -207,7 +390,7 @@ std::string GetTempDir() {
 }
 
 void SetTempDir(std::string&& dir) noexcept {
-	std::lock_guard lck(tmpDirMtx);
+	lock_guard lck(tmpDirMtx);
 	tmpDir = std::move(dir);
 }
 
@@ -223,13 +406,13 @@ FileStatus Stat(const std::string& path) {
 #ifdef _WIN32
 	struct _stat state;
 	if (_stat(path.c_str(), &state) < 0) {
-		return StatError;
+		return (errno == ENOENT) ? StatNotFound : StatError;
 	}
 	return (state.st_mode & _S_IFDIR) ? StatDir : StatFile;
 #else
 	struct stat state;
 	if (stat(path.c_str(), &state) < 0) {
-		return StatError;
+		return (errno == ENOENT) ? StatNotFound : StatError;
 	}
 	return S_ISDIR(state.st_mode) ? StatDir : StatFile;
 #endif
@@ -269,7 +452,7 @@ TimeStats StatTime(const std::string& path) {
 	return {-1, -1, -1};
 }
 
-[[nodiscard]] bool DirectoryExists(const std::string& directory) noexcept {
+bool DirectoryExists(const std::string& directory) noexcept {
 	if (!directory.empty()) {
 #ifdef _WIN32
 		if (_access(directory.c_str(), 0) == 0) {
@@ -292,21 +475,21 @@ TimeStats StatTime(const std::string& path) {
 	return false;
 }
 
-Error TryCreateDirectory(const std::string& dir) {
+Error TryCreateDirectory(const std::string& dir) RX_REQUIRES(!tmpDirMtx) {
 	using reindexer::fs::MkDirAll;
 	using reindexer::fs::DirectoryExists;
 	using reindexer::fs::GetTempDir;
 	if (!dir.empty()) {
 		if (!DirectoryExists(dir) && dir != GetTempDir()) {
 			if (MkDirAll(dir) < 0) {
-				return Error(errLogic, "Could not create '%s'. Reason: %s\n", dir.c_str(), strerror(errno));
+				return Error(errLogic, "Could not create '{}'. Reason: {}\n", dir.c_str(), strerror(errno));
 			}
 #ifdef _WIN32
 		} else if (_access(dir.c_str(), 6) < 0) {
 #else
 		} else if (access(dir.c_str(), R_OK | W_OK) < 0) {
 #endif
-			return Error(errLogic, "Could not access dir '%s'. Reason: %s\n", dir.c_str(), strerror(errno));
+			return Error(errLogic, "Could not access dir '{}'. Reason: {}\n", dir.c_str(), strerror(errno));
 		}
 	}
 	return {};
@@ -326,16 +509,16 @@ Error ChownDir(const std::string& path, const std::string& user) {
 		int res = getpwnam_r(user.c_str(), &pwd, buf, sizeof(buf), &usr);
 		if (usr == nullptr) {
 			if (res == 0) {
-				return Error(errLogic, "Could get uid of user and gid for user `%s`. Reason: user `%s` not found", user.c_str(),
+				return Error(errLogic, "Could get uid of user and gid for user `{}`. Reason: user `{}` not found", user.c_str(),
 							 user.c_str());
 			} else {
-				return Error(errLogic, "Could not change user to `%s`. Reason: %s", user.c_str(), strerror(errno));
+				return Error(errLogic, "Could not change user to `{}`. Reason: {}", user.c_str(), strerror(errno));
 			}
 		}
 
 		if (getuid() != usr->pw_uid || getgid() != usr->pw_gid) {
 			if (chown(path.c_str(), usr->pw_uid, usr->pw_gid) < 0) {
-				return Error(errLogic, "Could not change ownership for directory '%s'. Reason: %s\n", path.c_str(), strerror(errno));
+				return Error(errLogic, "Could not change ownership for directory '{}'. Reason: {}\n", path.c_str(), strerror(errno));
 			}
 		}
 	}
@@ -354,18 +537,18 @@ Error ChangeUser(const char* userName) {
 	int res = getpwnam_r(userName, &pwd, buf, sizeof(buf), &result);
 	if (result == nullptr) {
 		if (res == 0) {
-			return Error(errLogic, "Could not change user to `%s`. Reason: user `%s` not found", userName, userName);
+			return Error(errLogic, "Could not change user to `{}`. Reason: user `{}` not found", userName, userName);
 		} else {
 			errno = res;
-			return Error(errLogic, "Could not change user to `%s`. Reason: %s", userName, strerror(errno));
+			return Error(errLogic, "Could not change user to `{}`. Reason: {}", userName, strerror(errno));
 		}
 	}
 
 	if (setgid(pwd.pw_gid) != 0) {
-		return Error(errLogic, "Could not change user to `%s`. Reason: %s", userName, strerror(errno));
+		return Error(errLogic, "Could not change user to `{}`. Reason: {}", userName, strerror(errno));
 	}
 	if (setuid(pwd.pw_uid) != 0) {
-		return Error(errLogic, "Could not change user to `%s`. Reason: %s", userName, strerror(errno));
+		return Error(errLogic, "Could not change user to `{}`. Reason: {}", userName, strerror(errno));
 	}
 #else
 	(void)userName;
@@ -393,7 +576,7 @@ std::string GetRelativePath(const std::string& path, unsigned maxUp) {
 	}
 
 	std::string rpath;
-	rpath.reserve(slashes * 3 + path.size() - same + 1);
+	rpath.reserve(size_t(slashes) * 3 + path.size() - same + 1);
 	while (slashes--) {
 		rpath += "../";
 	}

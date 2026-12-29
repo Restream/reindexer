@@ -7,7 +7,7 @@
 #include <spdlog/fmt/fmt.h>
 #include <tools/clock.h>
 
-// Stopwatch support for spdlog  (using std::chrono::steady_clock).
+// Stopwatch support for spdlog.
 // Displays elapsed seconds since construction as double.
 //
 // Usage:
@@ -29,8 +29,8 @@
 
 namespace spdlog {
 class stopwatch {
-    using clock = reindexer::steady_clock_w; // Using alternative clocks to avoid vDSO issues on some systems
-    std::chrono::time_point<clock> start_tp_;
+    using clock = reindexer::steady_clock_w;
+    clock::time_point start_tp_;
 
 public:
     stopwatch()

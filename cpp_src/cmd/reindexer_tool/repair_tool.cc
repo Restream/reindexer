@@ -1,7 +1,9 @@
 #include "repair_tool.h"
 #include <cctype>
 #include "core/namespace/namespaceimpl.h"
+#include "core/storage/idatastorage.h"
 #include "core/storage/storagefactory.h"
+#include "core/storage/storagetype.h"
 #include "events/observer.h"
 #include "iotools.h"
 #include "tools/fsops.h"
@@ -13,7 +15,7 @@ constexpr unsigned kStorageLoadingThreads = 6;
 
 Error RepairTool::RepairStorage(const std::string& dsn) noexcept {
 	if (dsn.compare(0, 10, "builtin://") != 0) {
-		return Error(errParams, "Invalid DSN format for repair: %s. Must begin from builtin://", dsn);
+		return Error(errParams, "Invalid DSN format for repair: {}. Must begin from builtin://", dsn);
 	}
 
 	std::cout << "Starting database repair..." << std::endl;
@@ -27,11 +29,11 @@ Error RepairTool::RepairStorage(const std::string& dsn) noexcept {
 		try {
 			storage.reset(reindexer::datastorage::StorageFactory::create(storageType));
 		} catch (std::exception& ex) {
-			return Error(errParams, "Skiping DB at '%s' - ", path, ex.what());
+			return Error(errParams, "Skipping DB at '{}' - ", path, ex.what());
 		}
 		std::vector<reindexer::fs::DirEntry> foundNs;
 		if (reindexer::fs::ReadDir(path, foundNs) < 0) {
-			return Error(errParams, "Can't read dir to repair: %s", path);
+			return Error(errParams, "Can't read dir to repair: {}", path);
 		}
 		for (auto& ns : foundNs) {
 			if (ns.isDir && reindexer::validateObjectName(ns.name, true)) {
@@ -43,14 +45,14 @@ Error RepairTool::RepairStorage(const std::string& dsn) noexcept {
 			}
 		}
 	} else {
-		return Error(errParams, "'%s' - directory doesn't contain valid reindexer placeholder", path);
+		return Error(errParams, "'{}' - directory doesn't contain valid reindexer placeholder", path);
 	}
 
 	return hasErrors ? Error(errParams, "Some of namespaces had repair errors") : errOK;
 }
 
-Error RepairTool::repairNamespace(IDataStorage* storage, const std::string& storagePath, const std::string& name,
-								  StorageType storageType) noexcept {
+Error RepairTool::repairNamespace(reindexer::datastorage::IDataStorage* storage, const std::string& storagePath, const std::string& name,
+								  reindexer::datastorage::StorageType storageType) noexcept {
 	auto nsPath = reindexer::fs::JoinPath(storagePath, name);
 	std::cout << "Repairing " << nsPath << "..." << std::endl;
 	auto err = storage->Repair(nsPath);
@@ -60,23 +62,24 @@ Error RepairTool::repairNamespace(IDataStorage* storage, const std::string& stor
 
 	try {
 		if (!reindexer::validateObjectName(name, true)) {
-			return Error(errParams, "Namespace name contains invalid character. Only alphas, digits,'_','-', are allowed");
+			return Error(errParams, "Namespace name '{}' contains invalid character. Only alphas, digits,'_','-', are allowed", name);
 		}
-		class DummyClusterizator final : public reindexer::cluster::IDataReplicator, public reindexer::cluster::IDataSyncer {
-			Error Replicate(reindexer::cluster::UpdatesContainer&&, std::function<void()> f, const reindexer::RdxContext&) override {
+		class [[nodiscard]] DummyClusterManager final : public reindexer::cluster::IDataReplicator, public reindexer::cluster::IDataSyncer {
+			Error Replicate(reindexer::UpdatesContainer&&, const std::function<void()>& f, const reindexer::RdxContext&) override {
 				f();
 				return {};
 			}
-			Error ReplicateAsync(reindexer::cluster::UpdatesContainer&&, const reindexer::RdxContext&) override { return {}; }
+			Error ReplicateAsync(reindexer::UpdatesContainer&&, const reindexer::RdxContext&) override { return {}; }
 			void AwaitInitialSync(const reindexer::NamespaceName&, const reindexer::RdxContext&) const override {}
 			void AwaitInitialSync(const reindexer::RdxContext&) const override {}
 			bool IsInitialSyncDone(const reindexer::NamespaceName&) const override { return true; }
 			bool IsInitialSyncDone() const override { return true; }
+			bool IsClusterNamespace(std::string_view) const override { return false; }
 		};
-		DummyClusterizator dummyClusterizator;
+		DummyClusterManager dummyClusterManager;
 
-		reindexer::UpdatesObservers observers("repair_db", dummyClusterizator, 0);
-		reindexer::NamespaceImpl ns(name, {}, dummyClusterizator, observers);
+		reindexer::UpdatesObservers observers("repair_db", dummyClusterManager, 0);
+		reindexer::NamespaceImpl ns(name, {}, dummyClusterManager, observers, nullptr);
 		StorageOpts storageOpts;
 		reindexer::RdxContext dummyCtx;
 		std::cout << "Loading " << name << std::endl;

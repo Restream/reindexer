@@ -1,3 +1,4 @@
+// NOLINTNEXTLINE(misc-include-cleaner)
 #include "msgpack.h"
 
 const char* msgpack_version(void)
