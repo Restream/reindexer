@@ -23,8 +23,9 @@ public:
 
 	void Validate(const ExprNodeArgs& args, ExprParseContext& ctx) const;
 	virtual ExprNodePtr Bind(ExprNodeArgs args, ExprParseContext& ctx) const = 0;
-	virtual VariantArray Execute(ExprEvalContext& ctx, const ExprFunction& func) const;
-	virtual ExprScalar ExecuteScalar(ExprEvalContext& ctx, const ExprFunction& func) const;
+	virtual VariantArray Execute(UpdateExprContext& ctx, const ExprFunction& func) const;
+	virtual ExprScalar ExecuteScalar(UpdateExprContext& ctx, const ExprFunction& func) const;
+	virtual ExprScalar ExecuteScalar(ConditionExprContext& ctx, const ExprFunction& func) const;
 	virtual void CollectReferencedFields(const ExprFunctionArgs& args, ExprReferencedFields& fields) const;
 
 	static const BuiltinFunction* Find(std::string_view name) noexcept;

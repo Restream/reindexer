@@ -1,10 +1,10 @@
 #pragma once
 
 #include <functional>
+#include <limits>
 #include <string>
 #include <string_view>
 #include "core/ft/limits.h"
-#include "tools/errors.h"
 
 namespace reindexer {
 

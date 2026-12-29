@@ -219,7 +219,11 @@ Some of the metrics also require:
 - `reindexer_embed_last_sec_avg_embed_latency_us` - average auto-embedding latency for cache misses (last second)
 - `reindexer_embed_input_traffic_total_bytes` - the total amount of data received from the embedding service over the network
 - `reindexer_embed_output_traffic_total_bytes` - the total amount of data sent to the embedding service over the network
-
+- `reindexer_storage_async_batches_bytes` - estimated total size of pending storage batches in bytes for each namespace
+- `reindexer_storage_async_updates_count` - number of pending storage updates for each namespace
+- `reindexer_storage_flush_last_sec_ops` - number of storage flushes in the last completed second
+- `reindexer_storage_flush_last_sec_avg_latency_us` - average storage flush latency in microseconds in the last completed second
+- `reindexer_storage_flushed_updates_last_sec_count` - number of updates written to storage in the last completed second
 
 ### Prometheus (client-side, Go)
 

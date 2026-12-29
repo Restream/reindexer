@@ -1972,6 +1972,17 @@ TEST_F(ReindexerApi, SchemaSuggestions) {
 		}
 	};
 
+	const std::unordered_set<std::string_view> selectFSuggestions = {
+		"facet",
+		"Field",
+		"flushes.total_count",
+		"flushes.total_avg_latency_us",
+		"flushes.total_flushed_updates_count",
+		"flushes.last_sec_count",
+		"flushes.last_sec_avg_latency_us",
+		"flushes.last_sec_flushed_updates_count",
+	};
+
 	struct {
 		std::string_view sql;
 		std::unordered_set<std::string_view> expected;
@@ -1988,8 +1999,8 @@ TEST_F(ReindexerApi, SchemaSuggestions) {
 		{"select ", {"*", "avg", "min", "max", "facet", "sum", "distinct", "rank()", "count", "count_cached", "vectors()"}},
 		{"select *,", {}},
 		{"select *, ", {"*", "avg", "min", "max", "facet", "sum", "distinct", "rank()", "count", "count_cached", "vectors()"}},
-		{"select *, f", {"facet", "Field"}},
-		{"select f", {"facet", "Field"}},
+		{"select *, f", selectFSuggestions},
+		{"select f", selectFSuggestions},
 		{"select * ", {"from"}},
 		{"select * f", {"from"}},
 		{"select * from ",

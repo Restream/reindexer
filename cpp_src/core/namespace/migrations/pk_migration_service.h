@@ -1,11 +1,11 @@
 #pragma once
 
 #include "core/enums.h"
+#include "core/payload/fieldsset.h"
 #include "tools/errors.h"
 
 namespace reindexer {
 
-class FieldsSet;
 class NamespaceImpl;
 class WrSerializer;
 struct FloatVectorsIndexes;

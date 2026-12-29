@@ -1,5 +1,7 @@
 #pragma once
 
+#include <span>
+
 #include "core/idset/idset.h"
 #include "core/lrucache.h"
 #include "core/query/query_impl.h"
@@ -14,10 +16,12 @@ struct [[nodiscard]] CacheKey {
 	CacheKey(const CacheKey& other) = default;
 	CacheKey& operator=(CacheKey&& other) = default;
 	CacheKey& operator=(const CacheKey& other) = delete;
-	void SetData(ConstQueryImpl q, bool mayUsePreselectedValues) {
+	template <typename JoinItemsProcessor>
+	void SetData(ConstQueryImpl q, bool mayUsePreselectedValues, std::span<JoinItemsProcessor> nestedJoins) {
 		WrSerializer ser;
 		q.Serialize(ser, SkipMergeQueries, QueryFormatV2);
 		ser.PutBool(mayUsePreselectedValues);
+		serializeNamespaceUpdates(nestedJoins, ser);
 		buf_.reserve(buf_.size() + ser.Len());
 		buf_.insert(buf_.end(), ser.Buf(), ser.Buf() + ser.Len());
 	}
@@ -28,9 +32,20 @@ struct [[nodiscard]] CacheKey {
 		buf_.reserve(buf_.size() + ser.Len());
 		buf_.insert(buf_.end(), ser.Buf(), ser.Buf() + ser.Len());
 	}
-	size_t Size() const noexcept { return sizeof(CacheKey) + (buf_.is_hdata() ? 0 : buf_.size()); }
+	size_t HeapSize() const noexcept { return buf_.heap_size(); }
 
 	h_vector<uint8_t, 256> buf_;
+
+private:
+	template <typename JoinItemsProcessor>
+	static void serializeNamespaceUpdates(std::span<JoinItemsProcessor> nestedJoins, WrSerializer& ser) {
+		// A preselect depends on every nested namespace, even when its own namespace is unchanged.
+		for (const auto& jns : nestedJoins) {
+			ser.PutVString(jns.RightNsName());
+			ser.PutUInt64(jns.LastUpdateTime());
+			serializeNamespaceUpdates(jns.ChildItemsProcessors(), ser);
+		}
+	}
 };
 struct [[nodiscard]] equal_cache_key {
 	bool operator()(const CacheKey& lhs, const CacheKey& rhs) const {
@@ -49,7 +64,7 @@ struct PreSelect;
 
 struct [[nodiscard]] CacheVal {
 	CacheVal() = default;
-	size_t Size() const noexcept { return ids ? (sizeof(*ids.get()) + ids->HeapSize()) : 0; }
+	size_t ApproximateHeapSize() const;
 	bool IsInitialized() const noexcept { return inited; }
 
 	IdSetPlain::Ptr ids;

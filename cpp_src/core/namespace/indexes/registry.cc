@@ -4,6 +4,7 @@
 #include "core/definitions/indexdef.h"
 #include "core/index/index.h"
 #include "core/payload/payloadfieldtype.h"
+#include "index_names.h"
 
 namespace reindexer::ns_indexes {
 
@@ -84,13 +85,12 @@ IndexDef Registry::GetIndexDefinition(size_t i) const {
 	const Index& index = *Indexes()[i];
 
 	if (static_cast<int>(i) >= GetPayloadType().NumFields()) {
-		int fIdx = 0;
 		JsonPaths jsonPaths;
-		for (auto& f : index.Fields()) {
-			if (f != IndexValueType::SetByJsonPath) {
-				jsonPaths.push_back(Indexes()[f]->Name());
+		for (const auto field : index.Fields()) {
+			if (const auto* fieldIdx = field.TryIndex()) {
+				jsonPaths.push_back(Indexes()[*fieldIdx]->Name());
 			} else {
-				jsonPaths.push_back(index.Fields().getJsonPath(fIdx++));
+				jsonPaths.push_back(GetTagsMatcher().Path2Name(field.GetPath()));
 			}
 		}
 		return {index.Name(), std::move(jsonPaths), index.Type(), index.Opts(), index.GetTTLValue(), index.IndexingConditionStr()};
@@ -155,7 +155,9 @@ void Registry::RebuildCompositesMapping() noexcept {
 		const auto& index = indexes_[i];
 		assertrx(IsComposite(index->Type()));
 		const auto& fields = index->Fields();
-		for (auto field : fields) {
+		for (const auto entry : fields) {
+			const auto* index = entry.TryIndex();
+			const auto field = index ? *index : IndexValueType::SetByJsonPath;
 			try {
 				if (!composites.has_value()) {
 					composites.emplace();
@@ -241,15 +243,16 @@ void Registry::CheckConsistency() const noexcept(consistencyState == Consistency
 		if (isComposite) {
 			assertf_or_assertrx(!bool(idx.Opts().IsSparse()), "[{}] {}: composite index '{}' at position {} is marked sparse", name, step,
 								idx.Name(), i);
-			for (int field : idx.Fields()) {
-				assertf_or_assertrx(field == IndexValueType::SetByJsonPath || (field >= 0 && field < firstComposite),
-									"[{}] {}: composite index '{}' refers to the unexpected field {}", name, step, idx.Name(), field);
-				if (field != IndexValueType::SetByJsonPath) {
-					[[maybe_unused]] const auto compIt = composites_.find(field);
+			for (const auto field : idx.Fields()) {
+				if (const auto* fieldIdx = field.TryIndex()) {
+					assertf_or_assertrx(*fieldIdx >= 0 && *fieldIdx < firstComposite,
+										"[{}] {}: composite index '{}' refers to the unexpected field {}", name, step, idx.Name(),
+										*fieldIdx);
+					[[maybe_unused]] const auto compIt = composites_.find(*fieldIdx);
 					assertf_or_assertrx(
 						compIt != composites_.end() && std::find(compIt->second.begin(), compIt->second.end(), i) != compIt->second.end(),
 						"[{}] {}: composite index '{}' at position {} refers to the field {}, but composites_ does not map it back", name,
-						step, idx.Name(), i, field);
+						step, idx.Name(), i, *fieldIdx);
 				}
 			}
 		} else {
@@ -264,7 +267,7 @@ void Registry::CheckConsistency() const noexcept(consistencyState == Consistency
 				assertf_or_assertrx(md_.GetPayloadType().Field(i).Name() == idx.Name(),
 									"[{}] {}: payload field {} is '{}', but the corresponding index is '{}'", name, step, i,
 									md_.GetPayloadType().Field(i).Name(), idx.Name());
-				assertf_or_assertrx(idx.Fields().contains(i), "[{}] {}: index '{}' at position {} does not refer to its own payload field",
+				assertf_or_assertrx(idx.Fields().Contains(i), "[{}] {}: index '{}' at position {} does not refer to its own payload field",
 									name, step, idx.Name(), i);
 			}
 		}
@@ -322,7 +325,7 @@ void Registry::CheckConsistency() const noexcept(consistencyState == Consistency
 								compositePos);
 			if (posInRange) {
 				assertf_or_assertrx(
-					indexes_[compositePos]->Fields().contains(field),
+					indexes_[compositePos]->Fields().Contains(field),
 					"[{}] {}: composites_[{}] points to the composite index '{}' at position {}, which does not refer to that field", name,
 					step, field, indexes_[compositePos]->Name(), compositePos);
 			}

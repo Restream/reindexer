@@ -1,7 +1,8 @@
 #pragma once
 
+#include <type_traits>
 #include "core/keyvalue/key_string.h"
-#include "core/payload/payloadiface.h"
+#include "core/payload/payloadvalue.h"
 #include "vendor/sparse-map/sparse_hash.h"
 
 namespace tsl {

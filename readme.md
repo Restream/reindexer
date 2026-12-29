@@ -26,6 +26,7 @@ This document describes the Go connector and its API. For information about the 
   - [Sharding](#sharding)
 - [Usage](#usage)
   - [SQL compatible interface](#sql-compatible-interface)
+    - [Names and quotes](#names-and-quotes)
     - [Escaping in strings and names](#escaping-in-strings-and-names)
 - [Installation](#installation)
   - [Installation for server mode](#installation-for-server-mode)
@@ -38,19 +39,20 @@ This document describes the Go connector and its API. For information about the 
     - [Get Reindexer using go.mod (vendoring)](#get-reindexer-using-gomod-vendoring)
 - [Advanced Usage](#advanced-usage)
   - [Index Types and Their Capabilities](#index-types-and-their-capabilities)
+    - [String comparisons and collation](#string-comparisons-and-collation)
     - [NULL-values filtration](#null-values-filtration)
   - [Nested Structs](#nested-structs)
   - [Sort](#sort)
     - [Forced sort](#forced-sort)
+  - [Counting](#counting)
+  - [Text pattern search with LIKE condition](#text-pattern-search-with-like-condition)
   - [Functions](#functions)
     - [flat_array_len(field_name)](#flat_array_lenfield_name)
     - [now(unit)](#nowunit)
   - [Arithmetic expressions in WHERE](#arithmetic-expressions-in-where)
     - [Values on the left side](#values-on-the-left-side)
     - [Comparison with a subquery](#comparison-with-a-subquery)
-    - [Names and quotes](#names-and-quotes)
-  - [Counting](#counting)
-  - [Text pattern search with LIKE condition](#text-pattern-search-with-like-condition)
+    - [Array field on the right of RANGE](#array-field-on-the-right-of-range)
   - [Update queries](#update-queries)
     - [Updating a missing indexed field](#updating-a-missing-indexed-field)
     - [Update queries with inner joins and subqueries](#update-queries-with-inner-joins-and-subqueries)
@@ -321,36 +323,20 @@ As an alternative to the Query builder, Reindexer provides SQL-compatible query 
 
 Please note, that the Query Builder interface is preferred: it has more features and is faster than the SQL interface
 
-String literals should be enclosed in single quotes. See [Escaping in strings and names](#escaping-in-strings-and-names) for quotes, backslashes and special characters inside them.
+> **In Reindexer `WHERE` clauses, `OR` has higher precedence than `AND`.** Standard SQL gives `AND` higher precedence. The same precedence applies to all the other query builders and the JSON DSL.
+>
+> - `A AND B OR C` means `A AND (B OR C)`.
+> - `A OR B AND C` means `(A OR B) AND C`.
 
-Field and index names can be written as is when they start with a letter, `_`, `#` or `@` and contain only letters, digits, `_`, `#`, `@`, `.` and array brackets (`arr[0]`, `arr[*]`). Other names must be enclosed in double quotes. Inside the quotes any character is allowed, and `"` and `\` are escaped as described in [Escaping in strings and names](#escaping-in-strings-and-names):
-- a name that starts with a digit: unquoted, `123` is a number;
-- a name with `+`, `-`, `*`, `/`, spaces or parentheses: unquoted, `+` and `-` in `WHERE` are arithmetic operators, so `id+date` is an expression and `"id+date"` is the composite index. See [Arithmetic expressions in WHERE](#arithmetic-expressions-in-where);
-- the words `true`, `false` and `null`: unquoted, they are values;
-- the words `select`, `not` and `equal_position` inside an expression. See [Names and quotes](#names-and-quotes). Other keywords, such as `and`, `or` and `empty`, can be field names without quotes where a keyword is not expected.
-
-Quotes do not change how a name is resolved. A dot still separates nested fields: `"x.y"` is the field `y` inside `x`, so a top-level JSON key that contains a dot can't be selected. An index is found by its name, so `".a"` selects by an index named `.a`.
-
-Examples:
-```sql
-SELECT * FROM items WHERE "field1+field2" = 'Vasya'
-```
+Reindexer supports `SELECT`, `UPDATE` and `DELETE` queries. Use single quotes for string literals and double quotes for field and index names containing spaces.
 
 ```sql
-UPDATE items DROP "123"
+SELECT * FROM items WHERE "first name" = 'Vasya'
+UPDATE items SET "first name" = 'Ivan' WHERE id = 42
+DELETE FROM items WHERE id = 42
 ```
 
-```sql
-SELECT * FROM ns WHERE "123abc" = 123
-```
-
-```sql
-DELETE FROM ns WHERE "-1" = 111 OR "a b" = 'some_value'
-```
-
-```sql
-SELECT * FROM ns WHERE "not" = 1 AND and = or
-```
+See [Names and quotes](#names-and-quotes) for naming rules and [Escaping in strings and names](#escaping-in-strings-and-names) for how to escape special characters.
 
 Simple Joins may be done via default SQL syntax:
 ```sql
@@ -375,11 +361,53 @@ SELECT * FROM ns WHERE id = (SELECT id FROM ns2 WHERE id < 10)
 SELECT * FROM ns WHERE (SELECT COUNT(*) FROM ns2 WHERE id < 10) > 18
 ```
 
-A subquery can be compared with an arithmetic expression on either side. See [Arithmetic expressions in WHERE](#arithmetic-expressions-in-where).
+A subquery can be compared with an arithmetic expression on either side. See [Comparison with a subquery](#comparison-with-a-subquery).
 
 ```sql
 SELECT * FROM ns WHERE price * 2 > (SELECT max(price) FROM ns2)
 SELECT * FROM ns WHERE (SELECT updated_at FROM ns2 WHERE id = 1) < now() - 60
+```
+
+#### Names and quotes
+
+An unquoted field or index name must start with a letter, `_`, `#` or `@`. The rest of the name may contain only letters, digits, `_`, `#`, `@`, `.` and array subscripts (`arr[0]`, `arr[*]`).
+
+Use double quotes for names that would otherwise be invalid or have a different meaning in SQL.
+
+- The name starts with a digit or a dot (`"123"`, `".a"`).
+- The name contains spaces, parentheses or operators (`"a b"`, `"id+date"`).
+- The name would otherwise be interpreted as a literal (`"true"`, `"false"`, `"null"`).
+- The name is a context-sensitive keyword, such as `select`, `not` or `equal_position` in `WHERE`.
+
+Quoted names can contain any character. See [Escaping in strings and names](#escaping-in-strings-and-names) for how to escape double quotes and backslashes.
+
+Quotes do not change how a name is resolved. A dot still separates nested fields: `"x.y"` is the field `y` inside `x`, so a top-level JSON key that contains a dot can't be selected. An index is found by its name, so `".a"` selects by an index named `.a`.
+
+In `WHERE`, `+` and `-` are arithmetic operators with or without surrounding spaces.
+
+| SQL | Meaning |
+| --- | --- |
+| `id = 10` | filter by the field `id` |
+| `id + date = 10` | expression: `id` plus `date` |
+| `id+date = 10` | the same expression |
+| `"id+date" = {1, '2025-07-01'}` | filter by the composite index `id+date` |
+| `name = 'id + date'` | filter by the field `name` equal to the string `id + date` |
+
+In `WHERE`, `not` at the start of a condition is a logical operator, `equal_position(...)` introduces a clause and `(SELECT ...)` starts a subquery.
+
+When using `select`, `not` or `equal_position` as a field name in an arithmetic expression, enclose it in double quotes even after an operator (`1 + "not"`). The same rule applies when one of these names appears alone in parentheses (`("not")`).
+
+Quotes are optional when the name stands alone on the right-hand side of a comparison (`id = not`, `id = select`) or is a function argument (`flat_array_len(not)`). Other keywords, such as `and`, `or` and `empty`, can be used as field names without quotes where SQL does not expect a keyword.
+
+```sql
+UPDATE items DROP "123"
+SELECT * FROM ns WHERE "123abc" = 123
+DELETE FROM ns WHERE "-1" = 111 OR "a b" = 'some_value'
+SELECT * FROM ns WHERE "not" = 1 AND and = or
+SELECT * FROM ns WHERE "not" + 1 > 5
+SELECT * FROM ns WHERE "equal_position" * 2 = 1
+SELECT * FROM ns WHERE ("select" * price) > id / 2
+SELECT * FROM ns WHERE id = not AND flat_array_len(select) > 0
 ```
 
 #### Escaping in strings and names
@@ -414,13 +442,18 @@ Any other sequence `\c` is kept as is, together with the backslash. Sequences ar
 
 Sequences like `\xHH` or `\N` are not supported: they are kept as is too.
 
-SQL generated by Reindexer escapes `\`, the enclosing quote and the control characters from the table, so it is parsed back into the same query. This is `longest_query` in the `#queriesperfstats` namespace. [Slow actions logging](#slow-actions-logging) writes that SQL when `normalized` is false. In the normalized form (`query` in `#queriesperfstats`, and that log when `normalized` is true) values are replaced with `?`, so it does not reproduce the query.
+Field names and string values passed directly to the Go, C++ and other query builders are used literally. The same applies to field names and values in the JSON DSL after JSON decoding.
 
-Field names and values that are passed as is are used literally, and their backslashes are not decoded again. These are SQL names and string literals after decoding, strings in JSON DSL after JSON decoding, and the names and values passed to the Go and C++ query builders. Expression text is parsed by the expression rules: quotes in it delimit names and string literals, and escape sequences inside them are decoded by the rules above. So a literal backslash inside a name or a string in an expression is written as `\\`. Whether a string is a name, a value or an expression text depends on the DSL operand type or on the API argument, not on the string content.
+In expressions, escape sequences inside quoted names and string literals are decoded according to the rules above. Write `\\` for a literal backslash in expression text.
 
-In the DSL, a string in a position that holds expression text, such as `value` of an operand with `"type": "expression"` or `values` of an update field with `"type": "expression"`, is decoded by the JSON rules first and then parsed by the expression rules. In Go, the second argument of `SetExpression()` is expression text. In C++, `ArithmeticExpression` and update expressions are expression text. Escape sequences in Go and C++ string literals are processed by the compiler before that, except in raw literals.
+**Where to pass expression text:**
+- **JSON DSL** — for `"type": "expression"`, the `value` of an operand or the `values` of an update field.
+- **Go** — the second argument of `SetExpression()` and the `Expression` field of `ArithmeticExpression`.
+- **C++** — `ArithmeticExpression` and update expressions.
 
-All of these refer to the same field `a"b`:
+JSON escapes are decoded before the expression is parsed. In Go and C++, the compiler processes escape sequences in string literals first, except in raw string literals.
+
+The examples below all refer to the same field `a"b`.
 
 | Context | Notation |
 | --- | --- |
@@ -431,6 +464,7 @@ All of these refer to the same field `a"b`:
 | Go, field name | ``Where("a\"b", reindexer.EQ, 10)`` or ``Where(`a"b`, reindexer.EQ, 10)`` |
 | Go, name in an expression, doubled quote | ``SetExpression("c", `"a""b" + 1`)`` |
 | Go, name in an expression, backslash | ``SetExpression("c", `"a\"b" + 1`)`` |
+| Go `ArithmeticExpression`, doubled quote | ``ArithmeticExpression{Expression: `"a""b" + 1`}`` |
 | C++ builder, field name | `R"(a"b)"` or `"a\"b"` |
 | C++ `ArithmeticExpression`, doubled quote | `ArithmeticExpression{R"("a""b" + 1)"}` |
 | C++ `ArithmeticExpression`, backslash | `ArithmeticExpression{R"("a\"b" + 1)"}` |
@@ -449,6 +483,10 @@ A backslash and the letter `n` between `a` and `b` is a different name from a li
 SELECT * FROM ns WHERE "a\\nb" = 10 AND s = 'it''s "quoted"'
 UPDATE ns SET tags = tags || ['it\'s', 'C:\\dir']
 ```
+
+When generating SQL, Reindexer escapes backslashes, enclosing quotes and the control characters listed above, so the resulting SQL can be parsed back into the same query. In normalized SQL, values are replaced with `?`.
+
+For example, in the `#queriesperfstats` namespace, `longest_query` contains SQL with the original values, while `query` contains normalized SQL. [Slow actions logging](#slow-actions-logging) writes normalized SQL when `normalized` is `true` and preserves the original values when it is `false`.
 
 ## Installation
 
@@ -586,9 +624,13 @@ Queries are possible only on the indexed fields, marked with `reindex` tag. The 
   - `linear`, `quadratic`, `greene` or `rstar` - specify algorithm for construction of `rtree` index (by default `rstar`). For details see [geometry subsection](#geometry).
   - `uuid` - store this value as UUID. This is much more effective from the RAM/network consumption standpoint for UUIDs than strings. Only `hash` and `-` index types are supported for UUIDs. Can be used with any UUID variant, except variant 0
 
-Fields with regular indexes are not nullable. Condition `is NULL` is supported only by `sparse` and `array` indexes.
+#### String comparisons and collation
+
+String comparisons use the collation of the first field from the left. `name = other` uses the collation of `name`. A comparison with a literal uses the field's collation: `name = 'M'` and `'M' = name` both use the collation of `name`. The same rule applies to `RANGE`: `'M' RANGE names` uses the collation of `names`.
 
 #### NULL-values filtration
+
+Fields with regular indexes are not nullable. Condition `is NULL` is supported only by `sparse` and `array` indexes.
 
 Conditions `IS NULL`/`IS NOT NULL` may have different behavior depending on target index type.
 In the tables below you can find results of `IS NULL` for different values/indexes/jsonpaths (`IS NOT NULL` will have the opposite value).
@@ -696,7 +738,7 @@ Sort expressions can contain:
 If a field name is followed by `+`, it must be separated by a space to distinguish a composite index name.
 Fields of the joined namespaces must be written like this: `joined_namespace.field`.
 
-In `WHERE`, `id+date` and `id + date` are the same arithmetic expression (see [Arithmetic expressions in WHERE](#arithmetic-expressions-in-where)). In a sort expression they differ: `'id+date'` is the composite index `id+date`, and `'id + date'` is the sum of `id` and `date`.
+In `WHERE`, `id+date` and `id + date` are the same arithmetic expression (see [Names and quotes](#names-and-quotes)). In a sort expression they differ: `'id+date'` is the composite index `id+date`, and `'id + date'` is the sum of `id` and `date`.
 
 `Abs()` means absolute value of an argument.
 
@@ -856,177 +898,219 @@ SELECT * FROM items WHERE fields LIKE 'pattern'
 Generally for full text search with reasonable speed we recommend to use fulltext index.
 
 ### Functions
-Reindexer provides built-in functions that can be used within WHERE clauses to enable advanced filtering capabilities beyond simple field comparisons.
+
+Reindexer provides built-in functions for `WHERE` and `UPDATE`. Both `flat_array_len()` and `now()` can be used in [arithmetic expressions in `WHERE`](#arithmetic-expressions-in-where). `UPDATE` with these functions is described in [Update queries](#update-queries). `now()` and `serial()` as insert and update precepts are described in [Atomic on update functions](#atomic-on-update-functions).
 
 #### flat_array_len(field_name)
 
-The `flat_array_len` function returns the length or cardinality of a specified field, making it particularly useful for filtering based on array sizes or field presence. The `flat_array_len` function can be used in both SELECT and UPDATE queries.
-
-Behavior by Field Type:
-- Array Fields: returns the number of elements in the array
-- Scalar Fields (integers, strings, etc.): always returns 1
-- Object Fields: always returns 1
-- Nested Array Elements: returns the count of occurrences when the field is nested within arrays
-
-Examples:
-
-```sql
--- Find documents with exactly 3 tags
-SELECT * FROM items WHERE flat_array_len(tags) = 3
-
--- Find documents with more than 5 comments
-SELECT * FROM articles WHERE flat_array_len(comments) > 5
-
--- Find documents with at least one phone number
-SELECT * FROM users WHERE flat_array_len(phone_numbers) >= 1
-
--- Filter objects nested in arrays (returns count of occurrences)
-SELECT * FROM orders WHERE flat_array_len(items.product_id) = 2
-
--- Update field value with flat_array_len function
-UPDATE items SET size = flat_array_len(comments) where id = 100;
-```
-
-```Go
-// Find social media posts with between 10 and 50 comments
-// and at least 3 attached media files
-query := DB.Query("posts").
-    WhereFlatArrayLen("comment", reindexer.GE, 10).
-    WhereFlatArrayLen("comment", reindexer.LE, 50).
-    WhereFlatArrayLen("media", reindexer.GE, 3)
-
-// Execute query
-it := query.Exec()
-
-// Update field 'size' with flat_array_len function
-res, err := DB.Query("items").Where("id", reindexer.EQ, 1).SetExpression("size", "flat_array_len(comments)").Update().FetchAll()
-```
-
-Notes:
-- `flat_array_len` function operates efficiently on indexed fields
-- Returns 0 if the specified field does not exist in a document
-- Supports the following comparison operators: (=, >, >=, <, <=, Range, Set)
-- Compares with any number, as an arithmetic expression does: `flat_array_len(tags) > 1.5` matches arrays with 2 or more elements, and a subquery can return an aggregation such as `max()`: `flat_array_len(tags) >= (SELECT max(id) FROM other)`
-- Can be used in both SELECT and UPDATE queries
+For an array, `flat_array_len()` returns the number of elements. For a scalar or object it returns 1, and for a missing field it returns 0. In Go, call `WhereFlatArrayLen()` or pass `reindexer.FlatArrayLen` to `WhereExpressions()`.
 
 #### now(unit)
 
-The `now()` function returns the current system timestamp, making it particularly useful for time-based filtering and data synchronization. This function can be used in both SELECT and UPDATE queries.
+`now()` returns the current Unix timestamp.
 
 Arguments:
-- `sec` - returns timestamp in seconds (default if no argument is provided)
-- `msec` - returns timestamp in milliseconds
-- `usec` - returns timestamp in microseconds
-- `nsec` - returns timestamp in nanoseconds
+- `sec` - seconds (default)
+- `msec` - milliseconds
+- `usec` - microseconds
+- `nsec` - nanoseconds
 
-Examples:
-```sql
--- Find documents with exact current timestamp
-SELECT * FROM logs WHERE timestamp = now(sec)
-
--- Filter documents with timestamps in the future (milliseconds)
-SELECT * FROM schedules WHERE start_time > now(msec)
-
--- Update a document with current timestamp in nanoseconds
-UPDATE items SET last_modified = now(nsec) WHERE id = 100
-
--- Set both creation time and modification time
-UPDATE users SET created_at = now(sec), updated_at = now(sec) WHERE status = 'new'
-```
-```go
-// Find events that occurred in the past
-query := DB.Query("events").
-    WhereExpressions(reindexer.Field{Name: "timestamp"}, reindexer.LE, reindexer.Now{TimeUnit: reindexer.Sec})
-
-// Update document with current microsecond timestamp
-res, err := DB.Query("items").
-    Where("id", reindexer.EQ, 42).
-    SetExpression("updated_at", "now(usec)").
-    Update().
-    FetchAll()
-
-// Insert document with serial ID and current timestamp
-item := Item{Name: "test"}
-DB.Insert("items", &item, "id=serial()", "created_at=now(msec)")
-```
-
-Notes:
-- The returned timestamp represents seconds (or subunits) since the Unix epoch (January 1, 1970)
-- Time resolution depends on the specified unit - use nsec for maximum precision
-- All instances of Now() within a single query share the same value, which is computed at the start of the query execution
-- Useful for implementing TTL (Time-To-Live) functionality and audit logging
-- The time unit is a bare word or a single-quoted string: `now(msec)` and `now('msec')`. Double quotes name an identifier, so `now("msec")` is an error
+In Go, pass `reindexer.Now` to `WhereExpressions()`.
 
 ### Arithmetic expressions in WHERE
 
-A `WHERE` condition can compare an arithmetic expression. The expression can stand on the left, on the right, or on both sides. It can contain field names, numbers, brackets, the operators `+`, `-`, `*` and `/`, and the functions `now()` and `flat_array_len()`.
+A `WHERE` condition can compare an arithmetic expression. The expression can stand on the left, on the right, or on both sides.
 
+Go example:
+```go
+// price * 2 > 100
+query := db.Query("items").
+	WhereExpressions(reindexer.ArithmeticExpression{Expression: "price * 2"}, reindexer.GT, reindexer.Values{Values: []any{100}})
+
+// (price - discount) / 2 >= 10
+query = db.Query("items").
+	WhereExpressions(reindexer.ArithmeticExpression{Expression: "(price - discount) / 2"}, reindexer.GE, reindexer.Values{Values: []any{10}})
+
+// price * 2 > discount + 10
+query = db.Query("items").
+	WhereExpressions(reindexer.ArithmeticExpression{Expression: "price * 2"}, reindexer.GT, reindexer.ArithmeticExpression{Expression: "discount + 10"})
+
+// now(msec) - timestamp < 60000
+query = db.Query("logs").
+	WhereExpressions(reindexer.ArithmeticExpression{Expression: "now(msec) - timestamp"}, reindexer.LT, reindexer.Values{Values: []any{60000}})
+
+// flat_array_len(tags) > 5
+query = db.Query("items").
+	WhereFlatArrayLen("tags", reindexer.GT, 5)
+
+// timestamp <= now(sec)
+query = db.Query("events").
+	WhereExpressions(reindexer.Field{Name: "timestamp"}, reindexer.LE, reindexer.Now{TimeUnit: reindexer.Sec})
+```
+SQL example:
 ```sql
 SELECT * FROM items WHERE price * 2 > 100
-SELECT * FROM items WHERE year + age = 2030
 SELECT * FROM items WHERE (price - discount) / 2 >= 10
+SELECT * FROM items WHERE price * 2 > discount + 10
 SELECT * FROM logs WHERE now(msec) - timestamp < 60000
-SELECT * FROM orders WHERE flat_array_len(items) + 1 = 3
+SELECT * FROM items WHERE flat_array_len(tags) > 5
+SELECT * FROM events WHERE timestamp <= now(sec)
 ```
 
-Spaces around operators do not matter: `price*2` and `price * 2` are the same expression. A plain comparison `id = 10` is still a filter by the field `id`.
+`WhereExpressions(left, condition, right)` takes two operands:
 
-Fields in an expression must be numeric and not arrays: a string or array field, a string literal or `NULL` is an error. Use `flat_array_len()` for the length of an array. `LIKE` and `IS NULL` are not supported for an arithmetic expression.
+| Go | SQL |
+| --- | --- |
+| `reindexer.Field{Name: "price"}` | `price` |
+| `reindexer.Values{Values: []any{10, 20}}` | `(10, 20)` |
+| `reindexer.ArithmeticExpression{Expression: "price * 2"}` | `price * 2` |
+| `reindexer.FlatArrayLen{Field: "tags"}` | `flat_array_len(tags)` |
+| `reindexer.Now{TimeUnit: reindexer.Msec}` | `now(msec)` |
+| `reindexer.SubQuery{SubQuery: db.Query("other").Select("price")}` | `(SELECT price FROM other)` |
+
+Any of these operand types can be used on either side of a comparison. At most one operand can be a subquery.
+
+For operator-specific restrictions, see [Values on the left side](#values-on-the-left-side) and [Comparison with a subquery](#comparison-with-a-subquery).
+
+When writing an `ArithmeticExpression`, follow the SQL conventions described in [Names and quotes](#names-and-quotes) and [Escaping in strings and names](#escaping-in-strings-and-names).
+
+Go example:
+```go
+// "not" + 1 > 5
+query := db.Query("ns").
+	WhereExpressions(reindexer.ArithmeticExpression{Expression: `"not" + 1`}, reindexer.GT, reindexer.Values{Values: []any{5}})
+
+// "id+date" is the composite index name
+query = db.Query("items").
+	WhereComposite("id+date", reindexer.EQ, []any{1, "2025-07-01"})
+```
+
+Notes:
+
+- Reindexer parses the expression text when the query is executed.
+- Fields used directly as arithmetic operands must be numeric scalars. If such a field is missing or `NULL`, the condition does not match that item.
+- Arithmetic expressions support `EQ`, `GT`, `GE`, `LT`, `LE`, `SET` (`IN` in SQL), `RANGE` and `ALLSET`. `LIKE` and `EMPTY` (`IS NULL` in SQL) are not supported.
+- Comparisons accept integer and floating-point values. For example, `flat_array_len(tags) > 1.5` matches arrays with at least two elements.
+- All instances of `now()` within a single query share the same value, computed at the start of the query execution.
+- A condition with an expression combines with `Or()`, `Not()`, `OpenBracket()` and `CloseBracket()`, and works in any query.
+- In the HTTP API DSL, a computed expression is `left_expression` or `right_expression` with `"type": "expression"`. `db.QueryFrom` does not read these fields.
 
 #### Values on the left side
 
-A value or a list of values can stand on the left of a field, `flat_array_len()` or an expression. For `RANGE`, the first of the two values is the lower bound and the second is the upper bound. They are not reordered. A subquery on either side is described in [Comparison with a subquery](#comparison-with-a-subquery).
+A value or a list can stand on the left of a field or an expression. `RANGE` takes lower and upper bounds in that order. For subqueries, see [Comparison with a subquery](#comparison-with-a-subquery).
 
 | Condition | Left | Right | Result |
-|---|---|---|---|
-| `=`, `IN` | a value or a list | a field, `flat_array_len()` or an expression | Turned around. `(1, 2) = id` is `id IN (1, 2)` |
-| `<`, `<=`, `>`, `>=` | one value | a field, `flat_array_len()` or an expression | Turned around, and the operator is mirrored. `5 < price` is `price > 5` |
-| `<`, `<=`, `>`, `>=` | a list | a field or `flat_array_len()` | Error. `(10, 20) > price` |
-| `<`, `<=`, `>`, `>=` | a field or `flat_array_len()` | a list | Error. `price > (10, 20)` |
+| --- | --- | --- | --- |
+| `=`, `IN` | a value or a list | a field or an expression | Turned around. `(1, 2) = id` is `id IN (1, 2)` |
+| `<`, `<=`, `>`, `>=` | one value | a field or an expression | Turned around, and the operator is mirrored. `5 < price` is `price > 5` |
+| `<`, `<=`, `>`, `>=` | a list | a field | Error. `(10, 20) > price` |
+| `<`, `<=`, `>`, `>=` | a field | a list | Error. `price > (10, 20)` |
 | `<`, `<=`, `>`, `>=` | a list | an expression | True if any value matches. `(10, 20) > price * 2` is `price * 2 < (10, 20)` |
-| `<`, `<=`, `>`, `>=` | an expression | a list | True if any value matches. `price * 2 < (10, 20)` |
-| `ALLSET` | a value or a list | a field | Stays as written. True if every element of the field is one of the values. A field with no values, such as an empty array, does not match. `(1, 7) ALLSET tags` is not `tags ALLSET (1, 7)` |
-| `ALLSET` | a value or a list | an expression or `flat_array_len()` | Stays as written. True if that result is one of the values. `(1, 2) ALLSET flat_array_len(tags)` is true when the length is 1 or 2 |
-| `ALLSET` | `flat_array_len()` | a value or a list | Error. `flat_array_len(tags) ALLSET (1, 2)` |
+| `<`, `<=`, `>`, `>=` | an expression | a list | True if any value matches. `flat_array_len(tags) < (2, 5)` matches lengths 0–4 |
+| `ALLSET` | a value or a list | a field | Stays as written. True if every element of the field is one of the values. An empty field does not match. `(1, 7) ALLSET tags` is not `tags ALLSET (1, 7)` |
+| `ALLSET` | a value or a list | an expression | Stays as written. True if the result is one of the values. `(1, 2) ALLSET price / 5` is true when the result is 1 or 2 |
+| `ALLSET` | an expression | a value or a list | True if every listed value equals the result. `ALLSET (2, 2)` is equivalent to `= 2`; `ALLSET (1, 2)` matches nothing. An empty list does not match |
 | `RANGE` | a value or a list | two values | True if at least one value on the left lies within the bounds. `5 RANGE (1, 10)` |
-| `RANGE` | a value or a list | a field, an expression or a function | Error. `5 RANGE price` |
+| `RANGE` | a value or a list | a field | Stays as written. The field holds the two bounds. See [Array field on the right of RANGE](#array-field-on-the-right-of-range). `5 RANGE price_range` |
+| `RANGE` | a value or a list | an expression | Error. `5 RANGE price * 2` and `5 RANGE now()` |
 
-Values can also be compared with values, as in `3 > 1` or `5 RANGE (1, 10)`. The condition stays as written.
+Both operands can be values, as in `3 > 1`. When comparing a string with a number, the string must represent a number. For example, `5 = '5'` is true, while `5 = 'a'` is an error. In Go, use `reindexer.Values` for both operands.
 
-- A string, `true`, `false` or `NULL` has to be written in brackets, on either side: `('a') = ('a')` works, `'a' = 'b'`, `'a' = 5` and `5 = 'a'` are errors.
-- A string compared with a number must hold a number: `5 = ('5')` is true, `5 = ('a')` is an error.
+Go example:
+```go
+// (1, 7) ALLSET tags
+query := db.Query("items").
+	WhereExpressions(reindexer.Values{Values: []any{1, 7}}, reindexer.ALLSET, reindexer.Field{Name: "tags"})
 
+// 2 ALLSET price / 5
+query = db.Query("items").
+	WhereExpressions(reindexer.Values{Values: []any{2}}, reindexer.ALLSET, reindexer.ArithmeticExpression{Expression: "price / 5"})
+
+// (10, 20) > price * 2
+query = db.Query("items").
+	WhereExpressions(reindexer.Values{Values: []any{10, 20}}, reindexer.GT, reindexer.ArithmeticExpression{Expression: "price * 2"})
+
+// 5 < price * 2
+query = db.Query("items").
+	WhereExpressions(reindexer.Values{Values: []any{5}}, reindexer.LT, reindexer.ArithmeticExpression{Expression: "price * 2"})
+
+// flat_array_len(tags) < (2, 5)
+query = db.Query("items").
+	WhereExpressions(reindexer.FlatArrayLen{Field: "tags"}, reindexer.LT, reindexer.Values{Values: []any{2, 5}})
+```
+SQL example:
 ```sql
-SELECT * FROM items WHERE 5 < price
 SELECT * FROM items WHERE (1, 7) ALLSET tags
 SELECT * FROM items WHERE 2 ALLSET price / 5
 SELECT * FROM items WHERE (10, 20) > price * 2
+SELECT * FROM items WHERE 5 < price * 2
+SELECT * FROM items WHERE flat_array_len(tags) < (2, 5)
 ```
 
 #### Comparison with a subquery
 
-An expression, a value or a list of values can be compared with a subquery on either side. The subquery is not an operand inside the expression, so `id + (SELECT ...)` and `(SELECT ...) - 50` are errors. Two subqueries cannot be compared with each other: `(SELECT ...) = (SELECT ...)` is an error with any condition.
+A subquery can appear on either side of a comparison. Subqueries cannot be used inside arithmetic expressions (`id + (SELECT ...)`) or compared with each other.
 
-An expression is anything with arithmetic, such as `id + 0`, `price * 2` or `now() - 60`. A plain number and a `now()` call without arithmetic, such as `now()` or `now(msec)`, are values. Where the row says "either side", the sides can be swapped: `now() > (SELECT year FROM other)` is `(SELECT year FROM other) < now()`.
-
-For `RANGE`, the first value is the lower bound and the second is the upper bound. The bounds are not reordered. When a subquery returns them, use `ORDER BY` in it.
+When a subquery supplies the bounds for `RANGE`, Reindexer uses them in the order returned. Use `Sort()` in Go or `ORDER BY` in SQL to return the lower bound first.
 
 | Condition | Left | Right | Result |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `=`, `IN` | anything except a subquery, either side | a subquery | True if at least one returned value matches. Any number of values is allowed |
 | `<`, `<=`, `>`, `>=` | an expression, either side | a subquery | Exactly one returned value, as with a field. An empty result or several values is an error. Use an aggregation such as `max()` |
 | `<`, `<=`, `>`, `>=` | a number or `now()`, either side | a subquery | True if at least one returned value matches. False for an empty result |
 | `<`, `<=`, `>`, `>=` | a list of values, either side | a subquery | Error. `(1, 5) > (SELECT id FROM other)` |
-| `<`, `<=`, `>`, `>=` | `flat_array_len()`, either side | a subquery | Exactly one returned value, as with a field. An empty result or several values is an error. Use an aggregation such as `max()` |
-| `ALLSET` | an expression, a number or `now()` | a subquery | True if every returned value equals the left side, repeated values included. False for an empty result |
-| `ALLSET` | `flat_array_len()` | a subquery | Error. `flat_array_len(tags) ALLSET (SELECT id FROM other)` |
+| `ALLSET` | an expression, a number or `now()` | a subquery | True if every returned value equals the left side, including duplicates. False for an empty result |
 | `ALLSET` | a value or a list | a subquery | True if every returned value is one of the listed values. False for an empty result |
-| `ALLSET` | a subquery | a field, an expression, `flat_array_len()` or values | True if the returned values contain every value of the right side. A field on the right with no values, such as an empty array, does not match. One value on the right is the same as `IN`. `(SELECT id FROM other) ALLSET flat_array_len(tags)` works |
-| `RANGE` | an expression, `flat_array_len()`, a number or `now()` | a subquery | Exactly two returned values. True if the left side lies within them |
+| `ALLSET` | a subquery | a field, an expression or values | True if the returned values contain every value of the right side. An empty field on the right does not match. One value on the right is the same as `IN` |
+| `RANGE` | an expression, a number or `now()` | a subquery | Exactly two returned values. True if the left side lies within them |
 | `RANGE` | a value or a list | a subquery | Exactly two returned values. True if at least one listed value lies within them |
 | `RANGE` | a subquery | two values | True if at least one returned value lies within the bounds. False when none does |
-| `RANGE` | a subquery | a field, an expression or a function | Error. `(SELECT ...) RANGE age` and `(SELECT ...) RANGE now()` |
+| `RANGE` | a subquery | a field | The field holds the two bounds. See [Array field on the right of RANGE](#array-field-on-the-right-of-range). `(SELECT price FROM other) RANGE price_range` |
+| `RANGE` | a subquery | an expression | Error. `(SELECT ...) RANGE age + 1` and `(SELECT ...) RANGE now()` |
 
+Go example:
+```go
+// price * 2 > (SELECT max(price) FROM other)
+query := db.Query("items").
+	WhereExpressions(reindexer.ArithmeticExpression{Expression: "price * 2"}, reindexer.GT,
+		reindexer.SubQuery{SubQuery: db.Query("other").AggregateMax("price")})
+
+// (SELECT updated_at FROM other WHERE id = 1) < now() - 60
+query = db.Query("items").
+	WhereExpressions(reindexer.SubQuery{SubQuery: db.Query("other").Select("updated_at").Where("id", reindexer.EQ, 1)},
+		reindexer.LT, reindexer.ArithmeticExpression{Expression: "now() - 60"})
+
+// 5 > (SELECT price FROM other)
+query = db.Query("items").
+	WhereExpressions(reindexer.Values{Values: []any{5}}, reindexer.GT,
+		reindexer.SubQuery{SubQuery: db.Query("other").Select("price")})
+
+// price * 2 IN (SELECT price FROM other)
+query = db.Query("items").
+	WhereExpressions(reindexer.ArithmeticExpression{Expression: "price * 2"}, reindexer.SET,
+		reindexer.SubQuery{SubQuery: db.Query("other").Select("price")})
+
+// (1, 2, 3) ALLSET (SELECT id FROM other)
+query = db.Query("items").
+	WhereExpressions(reindexer.Values{Values: []any{1, 2, 3}}, reindexer.ALLSET,
+		reindexer.SubQuery{SubQuery: db.Query("other").Select("id")})
+
+// (SELECT id FROM other) ALLSET tags
+query = db.Query("items").
+	WhereExpressions(reindexer.SubQuery{SubQuery: db.Query("other").Select("id")}, reindexer.ALLSET,
+		reindexer.Field{Name: "tags"})
+
+// price * 2 RANGE (SELECT price FROM other ORDER BY price)
+query = db.Query("items").
+	WhereExpressions(reindexer.ArithmeticExpression{Expression: "price * 2"}, reindexer.RANGE,
+		reindexer.SubQuery{SubQuery: db.Query("other").Select("price").Sort("price", false)})
+
+// (SELECT price FROM other) RANGE (10, 30)
+query = db.Query("items").
+	WhereExpressions(reindexer.SubQuery{SubQuery: db.Query("other").Select("price")}, reindexer.RANGE,
+		reindexer.Values{Values: []any{10, 30}})
+```
+SQL example:
 ```sql
 SELECT * FROM items WHERE price * 2 > (SELECT max(price) FROM other)
 SELECT * FROM items WHERE (SELECT updated_at FROM other WHERE id = 1) < now() - 60
@@ -1038,33 +1122,27 @@ SELECT * FROM items WHERE price * 2 RANGE (SELECT price FROM other ORDER BY pric
 SELECT * FROM items WHERE (SELECT price FROM other) RANGE (10, 30)
 ```
 
-#### Names and quotes
+#### Array field on the right of RANGE
 
-`+` and `-` in `WHERE` are operators. An unquoted name that contains them is an expression.
+The field stores the two bounds in order: `[10, 1]` matches nothing. A document matches when at least one value on the left lies between them, inclusive. A missing field, a null bound or any other number of elements does not match.
 
-| SQL | Meaning |
-| --- | --- |
-| `id = 10` | filter by the field `id` |
-| `id + date = 10` | expression: `id` plus `date` |
-| `id+date = 10` | the same expression |
-| `"id+date" = {1, '2025-07-01'}` | filter by the composite index `id+date` |
-| `name = 'id + date'` | filter by the field `name` equal to the string `id + date` |
+Go example:
+```go
+// price RANGE price_range
+query := db.Query("items").
+	WhereBetweenFields("price", reindexer.RANGE, "price_range")
 
-Double quotes are an identifier. Single quotes are a string literal.
-
-The words `select`, `not` and `equal_position` start other constructs in `WHERE`: at the start of a condition `not` is a logical `NOT` and `equal_position(...)` is a clause, and `(select` opens a subquery. So that one rule holds in every position, an operand of more than one token, such as an expression or a name in parentheses, must double-quote these words wherever they appear in it, even after an operator: `1 + "not"`, not `1 + not`. An operand that is a single name (`id = not`, `id = select`) and a function argument (`flat_array_len(not)`) need no quotes.
-
+// 150 RANGE price_range
+query = db.Query("items").
+	WhereExpressions(reindexer.Values{Values: []any{150}}, reindexer.RANGE, reindexer.Field{Name: "price_range"})
+```
+SQL example:
 ```sql
-SELECT * FROM ns WHERE "not" + 1 > 5
-SELECT * FROM ns WHERE "equal_position" * 2 = 1
-SELECT * FROM ns WHERE ("select" * price) > id / 2
-SELECT * FROM ns WHERE (SELECT max(id) FROM other) > id + 1
-SELECT * FROM ns WHERE id = not AND flat_array_len(select) > 0
+SELECT * FROM items WHERE price RANGE price_range
+SELECT * FROM items WHERE 150 RANGE price_range
 ```
 
-In `ORDER BY`, a sort expression is written in single quotes and spaces matter: `'id+date'` is the composite index, `'id + date'` is an expression. See [Sort](#sort).
-
-In Go, arithmetic expressions are available through SQL (`db.ExecSQL`). The field argument of `Where` is always a field name, `WhereExpressions` has no arithmetic operand, and `db.QueryFrom` does not read `left_expression` or `right_expression`. In the HTTP API DSL, a computed expression is `left_expression` or `right_expression` with `"type": "expression"`.
+The left side can also be a list, an expression or a subquery. An indexed field on the right has to be an array. `150 RANGE price_range` reads every document; on a large namespace two indexed fields are faster: `min_price <= 150 AND max_price >= 150`.
 
 ### Update queries
 
@@ -1078,13 +1156,19 @@ SET field1 = value1, field2 = value2, ..
 WHERE condition;
 ```
 
-It is also possible to use arithmetic expressions with +, -, /, \* and brackets
+`UPDATE SET` expressions can use arithmetic operators (`+`, `-`, `*`, `/`), parentheses and built-in functions such as `flat_array_len()`, `now()` and `serial()`.
 
 ```sql
 UPDATE NS SET field1 = field2+field3-(field4+5)/2
+UPDATE items SET size = flat_array_len(comments), updated_at = now(msec) WHERE id = 100
 ```
 
-including functions like `now()`, `sec()` and `serial()`. To use expressions from Golang code `SetExpression()` method needs to be called instead of `Set()`.
+In Go, call `SetExpression()` or pass `reindexer.ArithmeticExpression` to `Set()`. In both cases, the expression follows the `UPDATE SET` rules. A string passed to `Set()` is stored literally.
+
+```go
+db.Query("NS").SetExpression("field1", "field2+field3-(field4+5)/2").Update()
+db.Query("NS").Set("field1", reindexer.ArithmeticExpression{Expression: "field2+field3-(field4+5)/2"}).Update()
+```
 
 To make an array-field empty
 
@@ -1840,12 +1924,31 @@ posts.LeftJoin(comments, "comments").
 	On("id", reindexer.EQ, "post_id")
 ```
 
-Joined data is available through the same result APIs regardless of depth:
+`JoinedObjects(field)` returns the joined objects for a root-level field. Their nested joined fields are already filled, so you can read them directly:
 
 ```go
 it := books.Exec()
 defer it.Close()
 
+for it.Next() {
+	book := it.Object().(*Book)
+	authors, err := it.JoinedObjects("authors")
+	if err != nil {
+		panic(err)
+	}
+
+	for i, rawAuthor := range authors {
+		author := rawAuthor.(*Author)
+		fmt.Println(book.Authors[i].ID, author.Locations)
+	}
+}
+```
+
+You can also read nested joins through the iterator with `JoinedObjectsFor(parent, field)`. For example, pass an author to get that author's locations, then pass a location to get its countries.
+
+To use this approach, replace the loop above with:
+
+```go
 for it.Next() {
 	book := it.Object().(*Book)
 
@@ -1855,13 +1958,40 @@ for it.Next() {
 		panic(err)
 	}
 
-	for i, rawAuthor := range authors {
+	for _, rawAuthor := range authors {
 		author := rawAuthor.(*Author)
-		// Nested joined fields are already filled on the joined objects.
-		fmt.Println(book.Authors[i].ID, author.Locations)
+		locations, err := it.JoinedObjectsFor(author, "locations")
+		if err != nil {
+			panic(err)
+		}
+
+		for _, rawLocation := range locations {
+			location := rawLocation.(*Location)
+			countries, err := it.JoinedObjectsFor(location, "countries")
+			if err != nil {
+				panic(err)
+			}
+
+			for _, rawCountry := range countries {
+				country := rawCountry.(*Country)
+				fmt.Printf("%s by %s in %s, %s\n", book.Title, author.Name, location.City, country.Name)
+			}
+		}
 	}
 }
 ```
+
+`JoinedObjectsFor` expects a pointer. If `authors[i]` is already a pointer, pass `authors[i]`. If it holds a struct value, pass `&authors[i]` using the original slice returned by `JoinedObjects` or `JoinedObjectsFor`.
+
+Use `it.JoinedObjects(field)` to get the joined items for a root-level object. `it.JoinedObjectsFor(it.Object(), field)` does the same when `it.Object()` is a pointer.
+
+When using these methods:
+
+- Read the joins after a successful `Next` or `NextObj`, before moving to the next row or calling `Close`.
+- Field names are case-insensitive. An unknown field returns an error; a join with no matches returns `nil, nil`.
+- `JoinedObjectsFor` returns `ErrJoinUnexpectedParent` if the parent is invalid, comes from another row, or is a nested object with no joins of its own.
+
+`JoinedObjects` and `JoinedObjectsFor` return the joined items regardless of whether a `JoinHandler` is registered or what it returns, because Reindexer stores the joined items in the iterator before looking up the handler.
 
 `ExecToJson` keeps the same structure. Joined rows appear as arrays on the item that owns that join:
 
@@ -1893,7 +2023,7 @@ Join query details:
 2. Joined queries may contain subqueries in `Where` conditions at any join depth.
 3. `UPDATE` and `DELETE` may use nested `INNER JOIN` queries as filters, but joined data is not returned from modification queries.
 4. To store `JOIN` results in a Go struct, the destination field must be exported and marked with the `reindex:"<field_name>,,joined"` struct tag. This tag is required for fields intended to receive joined data. Joined items may also be attached by implementing the `Joinable` interface or by using a custom `JoinHandler`.
-5. `JoinedObjects(field)` returns root-level joined fields. Joined objects returned by this method already contain their own nested joined data.
+5. `JoinedObjects(field)` returns root-level joined objects. Their nested data can be read through the joined fields in the structs or through `JoinedObjectsFor(parent, field)`.
 6. Query options such as `Explain`, `Debug`, and `Strict` are applied recursively to joined queries at every depth.
 7. Older clients or servers that still use `QueryFormatV1` cannot serialize nested joins. The Go binding rejects such queries with `nested joins are not supported by QueryFormatV1`.
 8. For sharded namespaces, every joined query level must contain the required shard-key condition.
@@ -1947,6 +2077,9 @@ or between a field of main query's namespace and result of the subquery:
 query := db.Query("main_ns").
 	Where("id", reindexer.EQ, db.Query("second_ns").Select("id").Where("age", reindexer.GE, 18))
 ```
+
+To compare a subquery with an arithmetic expression, use `WhereExpressions()`. See [Comparison with a subquery](#comparison-with-a-subquery).
+
 The result of the subquery may either be a certain field pointed to by the `Select` method (in this case it must set the single field filter):
 ```go
 query1 := db.Query("main_ns").

@@ -21,7 +21,6 @@ struct [[nodiscard]] QueryResults::MergedData {
 		  haveRank(_haveRank),
 		  needOutputRank(_needOutputRank) {}
 
-	std::string nsName;
 	PayloadType pt;
 	TagsMatcher tm;	 // Merged tagsmatcher currently does not have PayloadType and can not convert tags to indexes
 	std::vector<AggregationResult> aggregationResults;
@@ -713,8 +712,6 @@ joins::ItemIterator QueryResults::Iterator::getRemoteJoined(std::vector<ItemRefC
 			rqr.ResetJoinStorage(idx_);
 
 			rqr.NsJoinRes()->data.res.SetJoinsTable(*joinsTable);
-			rqr.NsJoinRes()->data.PrepareForItem(ritItemParams);
-
 			packItemParams(ritItemParams, joinedData, rqr, storage, *joinsTable);
 		} catch (...) {
 			if (rqr.NsJoinRes()) {
@@ -889,13 +886,12 @@ class [[nodiscard]] QueryResults::CompositeFieldForceComparator {
 public:
 	CompositeFieldForceComparator(int index, const VariantArray& forcedSortOrder, const NamespaceMetadataView& metadata) {
 		const FieldsSet& fields = metadata.GetIndexFields(index);
-		fields_.reserve(fields.size());
-		size_t jsonPathsIndex = 0;
-		for (size_t j = 0, s = fields.size(); j < s; ++j) {
-			const auto f = fields[j];
-			if (f == IndexValueType::SetByJsonPath) {
-				fields_.emplace_back(ValuesByField{fields.getJsonPath(jsonPathsIndex++), f, {}});
+		fields_.reserve(fields.Size());
+		for (const auto entry : fields) {
+			if (const auto* path = entry.TryPath()) {
+				fields_.emplace_back(ValuesByField{metadata.GetTagsMatcher().Path2Name(*path), IndexValueType::SetByJsonPath, {}});
 			} else {
+				const int f = entry.GetIndex();
 				assertrx(f < metadata.GetCompositeIndexesRange().begin);
 				const auto field = metadata.GetIndexMetadata(f);
 				fields_.emplace_back(ValuesByField{field.Name(), f, {}});
@@ -1046,8 +1042,8 @@ public:
 				if (index != IndexValueType::SetByJsonPath && index < metadata.GetCompositeIndexesRange().begin &&
 					metadata.IsSparseIndex(index)) {
 					const auto& fields = metadata.GetIndexFields(index);
-					assertrx(fields.getJsonPathsLength() == 1);
-					field = fields.getJsonPath(0);
+					assertrx(fields.Paths().size() == 1);
+					field = metadata.GetTagsMatcher().Path2Name(fields.Paths().front());
 					index = IndexValueType::SetByJsonPath;
 				} else {
 					field = se.expression;
@@ -1063,12 +1059,13 @@ public:
 						comparators_.emplace_back(CompositeFieldForceComparator{index, q.ForcedSortOrder(), metadata}, se.desc);
 					}
 					const auto& fields = metadata.GetIndexFields(index);
-					size_t jsonPathsIndex = 0;
-					for (size_t j = 0, s = fields.size(); j < s; ++j) {
-						const auto f = fields[j];
-						if (f == IndexValueType::SetByJsonPath) {
-							comparators_.emplace_back(FieldComparator{fields.getJsonPath(jsonPathsIndex++), f, metadata, {}}, se.desc);
+					for (const auto entry : fields) {
+						if (const auto* path = entry.TryPath()) {
+							comparators_.emplace_back(
+								FieldComparator{metadata.GetTagsMatcher().Path2Name(*path), IndexValueType::SetByJsonPath, metadata, {}},
+								se.desc);
 						} else {
+							const int f = entry.GetIndex();
 							assertrx(f < metadata.GetCompositeIndexesRange().begin);
 							const auto fieldMetadata = metadata.GetIndexMetadata(f);
 							comparators_.emplace_back(FieldComparator{fieldMetadata.Name(), f, metadata, {}}, se.desc);
@@ -1147,9 +1144,7 @@ void QueryResults::SetOrdering(const Query& query, const NamespaceImpl& ns, cons
 	const auto q = Impl(query);
 	assertrx(!orderedQrs_);
 	if (!q.GetSortingEntries().empty()) {
-		auto lock = ns.rLock(ctx);
-		Comparator comparator{*this, q, ns.metadataView()};
-		lock.unlock();
+		auto comparator = ns.WithReadLockedMetadata(ctx, [&](NamespaceMetadataView metadata) { return Comparator{*this, q, metadata}; });
 		orderedQrs_ = std::make_unique<std::set<int, Comparator>>(std::move(comparator));
 		limit = q.Limit();
 		offset = q.Offset();

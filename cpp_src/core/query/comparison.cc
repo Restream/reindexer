@@ -5,7 +5,6 @@
 #include "core/type_consts_helpers.h"
 #include "estl/concepts.h"
 #include "estl/overloaded.h"
-#include "tools/serilize/wrserializer.h"
 
 namespace reindexer {
 namespace comparison {
@@ -18,20 +17,14 @@ Operand Classify(expressions::ArithmeticExpression&& expression) {
 		return Function{std::move(*function), std::move(expression)};
 	}
 	if (auto literal = expression.AsLiteral()) {
-		return Literal{std::move(*literal), std::move(expression)};
+		return Literal{std::move(*literal)};
 	}
 	return Expression{std::move(expression)};
 }
 
 namespace {
 
-bool isFlatArrayLen(const functions::FunctionVariant& function) noexcept {
-	return std::holds_alternative<functions::FlatArrayLen>(function);
-}
 bool isNow(const functions::FunctionVariant& function) noexcept { return std::holds_alternative<functions::Now>(function); }
-bool isNumeric(const Literal& literal) noexcept {
-	return literal.value.Type().IsOneOf<KeyValueType::Int, KeyValueType::Int64, KeyValueType::Double, KeyValueType::Float>();
-}
 
 VariantArray takeValues(Literal& literal) {
 	VariantArray values;
@@ -39,22 +32,6 @@ VariantArray takeValues(Literal& literal) {
 	return values;
 }
 VariantArray&& takeValues(Values& values) noexcept { return std::move(values.values); }
-
-std::string literalText(const Literal& literal) {
-	return literal.expression ? literal.expression->Dump() : literal.value.As<std::string>();
-}
-std::string valuesText(const Values& values) {
-	WrSerializer ser;
-	ser << '(';
-	for (const auto& value : values.values) {
-		if (&value != &values.values[0]) {
-			ser << ", ";
-		}
-		value.Dump(ser, CheckIsStringPrintable::No);
-	}
-	ser << ')';
-	return std::string{ser.Slice()};
-}
 
 expressions::ArithmeticExpression takeExpression(Function& function) {
 	if (function.expression) {
@@ -73,13 +50,7 @@ public:
 	void operator()(Field& l, concepts::OneOf<Literal, Values> auto& r) {
 		q_.AddCondition<QueryEntry>(op_, std::move(l.name), cond_, takeValues(r));
 	}
-	void operator()(Field& l, Function& r) {
-		if (isFlatArrayLen(r.function)) {
-			q_.AddCondition<QueryArithmeticEntry>(op_, std::move(l.name), cond_, takeExpression(r));
-		} else {
-			q_.AddConditionFunction(op_, std::move(l.name), cond_, std::move(r.function));
-		}
-	}
+	void operator()(Field& l, Function& r) { q_.AddConditionFunction(op_, std::move(l.name), cond_, std::move(r.function)); }
 	void operator()(Field& l, Expression& r) {
 		q_.AddCondition<QueryArithmeticEntry>(op_, std::move(l.name), cond_, std::move(r.expression));
 	}
@@ -95,36 +66,10 @@ public:
 			q_.AddCondition<QueryArithmeticEntry>(op_, std::move(values), cond_, std::move(r.name));
 		}
 	}
-	void operator()(Literal& l, Literal& r) {
-		if (!isNumeric(l) || !isNumeric(r)) [[unlikely]] {
-			throwFieldExpected(OperandError::Site::Right, literalText(r));
-		}
+	void operator()(concepts::OneOf<Literal, Values> auto& l, concepts::OneOf<Literal, Values> auto& r) {
 		addValuesComparison(takeValues(l), takeValues(r));
 	}
-	void operator()(Literal& l, Values& r) {
-		if (!isNumeric(l)) [[unlikely]] {
-			throwFieldExpected(OperandError::Site::Right, valuesText(r));
-		}
-		addValuesComparison(takeValues(l), takeValues(r));
-	}
-	void operator()(Values& l, Literal& r) {
-		if (!isNumeric(r)) [[unlikely]] {
-			throwFieldExpected(OperandError::Site::Right, literalText(r));
-		}
-		addValuesComparison(takeValues(l), takeValues(r));
-	}
-	void operator()(Values& l, Values& r) { addValuesComparison(takeValues(l), takeValues(r)); }
-	void operator()(concepts::OneOf<Literal, Values> auto& l, Function& r) {
-		auto values = takeValues(l);
-		const auto inverted = TryInvertCondition(cond_);
-		if (inverted && isFlatArrayLen(r.function)) {
-			verifyFlatArrayLenCondition();
-			VerifyQueryEntryValues(cond_, values);
-			q_.AddConditionFunction(op_, std::move(r.function), *inverted, std::move(values));
-		} else {
-			addLeftValues(std::move(values), takeExpression(r));
-		}
-	}
+	void operator()(concepts::OneOf<Literal, Values> auto& l, Function& r) { addLeftValues(takeValues(l), takeExpression(r)); }
 	void operator()(concepts::OneOf<Literal, Values> auto& l, Expression& r) { addLeftValues(takeValues(l), std::move(r.expression)); }
 	void operator()(concepts::OneOf<Literal, Values> auto& l, SubQuery& r) {
 		auto values = takeValues(l);
@@ -183,15 +128,7 @@ public:
 	void operator()(SubQuery& l, concepts::OneOf<Literal, Values> auto& r) {
 		q_.AddConditionSubQuery(op_, std::move(*l.query), cond_, takeValues(r));
 	}
-	void operator()(SubQuery& l, Function& r) {
-		if (!isFlatArrayLen(r.function)) {
-			q_.AddConditionSubQueryFunction(op_, std::move(*l.query), cond_, std::move(r.function));
-		} else if (const auto inverted = TryInvertCondition(cond_)) {
-			q_.AddConditionFunctionSubQuery(op_, std::move(r.function), *inverted, std::move(*l.query));
-		} else {
-			addSubQueryArithmetic(l, takeExpression(r));
-		}
-	}
+	void operator()(SubQuery& l, Function& r) { q_.AddConditionSubQueryFunction(op_, std::move(*l.query), cond_, std::move(r.function)); }
 	void operator()(SubQuery& l, Expression& r) { addSubQueryArithmetic(l, std::move(r.expression)); }
 	[[noreturn]] void operator()(SubQuery&, SubQuery&) { throw Error(errParams, "Comparison of two subqueries is not supported"); }
 
@@ -199,13 +136,6 @@ private:
 	void checkLeftValuesNotEmpty(const VariantArray& values) const {
 		if (values.empty()) [[unlikely]] {
 			throw Error(errParams, "Condition {} requires at least one value on the left side", CondTypeToStrShort(cond_));
-		}
-	}
-	void verifyFlatArrayLenCondition() const {
-		try {
-			functions::FlatArrayLen::VerifyCondition(cond_);
-		} catch (Error& err) {
-			throw OperandError(OperandError::Site::Condition, std::move(err));
 		}
 	}
 	void addValuesComparison(VariantArray&& left, VariantArray&& right) {
@@ -219,9 +149,6 @@ private:
 			checkLeftValuesNotEmpty(values);
 			q_.AddCondition<QueryArithmeticEntry>(op_, std::move(values), cond_, std::move(expression));
 		}
-	}
-	[[noreturn]] static void throwFieldExpected(OperandError::Site site, std::string_view found) {
-		throw OperandError(site, Error(errParams, "Expected field or index name, but found '{}' in query", found));
 	}
 	void addArithmeticSubQuery(expressions::ArithmeticExpression&& expression, SubQuery& subQuery) {
 		SubQueryArithmeticEntry::VerifyCondition(cond_, SubQueryArithmeticEntry::Right);
@@ -243,9 +170,15 @@ void classifyExpression(Operand& operand) {
 	}
 }
 
+void flatArrayLenAsExpression(Operand& operand) {
+	if (auto* function = std::get_if<Function>(&operand); function && std::holds_alternative<functions::FlatArrayLen>(function->function)) {
+		operand = Expression{takeExpression(*function)};
+	}
+}
+
 void verifyRangeBounds(const Operand& left, const Operand& right) {
 	if (std::holds_alternative<Literal>(right) || std::holds_alternative<Values>(right) || std::holds_alternative<SubQuery>(right) ||
-		(std::holds_alternative<Field>(left) && std::holds_alternative<Field>(right))) {
+		std::holds_alternative<Field>(right)) {
 		return;
 	}
 	const auto [leftSide, rightSide] = std::visit(
@@ -253,16 +186,15 @@ void verifyRangeBounds(const Operand& left, const Operand& right) {
 			if constexpr (std::is_same_v<T, Field>) {
 				return {"a field", "two values, a subquery or a field"};
 			} else if constexpr (std::is_same_v<T, SubQuery>) {
-				return {"a subquery", "two values"};
+				return {"a subquery", "two values or a field"};
 			} else if constexpr (concepts::OneOf<T, Function, Expression>) {
-				return {"an expression", "two values or a subquery"};
+				return {"an expression", "two values, a subquery or a field"};
 			} else {
-				return {"a value", "two values or a subquery"};
+				return {"a value", "two values, a subquery or a field"};
 			}
 		},
 		left);
-	throw OperandError(OperandError::Site::Condition,
-					   Error(errParams, "Condition {} with {} on the left side requires {} on the right side",
+	throw OperandError(Error(errParams, "Condition {} with {} on the left side requires {} on the right side",
 							 CondTypeToStrShort(CondRange), leftSide, rightSide));
 }
 
@@ -270,6 +202,8 @@ void verifyRangeBounds(const Operand& left, const Operand& right) {
 }  // namespace comparison
 
 void Query::addComparison(OpType op, comparison::Operand&& left, CondType cond, comparison::Operand&& right) {
+	comparison::flatArrayLenAsExpression(left);
+	comparison::flatArrayLenAsExpression(right);
 	if (std::holds_alternative<comparison::SubQuery>(left) || std::holds_alternative<comparison::SubQuery>(right)) {
 		comparison::classifyExpression(left);
 		comparison::classifyExpression(right);

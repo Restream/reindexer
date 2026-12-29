@@ -25,6 +25,14 @@ void checkNonIndexedValueType(CondType condType, const Variant& v) {
 	}
 }
 
+RelaxedAllSet makeAllSet(const VariantArray& values) {
+	for (const Variant& v : values) {
+		assertrx_dbg(!v.IsNullValue());
+		checkNonIndexedValueType(CondAllSet, v);
+	}
+	return RelaxedAllSet{values};
+}
+
 }  // namespace
 
 template <CondType Cond>
@@ -58,12 +66,7 @@ ComparatorNotIndexedImpl<CondDWithin, false>::ComparatorNotIndexedImpl(const Var
 reindexer::comparators::ComparatorNotIndexedImpl<CondAllSet, false>::ComparatorNotIndexedImpl(const VariantArray& values,
 																							  const PayloadType& payloadType,
 																							  const TagsPath& fieldPath)
-	: payloadType_{payloadType}, fieldPath_{fieldPath}, values_{values} {
-	for (const Variant& v : values) {
-		assertrx_dbg(!v.IsNullValue());
-		checkNonIndexedValueType(CondAllSet, v);
-	}
-}
+	: payloadType_{payloadType}, fieldPath_{fieldPath}, values_{makeAllSet(values)} {}
 
 template <CondType Cond>
 std::string ComparatorNotIndexedImplBase<Cond>::ConditionStr() const {

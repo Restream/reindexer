@@ -48,6 +48,15 @@ public:
 	void RegisterStorageStatus(const std::string& db, const std::string& ns, bool isOK) {
 		setMetricValue(storageStatus_, isOK ? 1.0 : 0.0, prometheus::kNoEpoch, db, ns);
 	}
+	void RegisterStorageBatches(const std::string& db, const std::string& ns, size_t bytes, size_t updates) {
+		setMetricValue(storageAsyncBatchesBytes_, bytes, currentEpoch_, db, ns);
+		setMetricValue(storageAsyncUpdatesCount_, updates, currentEpoch_, db, ns);
+	}
+	void RegisterStorageFlushes(const std::string& db, const std::string& ns, uint64_t count, uint64_t latencyUs, uint64_t updates) {
+		setMetricValue(storageFlushLastSecOps_, count, currentEpoch_, db, ns);
+		setMetricValue(storageFlushLastSecAvgLatencyUs_, latencyUs, currentEpoch_, db, ns);
+		setMetricValue(storageFlushedUpdatesLastSecCount_, updates, currentEpoch_, db, ns);
+	}
 	void RegisterEmbedderLastSecQps(const std::string& db, const std::string& ns, const std::string& index, std::string_view type,
 									size_t param) {
 		setMetricEmbedder(embedderLastSecQps_, param, currentEpoch_, db, ns, index, type);
@@ -107,6 +116,11 @@ private:
 	PFamily<PGauge>* inputTraffic_{nullptr};
 	PFamily<PGauge>* outputTraffic_{nullptr};
 	PFamily<PGauge>* storageStatus_{nullptr};
+	PFamily<PGauge>* storageAsyncBatchesBytes_{nullptr};
+	PFamily<PGauge>* storageAsyncUpdatesCount_{nullptr};
+	PFamily<PGauge>* storageFlushLastSecOps_{nullptr};
+	PFamily<PGauge>* storageFlushLastSecAvgLatencyUs_{nullptr};
+	PFamily<PGauge>* storageFlushedUpdatesLastSecCount_{nullptr};
 	PFamily<PGauge>* itemsCount_{nullptr};
 	PFamily<PGauge>* rxInfo_{nullptr};
 

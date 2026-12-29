@@ -1,6 +1,7 @@
 #pragma once
 
-#include "core/definitions/namespacedef.h"
+#include <cstdint>
+#include "tools/lsn.h"
 
 namespace reindexer {
 

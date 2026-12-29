@@ -40,6 +40,7 @@ enum [[nodiscard]] HttpStatusCode {
 	StatusMethodNotAllowed = 405,
 	StatusNotAcceptable = 406,
 	StatusRequestTimeout = 408,
+	StatusConflict = 409,
 	StatusLengthRequired = 411,
 	StatusRequestEntityTooLarge = 413,
 	StatusTooManyRequests = 429,

@@ -132,6 +132,7 @@ public:
 	RX_ALWAYS_INLINE void SetUnsorted() noexcept { isUnsorted_ = true; }
 
 	StreamingKnnIndexIterator* TryGetKnnStreamingIterator() const noexcept;
+	size_t ApproximateHeapSize() const noexcept;
 
 	/// Current rowId
 	RX_ALWAYS_INLINE IdType Val() const noexcept { return lastVal_; }

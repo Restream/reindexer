@@ -1,7 +1,9 @@
+// NOLINTNEXTLINE(misc-include-cleaner)
 #include <sstream>
 
 #include "exp.h"
 #include "regex_yaml.h"
+// NOLINTNEXTLINE(misc-include-cleaner)
 #include "regeximpl.h"
 #include "scanner.h"
 #include "scanscalar.h"

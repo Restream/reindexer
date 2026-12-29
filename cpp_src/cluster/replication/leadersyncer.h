@@ -3,7 +3,6 @@
 #include <deque>
 #include "client/cororeindexer.h"
 #include "cluster/stats/relicationstatscollector.h"
-#include "core/namespace/namespacestat.h"
 #include "estl/elist.h"
 #include "estl/mutex.h"
 #include "net/ev/ev.h"
@@ -118,6 +117,7 @@ public:
 		int serverId;
 		bool enableCompression;
 		std::chrono::milliseconds netTimeout;
+		uint64_t epoch;
 	};
 
 	LeaderSyncThread(const Config& cfg, LeaderSyncQueue& syncQueue, SharedSyncState& sharedSyncState, ReindexerImpl& thisNode,
@@ -128,14 +128,15 @@ public:
 			terminateAsync_.send();
 		}
 	}
-	bool IsTerminated() const noexcept { return terminate_; }
-	void Join() { thread_.join(); }
+	void Join() noexcept { thread_.join(); }
 	const Error& LastError() const noexcept { return lastError_; }
 
 private:
 	void sync();
 	void syncNamespaceImpl(bool forced, const LeaderSyncQueue::Entry& syncEntry, std::string& tmpNsName);
 	void actualizeShardingConfig();
+	bool isCanceled() const noexcept { return terminate_ || sharedSyncState_.LeadershipEpoch() != cfg_.epoch; }
+	void checkCancellation() const;
 	static constexpr std::string_view logModuleName() noexcept { return std::string_view("leadersyncer_t"); }
 
 	const Config& cfg_;
@@ -145,10 +146,10 @@ private:
 	SharedSyncState& sharedSyncState_;
 	ReindexerImpl& thisNode_;
 	ReplicationStatsCollector statsCollector_;
-	client::CoroReindexer client_;
-	std::thread thread_;
-	net::ev::async terminateAsync_;
 	net::ev::dynamic_loop loop_;
+	client::CoroReindexer client_;
+	net::ev::async terminateAsync_;
+	std::thread thread_;
 	const Logger& log_;
 	std::once_flag& actShardingCfg_;
 };
@@ -164,18 +165,23 @@ public:
 		size_t maxSyncsPerNode;
 		bool enableCompression;
 		std::chrono::milliseconds netTimeout;
+		uint64_t epoch;
 	};
 
 	LeaderSyncer(const Config& cfg, const Logger& l) noexcept : syncQueue_(cfg.maxSyncsPerNode), cfg_(cfg), log_(l) {}
 
 	void Terminate() noexcept {
 		lock_guard lck(mtx_);
+		if (cancelRequested_) {
+			return;
+		}
+		cancelRequested_ = true;
 		for (auto& th : threads_) {
 			th.Terminate();
 		}
 	}
 	Error Sync(elist<LeaderSyncQueue::Entry>&& entries, SharedSyncState& sharedSyncState, ReindexerImpl& thisNode,
-			   ReplicationStatsCollector statsCollector);
+			   ReplicationStatsCollector statsCollector) noexcept;
 
 private:
 	static constexpr std::string_view logModuleName() noexcept { return std::string_view("leadersyncer"); }
@@ -183,6 +189,7 @@ private:
 	LeaderSyncQueue syncQueue_;
 	const Config cfg_;
 	mutex mtx_;
+	bool cancelRequested_ RX_GUARDED_BY(mtx_) = false;
 	std::deque<LeaderSyncThread> threads_;
 	const Logger& log_;
 };

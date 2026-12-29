@@ -38,7 +38,6 @@ struct [[nodiscard]] InitShardingConfig {
 	std::vector<Namespace> additionalNss;
 	std::vector<std::string> clusterNamespaces;
 	std::chrono::seconds awaitTimeout = std::chrono::seconds(30);
-	fast_hash_map<int, std::string>* insertedItemsById = nullptr;
 	int nodeIdInThread = -1;  // Allows to run one of the nodes in thread, instead fo process
 	uint8_t strlen = 0;		  // Strings len in items, which will be created during Fill()
 	// if it is necessary to explicitly set specific cluster nodes in shards

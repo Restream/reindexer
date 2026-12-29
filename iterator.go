@@ -156,6 +156,7 @@ func newIterator(
 	it.ptr = 0
 	it.err = nil
 	it.userCtx = userCtx
+	it.resetCurrent()
 	it.allowUnsafe = false
 	it.queryFormatVersion = db.binding.QueryFormatVersion()
 	if q != nil {
@@ -163,17 +164,6 @@ func newIterator(
 		it.joinsTable = q.joinsTable
 	} else {
 		it.joinsTable = NewQueryJoinsTable(nil, nil)
-	}
-	if joinedTotal := it.joinsTable.GetJoinQueriesTotal(); joinedTotal > 0 {
-		if cap(it.current.joined) < joinedTotal {
-			it.current.joined = make([][]any, joinedTotal)
-		} else {
-			clear(it.current.joined)
-			it.current.joined = it.current.joined[:joinedTotal]
-		}
-	} else {
-		clear(it.current.joined)
-		it.current.joined = it.current.joined[:0]
 	}
 	it.setBuffer(result, true)
 
@@ -198,6 +188,11 @@ func newJSONIterator(ctx context.Context, q *Query, json []byte, jsonOffsets []i
 	return ji
 }
 
+type joinedObjectContext struct {
+	nsid   int
+	offset int
+}
+
 // Iterator presents query results
 type Iterator struct {
 	db                 *reindexerImpl
@@ -214,9 +209,11 @@ type Iterator struct {
 	resPtr             int
 	ptr                int
 	current            struct {
-		obj    interface{}
-		joined [][]any
-		rank   float32
+		obj           any
+		joined        [][]any
+		rank          float32
+		nsid          int
+		joinedParents map[any]joinedObjectContext
 	}
 	err     error
 	userCtx context.Context
@@ -242,6 +239,7 @@ func (it *Iterator) setBuffer(result bindings.RawBuffer, cleanup bool) {
 // Returns bool, that indicates the availability of the next elements.
 // Decode result to given struct
 func (it *Iterator) NextObj(obj any) (hasNext bool) {
+	it.resetCurrent()
 	if it.ptr >= it.rawQueryParams.qcount || it.err != nil {
 		return
 	}
@@ -251,7 +249,6 @@ func (it *Iterator) NextObj(obj any) (hasNext bool) {
 			return
 		}
 	}
-	clear(it.current.joined)
 	it.current.obj, it.current.rank, it.err = it.readItem(obj)
 	if it.err != nil {
 		return
@@ -274,6 +271,7 @@ func (it *Iterator) readItem(toObj interface{}) (item interface{}, rank float32,
 
 func (it *Iterator) readItemV1(toObj interface{}) (item interface{}, rank float32, err error) {
 	itemParams := it.ser.readRawItemParams(it.rawQueryParams.shardId)
+	it.current.nsid = itemParams.nsid
 	if (it.rawQueryParams.flags & bindings.ResultsWithRank) != 0 {
 		rank = itemParams.rank
 	}
@@ -287,6 +285,8 @@ func (it *Iterator) readItemV1(toObj interface{}) (item interface{}, rank float3
 	if err != nil {
 		return nil, 0, err
 	}
+
+	it.reserveJoinedResults(itemParams.nsid)
 
 	if hasJoinedFields {
 		joinedFields := int(it.ser.GetVarUInt())
@@ -308,7 +308,7 @@ func (it *Iterator) readItemV1(toObj interface{}) (item interface{}, rank float3
 			}
 
 			it.current.joined[joinedField] = joinedItems
-			it.err = it.join(joinedField, joinedNsId, itemParams.nsid, item)
+			it.err = it.join(joinedField, joinedNsId, itemParams.nsid, item, joinedItems)
 			if it.err != nil {
 				return nil, 0, it.err
 			}
@@ -334,27 +334,41 @@ func (it *Iterator) readItemImpl(toObj interface{}) (item interface{}, rank floa
 		return nil, 0, err
 	}
 
+	joinedOffset := it.reserveJoinedResults(itemParams.nsid)
+	if joinedOffset == 0 {
+		it.current.nsid = itemParams.nsid
+	}
+
 	if hasJoinedFields {
 		joinedFields := int(it.ser.GetVarUInt())
 		for joinedField := 0; joinedField < joinedFields; joinedField++ {
 			itemsCount := int(it.ser.GetVarUInt())
 			if itemsCount == 0 {
-				it.current.joined[joinedField] = nil
 				continue
 			}
 
 			joinedNsId := it.joinsTable.GetJoinedNsId(itemParams.nsid, joinedField)
-			joinedItems := make([]interface{}, itemsCount)
-
-			for i := 0; i < itemsCount; i++ {
+			joinedItems := make([]any, itemsCount)
+			for i := range joinedItems {
+				offset := len(it.current.joined)
 				joinedItems[i], _, err = it.readItemImpl(nil)
 				if err != nil {
 					return nil, 0, err
 				}
+				if len(it.current.joined) > offset {
+					key := joinedItems[i]
+					if reflect.ValueOf(key).Kind() != reflect.Ptr {
+						key = &joinedItems[i]
+					}
+					if it.current.joinedParents == nil {
+						it.current.joinedParents = make(map[any]joinedObjectContext)
+					}
+					it.current.joinedParents[key] = joinedObjectContext{nsid: joinedNsId, offset: offset}
+				}
 			}
 
-			it.current.joined[joinedField] = joinedItems
-			it.err = it.join(joinedField, joinedNsId, itemParams.nsid, item)
+			it.current.joined[joinedOffset+joinedField] = joinedItems
+			it.err = it.join(joinedField, joinedNsId, itemParams.nsid, item, joinedItems)
 			if it.err != nil {
 				return nil, 0, it.err
 			}
@@ -380,11 +394,10 @@ func (it *Iterator) readItemParams(nsid int, toObj interface{}) (interface{}, fl
 	return item, rank, err
 }
 
-func (it *Iterator) join(joinedField, joinedNsId, parentNsID int, item interface{}) error {
+func (it *Iterator) join(joinedField, joinedNsId, parentNsID int, item interface{}, subitems []any) error {
 	field := it.joinsTable.GetField(parentNsID, joinedField)
 	handler := it.joinsTable.GetHandler(parentNsID, joinedField)
 
-	subitems := it.current.joined[joinedField]
 	if handler != nil {
 		if !handler(field, item, subitems) {
 			return nil
@@ -520,7 +533,7 @@ func (it *Iterator) Rank() float32 {
 
 // JoinedObjects returns joined items slice for root-level join query only.
 func (it *Iterator) JoinedObjects(field string) (objects []any, err error) {
-	if it.resPtr == 0 {
+	if it.current.obj == nil {
 		return nil, errIteratorNotReady
 	}
 	idx := it.findJoinFieldIndex(field)
@@ -528,6 +541,44 @@ func (it *Iterator) JoinedObjects(field string) (objects []any, err error) {
 		return nil, errJoinUnexpectedField
 	}
 	return it.current.joined[idx], nil
+}
+
+// JoinedObjectsFor returns joined items for the given parent and field.
+// Pass a parent pointer, or &items[i] from the joined slice for a value parent.
+func (it *Iterator) JoinedObjectsFor(parent any, field string) ([]any, error) {
+	if it.current.obj == nil {
+		return nil, errIteratorNotReady
+	}
+	if parent == nil || reflect.TypeOf(parent).Kind() != reflect.Ptr {
+		return nil, ErrJoinUnexpectedParent
+	}
+	if parent == it.current.obj {
+		return it.JoinedObjects(field)
+	}
+	ctx, ok := it.current.joinedParents[parent]
+	if !ok {
+		return nil, ErrJoinUnexpectedParent
+	}
+	fieldIndex := it.joinsTable.FindFieldIndex(ctx.nsid, field)
+	if fieldIndex < 0 {
+		return nil, errJoinUnexpectedField
+	}
+	return it.current.joined[ctx.offset+fieldIndex], nil
+}
+
+func (it *Iterator) reserveJoinedResults(nsid int) int {
+	offset := len(it.current.joined)
+	if nsid < len(it.joinsTable.fields) {
+		it.current.joined = append(it.current.joined, make([][]any, len(it.joinsTable.fields[nsid]))...)
+	}
+	return offset
+}
+
+func (it *Iterator) resetCurrent() {
+	it.current.obj = nil
+	clear(it.current.joined)
+	it.current.joined = it.current.joined[:0]
+	clear(it.current.joinedParents)
 }
 
 // Count returns count if query results
@@ -648,6 +699,7 @@ func (it *Iterator) Error() error {
 
 // Close closes the iterator and freed CGO resources
 func (it *Iterator) Close() {
+	it.resetCurrent()
 	if it.result != nil {
 		it.rawQueryParams.aggResults = nil
 		it.rawQueryParams.explainResults = nil
@@ -677,7 +729,7 @@ func (it *Iterator) findJoinFieldIndex(field string) (index int) {
 	if it.joinsTable == nil {
 		return -1
 	}
-	return it.joinsTable.FindFieldIndex(0, field)
+	return it.joinsTable.FindFieldIndex(it.current.nsid, field)
 }
 
 // JSONIterator its iterator, but results presents as json documents

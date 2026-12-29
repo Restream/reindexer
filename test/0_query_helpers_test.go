@@ -2122,12 +2122,14 @@ func checkConditionBetweenFields(t *testing.T, entry *queryBetweenFieldsTestEntr
 		}
 		return true
 	case reindexer.RANGE:
-		require.GreaterOrEqual(t, len(secondVals), 2)
+		if len(secondVals) != 2 {
+			return false
+		}
 		for _, v := range firstVals {
 			if !compareTypes(v, secondVals[0]) || !compareTypes(v, secondVals[1]) {
 				continue
 			}
-			if compareValues(t, v, secondVals[0]) <= 0 && compareValues(t, v, secondVals[1]) >= 0 {
+			if compareValues(t, v, secondVals[0]) >= 0 && compareValues(t, v, secondVals[1]) <= 0 {
 				return true
 			}
 		}

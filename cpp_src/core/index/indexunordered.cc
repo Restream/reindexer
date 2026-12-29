@@ -1,4 +1,5 @@
 #include "indexunordered.h"
+#include <tuple>
 #include "core/dbconfig.h"
 #include "core/definitions/indexdef.h"
 #include "core/formatters/id_type_fmt.h"
@@ -223,6 +224,7 @@ Variant IndexUnordered<T>::Upsert(const Variant& key, IdType id, bool& clearCach
 			refreshCompositeKeyImpl(key, keyIt);
 			delMemStat(keyIt);
 		}
+		const auto memStatGuard = MakeScopeGuard([this, &keyIt]() noexcept { addMemStat(keyIt); });
 
 		if (keyIt->second.Unsorted().Add(id, this->sortedIdxCount_)) {
 			cache_.ResetImpl();
@@ -230,8 +232,6 @@ Variant IndexUnordered<T>::Upsert(const Variant& key, IdType id, bool& clearCach
 			this->isBuilt_ = false;
 		}
 		this->tracker_.markUpdated(this->idx_map, keyIt);
-
-		addMemStat(keyIt);
 
 		if constexpr (std::is_same_v<StoreIndexKeyType<T>, key_string>) {
 			return (IndexStore<StoreIndexKeyType<T>>::shouldHoldOriginalValueInStrMap() && static_cast<ref_type>(key) != keyIt->first)
@@ -357,8 +357,8 @@ bool IndexUnordered<T>::tryIdsetCache(const VariantArray& keys, CondType conditi
 				// Do not use generic sort, when expecting duplicates in the id sets
 				const bool useGenericSort =
 					res.deferedExplicitSort && !(this->opts_.IsArray() && (condition == CondEq || condition == CondSet));
-				cache_.Put(ckey,
-						   res.MergeIdsets(SelectKeyResult::MergeOptions{.genericSort = useGenericSort, .shrinkResult = true}, idsCount));
+				std::ignore = cache_.Put(
+					ckey, res.MergeIdsets(SelectKeyResult::MergeOptions{.genericSort = useGenericSort, .shrinkResult = true}, idsCount));
 			}
 		} else {
 			res.emplace_back(std::move(cached.val.ids));
@@ -531,11 +531,10 @@ WasCanceled IndexUnordered<T>::Commit(const index::ICancelable& cancelable) {
 	logFmt(LogTrace, "IndexUnordered::Commit ({}) {} uniq keys, {} empty, {}", this->name_, this->idx_map.size(),
 		   this->empty_ids_.Unsorted().Size(), tracker_.isCompleteUpdated() ? "complete" : "partial");
 
+	int64_t plainDelta = 0;
+	const auto flushGuard = MakeScopeGuard([this, &plainDelta] { idsetPlainSizeBytes_.fetch_add(plainDelta, std::memory_order_relaxed); });
 	if (tracker_.isCompleteUpdated()) {
 		size_t handledCounter = 0;
-		int64_t plainDelta = 0;
-		const auto flushGuard =
-			MakeScopeGuard([this, &plainDelta] { idsetPlainSizeBytes_.fetch_add(plainDelta, std::memory_order_relaxed); });
 		for (auto& keyIt : this->idx_map) {
 			if (handledCounter >= index::kCancelCheckFrequency) {
 				RX_RETURN_IF_CANCELED(cancelable);
@@ -550,7 +549,7 @@ WasCanceled IndexUnordered<T>::Commit(const index::ICancelable& cancelable) {
 			handledCounter += keyIt.second.Unsorted().Size();
 		}
 	} else {
-		idsetPlainSizeBytes_.fetch_add(tracker_.commitUpdated(idx_map, this->sortedIdxCount_), std::memory_order_relaxed);
+		tracker_.commitUpdated(idx_map, this->sortedIdxCount_, plainDelta);
 	}
 	tracker_.clear();
 	return WasCanceled_False;

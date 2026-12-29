@@ -3,6 +3,7 @@
 #include <deque>
 #include <memory>
 #include <optional>
+#include <utility>
 #include <vector>
 #include "ann_storage_cache_helper.h"
 #include "asyncstorage.h"
@@ -11,6 +12,7 @@
 #include "core/dbconfig.h"
 #include "core/definitions/namespacedef.h"
 #include "core/item.h"
+#include "core/itemeditor.h"
 #include "core/nsselecter/joins/cache.h"
 #include "core/payload/payloadiface.h"
 #include "core/perfstatcounter.h"
@@ -22,7 +24,6 @@
 #include "core/storage/storagetype.h"
 #include "core/transaction/localtransaction.h"
 #include "estl/contexted_locks.h"
-#include "estl/fast_hash_map.h"
 #include "estl/shared_mutex.h"
 #include "estl/syncpool.h"
 #include "events/observer.h"
@@ -48,7 +49,6 @@ class Index;
 class IndexingVerdicts;
 class EmbeddersCache;
 class DBConfigProvider;
-class QueryPreprocessor;
 class FloatVectorIndex;
 class TransactionContext;
 class LocalQueryResults;
@@ -78,7 +78,8 @@ class PKMigrationService;
 
 namespace functions {
 class PrecomputedValues;
-}
+class Serial;
+}  // namespace functions
 
 namespace ns_indexes {
 class TransactionDDL;
@@ -158,18 +159,14 @@ class [[nodiscard]] NamespaceImpl final
 	friend class NsSelecter;
 	friend class joins::ItemsProcessor;
 	friend class WALSelecter;
-	friend class QueryPreprocessor;
 	friend class SelectIteratorContainer;
 	friend class ns_item_modify::ItemModifier;
 	friend class Namespace;
 	friend class reindexer_tests::NamespaceStorageTestAccess;
 	friend class ReindexerImpl;
 	friend class RxSelector;
-	friend class LocalQueryResults;
 	friend class SnapshotHandler;
-	friend class QueryResults;
 	friend class ItemsLoader;
-	friend class IndexInserters;
 	friend class TransactionContext;
 	friend class TransactionConcurrentInserter;
 	friend class ann_storage_cache::Writer;
@@ -177,12 +174,9 @@ class [[nodiscard]] NamespaceImpl final
 	friend struct ExprField;
 	friend class ExpressionEvaluator;
 	friend class BuiltinFunction;
-	friend class FloatVectorsGetter;
 	friend class functions::Serial;
 	friend class migrations::PKMigrationService;
 	friend class ns_indexes::TransactionDDL;
-
-	using IndexesStorage = ns_indexes::IndexesStorage;
 
 	class [[nodiscard]] Items final : public std::vector<PayloadValue> {
 		using Base = std::vector<PayloadValue>;
@@ -240,43 +234,17 @@ public:
 			assertrx_dbg(ctx.GetOriginLSN().isEmpty() || ctx.IsCancelable());
 
 			WLockT lck(mtx_, ctx, true);
-			checkInvalidation();
-			if (ctx.IsClusterTargetReplication()) {
-				const std::string_view baseName = demangleTmpNamespaceName(owner_.name_);
-				if (!syncer_.IsClusterNamespace(baseName)) [[unlikely]] {
-					cluster::throwNotInSecondaryRaftConfig(baseName);
-				}
-			}
-			const bool requireSync = !ctx.NoWaitSync() && ctx.GetOriginLSN().isEmpty() && !owner_.isSystem();
+			if (checkWriteAdmission(ctx, skipClusterStatusCheck)) {
+				do {
+					// This is required in case of rename during sync wait
+					auto name = owner_.name_;
 
-			// TODO: #2730 Think about replication tokens for RAFT-clusters.
-			// Replication tokens restrict async replication. Cluster replicas accept the RAFT leader's requests only
-			if (!ctx.GetOriginLSN().isEmpty() && !owner_.repl_.token.empty() && !owner_.isTemporary() &&
-				owner_.repl_.clusterStatus.role != ClusterOperationStatus::Role::ClusterReplica &&
-				owner_.repl_.token != ctx.LeaderReplicationToken()) {
-				throw Error(errReplParams,
-							"Different replication tokens on leader and follower for namespace '{}'. Expected '{}', but got '{}'",
-							owner_.name_, owner_.repl_.token, ctx.LeaderReplicationToken());
-			}
-
-			bool synchronized = owner_.repl_.clusterStatus.IsReplica() || !requireSync || isInitialSyncDone();
-			while (!synchronized) {
-				// This is required in case of rename during sync wait
-				auto name = owner_.name_;
-
-				lck.unlock();
-				syncer_.AwaitInitialSync(name, ctx);
-				lck.lock();
-				checkInvalidation();
-				synchronized = isInitialSyncDone();
-			}
-			if (ctx.IsClusterTargetReplication() && !syncer_.IsInitialSyncDone()) [[unlikely]] {
-				throw Error(errWrongReplicationData,
-							"Can't modify ns '{}' from the primary cluster: node is not a synchronized RAFT leader", owner_.name_);
-			}
-
-			if (!skipClusterStatusCheck) {
-				owner_.checkClusterStatus(ctx);	 // throw exception if false
+					lck.unlock();
+					syncer_.AwaitInitialSync(name, ctx);
+					lck.lock();
+					checkInvalidation();
+				} while (!isInitialSyncDone());
+				checkWriteAdmissionAfterSync(ctx, skipClusterStatusCheck);
 			}
 
 			return lck;
@@ -305,8 +273,46 @@ public:
 		}
 
 	private:
-		// Namespaces created by the primary cluster's force sync (tmp namespace + rename) have no per-namespace sync mark
-		bool isInitialSyncDone() const { return syncer_.IsInitialSyncDone(owner_.name_) || syncer_.IsInitialSyncDone(); }
+		friend class NamespaceImpl;
+
+		// Returns true when the caller must AwaitInitialSync before admission can complete.
+		bool checkWriteAdmission(const RdxContext& ctx, bool skipClusterStatusCheck) const {
+			checkInvalidation();
+			if (ctx.IsClusterTargetReplication()) {
+				const std::string_view baseName = demangleTmpNamespaceName(owner_.name_);
+				if (!syncer_.IsClusterNamespace(baseName)) [[unlikely]] {
+					cluster::throwNotInSecondaryRaftConfig(baseName);
+				}
+			}
+			const bool requireSync = !ctx.NoWaitSync() && ctx.GetOriginLSN().isEmpty() && !owner_.isSystem();
+
+			// TODO: #2730 Think about replication tokens for RAFT-clusters.
+			// Replication tokens restrict async replication. Cluster replicas accept the RAFT leader's requests only
+			if (!ctx.GetOriginLSN().isEmpty() && !owner_.repl_.token.empty() && !owner_.isTemporary() &&
+				owner_.repl_.clusterStatus.role != ClusterOperationStatus::Role::ClusterReplica &&
+				owner_.repl_.token != ctx.LeaderReplicationToken()) {
+				throw Error(errReplParams,
+							"Different replication tokens on leader and follower for namespace '{}'. Expected '{}', but got '{}'",
+							owner_.name_, owner_.repl_.token, ctx.LeaderReplicationToken());
+			}
+
+			if (!(owner_.repl_.clusterStatus.IsReplica() || !requireSync || isInitialSyncDone())) {
+				return true;
+			}
+			checkWriteAdmissionAfterSync(ctx, skipClusterStatusCheck);
+			return false;
+		}
+		void checkWriteAdmissionAfterSync(const RdxContext& ctx, bool skipClusterStatusCheck) const {
+			if (ctx.IsClusterTargetReplication() && !syncer_.IsInitialSyncDone()) [[unlikely]] {
+				throw Error(errWrongReplicationData,
+							"Can't modify ns '{}' from the primary cluster: node is not a synchronized RAFT leader", owner_.name_);
+			}
+			if (!skipClusterStatusCheck) {
+				owner_.checkClusterStatus(ctx);	 // throw exception if false
+			}
+		}
+
+		bool isInitialSyncDone() const { return syncer_.IsInitialSyncDone(owner_.name_); }
 		void checkInvalidation() const {
 			using namespace std::string_view_literals;
 			switch (NamespaceImpl::InvalidationType(invalidation_.load(std::memory_order_acquire))) {
@@ -389,12 +395,16 @@ public:
 	std::string GetMeta(const std::string& key, const RdxContext& ctx);
 	void PutMeta(const std::string& key, std::string_view data, const RdxContext& ctx);
 	void DeleteMeta(const std::string& key, const RdxContext& ctx);
-	int64_t GetSerial(std::string_view fieldName, std::string_view alternativeFieldName, UpdatesContainer& replUpdates,
-					  const NsContext& ctx);
 
 	PayloadType GetPayloadType(const RdxContext& ctx) const;
 
 	void FillResult(LocalQueryResults& result, const IdSetPlain& ids) const;
+	/** The callback runs under the read lock. Its result must not borrow namespace metadata. */
+	template <typename F>
+	auto WithReadLockedMetadata(const RdxContext& ctx, F&& fn) const {
+		auto lock = rLock(ctx);
+		return std::forward<F>(fn)(metadataView());
+	}
 
 	ReplicationState GetReplState(const RdxContext&) const;
 	ReplicationStateV2 GetReplStateV2(const RdxContext&) const;
@@ -402,7 +412,7 @@ public:
 	void OnConfigUpdated(const DBConfigProvider& configProvider, const RdxContext& ctx);
 	std::shared_ptr<const Schema> GetSchemaPtr(const RdxContext& ctx) const;
 	void SetClusterOperationStatus(ClusterRoleStatus&& status, const RdxContext& ctx);
-	void SetIsPrimary(IsPrimary isPrimary, const RdxContext& ctx);
+	void SetIsPrimary(IsPrimary isPrimary, const RdxContext& ctx, int sourceServerId = -1);
 	void ResetClusterOperationStatus(int expectedLeaderId, const RdxContext& ctx);
 	void ApplySnapshotChunk(const SnapshotChunk& ch, bool isInitialLeaderSync, const RdxContext& ctx);
 	void GetSnapshot(Snapshot& snapshot, const SnapshotOpts& opts, const RdxContext& ctx);
@@ -499,21 +509,23 @@ private:
 	std::string getMeta(const std::string& key) const { return userMetadata_.Get(key); }
 	void putMeta(const std::string& key, std::string_view data, UpdatesContainer& pendedRepl, const NsContext& ctx);
 	void deleteMeta(const std::string& key, UpdatesContainer& pendedRepl, const NsContext& ctx);
+	int64_t getSerial(std::string_view fieldName, UpdatesContainer& replUpdates, const NsContext& ctx);
 
-	std::pair<IdType, bool> findByPK(ItemImpl* ritem, bool inTransaction, const RdxContext& ctx);
+	std::pair<IdType, bool> findByPK(const ConstPayload& payload, bool inTransaction, const RdxContext& ctx);
 
 	std::pair<Index*, int> getPkIdx() const noexcept;
-	RX_ALWAYS_INLINE SelectKeyResult getPkDocs(const ConstPayload& cpl, bool inTransaction, const RdxContext& ctx);
+	RX_ALWAYS_INLINE SelectKeyResult getPkDocs(Index& pkIndex, const VariantArray& keys, bool inTransaction, const RdxContext& ctx);
 	RX_ALWAYS_INLINE VariantArray getPkKeys(const ConstPayload& cpl, Index* pkIndex, int fieldNum);
 	[[noreturn]] void throwDuplicatePK(const ConstPayload& cpl, IdType itemId, IdType conflictingItemId);
 	[[noreturn]] void throwCannotModifyNsWithoutPK() const;
 
-	void setFieldsBasedOnPrecepts(ItemImpl* ritem, UpdatesContainer& replUpdates, const NsContext& ctx);
+	void setFieldsBasedOnPrecepts(Item& item, UpdatesContainer& replUpdates, const NsContext& ctx);
 
 	void putToJoinCache(joins::CacheRes& res, std::shared_ptr<const joins::PreSelect> preSelect) const;
 	void putToJoinCache(joins::CacheRes& res, joins::CacheVal&& val) const;
 	void getFromJoinCache(ConstQueryImpl, const JoinedQuery&, joins::CacheRes& out) const;
-	void getFromJoinCache(ConstQueryImpl, bool mayUsePreselectedValues, joins::CacheRes& out) const;
+	void getFromJoinCache(ConstQueryImpl, bool mayUsePreselectedValues, std::span<const joins::ItemsProcessor> nestedJoins,
+						  joins::CacheRes& out) const;
 	void getFromJoinCacheImpl(joins::CacheRes& out) const;
 	void getInsideFromJoinCache(joins::CacheRes& ctx) const;
 	int64_t lastUpdateTimeNano() const noexcept { return repl_.updatedUnixNano; }
@@ -537,6 +549,9 @@ private:
 	Locker::WLockT simpleWLock(const RdxContext& ctx) const { return locker_.SimpleWLock(ctx); }
 	Locker::WLockT dataWLock(const RdxContext& ctx, bool skipClusterStatusCheck = false) const {
 		return locker_.DataWLock(ctx, skipClusterStatusCheck);
+	}
+	bool checkWriteAdmission(const RdxContext& ctx, bool skipClusterStatusCheck) const {
+		return locker_.checkWriteAdmission(ctx, skipClusterStatusCheck);
 	}
 	bool isNotLocked(const RdxContext& ctx) const { return locker_.IsNotLocked(ctx); }
 	Locker::RLockT rLock(const RdxContext& ctx) const { return locker_.RLock(ctx); }
@@ -602,16 +617,15 @@ private:
 	NamespaceMetadataView metadataView() const& noexcept { return NamespaceMetadataView{indexRegistry_}; }
 	auto metadataView() const&& = delete;
 
-	const IndexesStorage& indexes() const& noexcept { return indexRegistry_.Indexes(); }
-	const ns_indexes::Registry::CompositesMap& indexesToComposites() const& noexcept { return indexRegistry_.Composites(); }
+	const ns_indexes::IndexesStorage& indexes() const& noexcept { return indexRegistry_.Indexes(); }
 	const PayloadType& payloadType() const& noexcept { return indexRegistry_.GetPayloadType(); }
 	const TagsMatcher& tagsMatcher() const& noexcept { return indexRegistry_.GetTagsMatcher(); }
 	auto indexes() const&& = delete;
-	auto indexesToComposites() const&& = delete;
 	auto payloadType() const&& = delete;
 	auto tagsMatcher() const&& = delete;
 
 	StringsHolderPtr strHolder() const noexcept { return strHolder_; }
+	void retainForResults(LocalQueryResults&);
 	size_t itemsCount() const noexcept { return items_.size() - free_.size(); }
 	const NamespaceConfigData& config() const noexcept { return config_; }
 
@@ -683,7 +697,9 @@ private:
 						   const FieldsSet* = nullptr) const;
 	h_vector<Variant, 1> getFloatVectorArray(IdType rowId, size_t arrSize, const FloatVectorIndex&, const PayloadType* = nullptr,
 											 const TagsMatcher* = nullptr, const FieldsSet* = nullptr) const;
-	FloatVectorsGetter floatVectorsGetterFn(IdType rowId, const FieldsSet* = nullptr) const noexcept;
+	FloatVectorsIndexesValues getIndexedVectorValues(IdType rowId) const;
+	FloatVectorsIndexesValues getIndexedVectorValues(IdType rowId, const PayloadType&, const PayloadValue&, const TagsMatcher&,
+													 const FieldsSet* oldPkFields = nullptr) const;
 
 	void quantize(std::string_view index, const RdxContext& ctx);
 	void reloadNonQuantizedIndex(int idx);

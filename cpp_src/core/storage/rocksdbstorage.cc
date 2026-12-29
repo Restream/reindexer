@@ -8,6 +8,7 @@
 #include <rocksdb/slice.h>
 #include <cerrno>
 #include <cstring>
+#include "tools/catch_and_return.h"
 #include "tools/fsops.h"
 
 namespace reindexer {
@@ -189,6 +190,13 @@ std::string_view RocksDbIterator::Key() const {
 std::string_view RocksDbIterator::Value() const {
 	rocksdb::Slice key = iterator_->value();
 	return std::string_view(key.data(), key.size());
+}
+
+Error RocksDbIterator::Status() const noexcept {
+	try {
+		const rocksdb::Status status = iterator_->status();
+		return status.ok() ? Error() : Error(errLogic, status.ToString());
+	} CATCH_AND_RETURN
 }
 
 int RocksDbComparator::Compare(std::string_view a, std::string_view b) const {

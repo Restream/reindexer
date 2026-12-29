@@ -1,7 +1,6 @@
 #include <string>
 #include <string_view>
 #include "core/enums.h"
-#include "core/query/condition_inversion.h"
 #include "core/query/dsl/dslencoder.h"
 #include "core/query/dsl/dslparser.h"
 #include "core/query/expression/expression.h"
@@ -260,15 +259,8 @@ SubQueryEntry Query::makeSubQueryEntry(Query& subQuery, size_t queryIndex, CondT
 		subQuery.Limit(0);
 	} else {
 		subQuery.checkSubQueryWithData();
-		if (!subQuery.selectFilter_.Fields().empty() && !subQuery.hasLimit() && !subQuery.hasOffset() &&
-			(cond != CondAllSet || values.size() <= 1)) {
-			// Converts main query condition to subquery condition
-			subQuery.clearSorting();
-			subQuery.addCondition<QueryEntry>(OpAnd, std::move(subQuery.selectFilter_.Fields()[0]), cond, std::move(values));
-			subQuery.selectFilter_.Clear();
-			return makeSubQueryEntry(subQuery, queryIndex, CondAny, VariantArray{});
-		} else if (subQuery.hasCalcTotal() || (!subQuery.aggregations_.empty() && (subQuery.aggregations_[0].Type() == AggCount ||
-																				   subQuery.aggregations_[0].Type() == AggCountCached))) {
+		if (subQuery.hasCalcTotal() || (!subQuery.aggregations_.empty() && (subQuery.aggregations_[0].Type() == AggCount ||
+																			subQuery.aggregations_[0].Type() == AggCountCached))) {
 			subQuery.Limit(0);
 		}
 	}
@@ -1209,6 +1201,7 @@ bool Query::hasVolatileExpressions() const noexcept {
 	return false;
 }
 std::span<JoinedQuery> Query::getJoinQueriesSpan() & noexcept { return {joinQueries_.data(), joinQueries_.size()}; }
+std::span<Query> Query::getSubQueriesSpan() & noexcept { return {subQueries_.data(), subQueries_.size()}; }
 
 void JoinedQuery::deserializeJoinOn(Serializer& ser) {
 	const OpType op = static_cast<OpType>(ser.GetVarUInt());

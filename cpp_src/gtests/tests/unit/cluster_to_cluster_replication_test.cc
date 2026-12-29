@@ -2,11 +2,14 @@
 #include <tuple>
 #include <utility>
 #include "async_repl_tools.h"
+#include "auth_tools.h"
 #include "client/cororeindexer.h"
 #include "cluster/consts.h"
 #include "cluster_to_cluster_replication_api.h"
+#include "core/system_ns_names.h"
 #include "gtests/tests/gtest_cout.h"
 #include "gtests/tools.h"
+#include "net/socket.h"
 #include "tools/fsops.h"
 #include "yaml-cpp/yaml.h"
 
@@ -252,6 +255,8 @@ TEST_F(ClusterToClusterReplicationApi, SecondaryNamespacesAccess) {
 		secondary.GetNode(follower)->api.UpsertJSON(kOwnNs, itemJSON(100500, "own"));
 		secondary.DropNs(follower, kOwnNs);
 
+		ASSERT_NO_FATAL_FAILURE(secondary.GetNode(follower)->SetTxAlwaysCopySize(1, kReplicatedNs));
+
 		// Updates from the primary cluster and from the stale RAFT leader to the secondary's follower
 		for (const auto sender :
 			 {ReplicationSender{.clusterTarget = true}, ReplicationSender{.clusterLeaderId = int(kClusterSize + follower)}}) {
@@ -263,12 +268,28 @@ TEST_F(ClusterToClusterReplicationApi, SecondaryNamespacesAccess) {
 			ReplicationStateV2 state;
 			err = client.GetReplState(kReplicatedNs, state);
 			ASSERT_TRUE(err.ok()) << err.what();
+			const auto row = itemJSON(100500, "from_primary");
 			auto item = client.NewItem(kReplicatedNs);
 			ASSERT_TRUE(item.Status().ok()) << item.Status().what();
-			ASSERT_TRUE(item.FromJSON(R"json({"id":100500,"string":"from_primary"})json").ok());
+			ASSERT_TRUE(item.FromJSON(row).ok());
 			// Requests with LSN require the deadline, as the replicator's ones
-			err = client.WithLSN(lsn_t(state.lastLsn.Counter() + 1, primaryLeader)).WithTimeout(kSyncTime).Upsert(kReplicatedNs, item);
+			const lsn_t lsn(state.lastLsn.Counter() + 1, primaryLeader);
+			err = client.WithLSN(lsn).WithTimeout(kSyncTime).Upsert(kReplicatedNs, item);
 			EXPECT_EQ(err.code(), errWrongReplicationData) << err.what();
+			if (sender.clusterTarget) {
+				EXPECT_NE(err.whatStr().find("not a synchronized RAFT leader"), std::string::npos) << err.what();
+				auto tx = client.WithLSN(lsn).WithTimeout(kSyncTime).NewTransaction(kReplicatedNs);
+				ASSERT_TRUE(tx.Status().ok()) << tx.Status().what();
+				auto txItem = tx.NewItem();
+				ASSERT_TRUE(txItem.Status().ok()) << txItem.Status().what();
+				ASSERT_TRUE(txItem.FromJSON(row).ok());
+				err = tx.Upsert(std::move(txItem), lsn);
+				ASSERT_TRUE(err.ok()) << err.what();
+				client::QueryResults qr;
+				err = client.WithLSN(lsn).WithTimeout(kSyncTime).CommitTransaction(tx, qr);
+				EXPECT_EQ(err.code(), errWrongReplicationData) << err.what();
+				EXPECT_NE(err.whatStr().find("not a synchronized RAFT leader"), std::string::npos) << err.what();
+			}
 		}
 
 		primary.FillData(primaryLeader, kReplicatedNs, kDataCount, kDataCount);
@@ -593,36 +614,46 @@ TEST_F(ClusterToClusterReplicationApi, ReplicationTokens) {
 	const auto defaults = GetDefaults();
 	loop.spawn(exceptionWrapper([&] {
 		const std::string kNs = "ns_token";
+		const std::string kKeptNs = "ns_token_kept";
 		const std::string kDeniedNs = "ns_token_denied";
+		const std::string kOfflineNs = "ns_removed_without_quorum";
 		const std::string kOwnNs = "ns_own_token";
 		const std::string kToken = "primary_token";
 		ClusterT primary(loop, 0, kClusterSize, defaults);
 		ClusterT secondary(loop, kClusterSize, kClusterSize, defaults);
 		const int primaryLeader = AwaitClusterLeader(primary);
-		const int secondaryLeader = AwaitClusterLeader(secondary);
 
 		for (size_t i = 0; i < secondary.Size(); ++i) {
-			secondary.GetNode(i)->UpdateConfigReplTokens(
-				NsNamesHashMapT<std::string>{{NamespaceName(kNs), kToken}, {NamespaceName(kOwnNs), "secondary_token"}});
+			ASSERT_NO_FATAL_FAILURE(secondary.GetNode(i)->UpdateConfigReplTokens(
+				NsNamesHashMapT<std::string>{{NamespaceName(kDeniedNs), kToken}, {NamespaceName(kOwnNs), "secondary_token"}}));
 		}
+		const int secondaryLeader{AwaitClusterLeader(secondary)};
+		ASSERT_GE(secondaryLeader, 0);
 		secondary.InitNs(secondaryLeader, kOwnNs);
 		secondary.FillData(secondaryLeader, kOwnNs, 0, kDataCount);
 		secondary.WaitSync(kOwnNs);
 
 		// Check data insertion with valid tokens
-		auto config = ClusterT::ClusterTargetConfig(secondary, NsSet{kNs, kDeniedNs});
-		config.selfReplicationToken = kToken;
-		primary.ApplyAsyncReplicationConfig(primaryLeader, config);
-		for (const auto& ns : {kNs, kDeniedNs}) {
+		auto config = ClusterT::ClusterTargetConfig(secondary, NsSet{kNs, kDeniedNs, kKeptNs, kOfflineNs});
+		const auto source{primary.GetNode(primaryLeader)};
+		const auto configAction = [&](std::string_view token) {
+			config.selfReplicationToken = token;
+			return fmt::format(R"({{"type":"action","action":{}}})", source->AsyncReplicationActionJSON(config));
+		};
+		const auto initial{configAction(kToken)};
+		const auto mismatched{configAction("wrong_token")};
+		config.nodes.front().nsList = NsSet{kKeptNs, kOfflineNs};
+		const auto removeNamespaces{configAction("wrong_token")};
+		const auto restoreToken{configAction(kToken)};
+		ASSERT_NO_FATAL_FAILURE(source->api.UpsertJSON(kConfigNamespace, initial));
+		for (const auto& ns : {kNs, kDeniedNs, kKeptNs, kOfflineNs}) {
 			primary.InitNs(primaryLeader, ns);
 			primary.FillData(primaryLeader, ns, 0, kDataCount);
 			awaitClusterReplication(primary, secondary, ns);
 		}
 
 		// Check data insertion with invalid tokens
-		for (size_t i = 0; i < secondary.Size(); ++i) {
-			secondary.GetNode(i)->UpdateConfigReplTokens(NsNamesHashMapT<std::string>{{NamespaceName(kDeniedNs), "wrong_token"}});
-		}
+		ASSERT_NO_FATAL_FAILURE(source->api.UpsertJSON(kConfigNamespace, mismatched));
 		primary.FillData(primaryLeader, kDeniedNs, kDataCount, kDataCount);
 		std::ignore = awaitReplicationError(primary.GetNode(primaryLeader), "Different replication tokens");
 		// Check data is not replicated
@@ -630,6 +661,104 @@ TEST_F(ClusterToClusterReplicationApi, ReplicationTokens) {
 			EXPECT_EQ(secondary.GetNode(i)->api.Select(Query(kDeniedNs)).Count(), kDataCount);
 		}
 		awaitNamespaceOwnership(secondary, kDeniedNs, IsPrimary_False);
+
+		// Only the removed namespace with an admissible token becomes writable.
+		ASSERT_NO_FATAL_FAILURE(source->api.UpsertJSON(kConfigNamespace, removeNamespaces));
+		ASSERT_NO_FATAL_FAILURE(awaitNamespaceOwnership(secondary, kNs, IsPrimary_True));
+		ASSERT_NO_FATAL_FAILURE(awaitNamespaceOwnership(secondary, kDeniedNs, IsPrimary_False));
+		ASSERT_NO_FATAL_FAILURE(awaitNamespaceOwnership(secondary, kKeptNs, IsPrimary_False));
+		constexpr int id = 100500;
+		const auto row{itemJSON(id, "secondary")};
+		ASSERT_NO_FATAL_FAILURE(secondary.GetNode(secondaryLeader)->api.UpsertJSON(kNs, row));
+
+		constexpr std::string_view action{R"({"type":"action","action":{"command":"synchronize_replication_roles"}})"};
+		ASSERT_NO_FATAL_FAILURE(source->api.UpsertJSON(kConfigNamespace, action));
+		ASSERT_NO_FATAL_FAILURE(awaitNamespaceOwnership(secondary, kDeniedNs, IsPrimary_False));
+		auto err{TryUpsertJSON(secondary.GetNode(secondaryLeader)->api, kDeniedNs, row)};
+		ASSERT_EQ(err.code(), errForbidden) << err.what();
+
+		ASSERT_NO_FATAL_FAILURE(source->api.UpsertJSON(kConfigNamespace, restoreToken));
+		ASSERT_NO_FATAL_FAILURE(awaitNamespaceOwnership(secondary, kDeniedNs, IsPrimary_False));
+		ASSERT_NO_FATAL_FAILURE(source->api.UpsertJSON(kConfigNamespace, action));
+		ASSERT_NO_FATAL_FAILURE(awaitNamespaceOwnership(secondary, kDeniedNs, IsPrimary_True));
+		ASSERT_NO_FATAL_FAILURE(secondary.GetNode(secondaryLeader)->api.UpsertJSON(kDeniedNs, row));
+		ASSERT_NO_FATAL_FAILURE(secondary.WaitSync(kDeniedNs));
+		for (size_t i = 0; i < secondary.Size(); ++i) {
+			EXPECT_EQ(secondary.GetNode(i)->api.Select(Query(kDeniedNs).Where("id", CondEq, id)).Count(), 1);
+		}
+		ASSERT_NO_FATAL_FAILURE(awaitNamespaceOwnership(secondary, kKeptNs, IsPrimary_False));
+		err = TryUpsertJSON(secondary.GetNode(secondaryLeader)->api, kKeptNs, row);
+		EXPECT_EQ(err.code(), errForbidden) << err.what();
+
+		// The action waits behind any automatic reset queued by the local role change.
+		for (const auto role : {"follower", "none", "follower"}) {
+			config.role = role;
+			ASSERT_NO_FATAL_FAILURE(source->SetAsyncReplicationConfig(config));
+			ASSERT_EQ(source->GetServerConfig(ServerControl::ConfigType::Namespace).role, role);
+			ASSERT_NO_FATAL_FAILURE(source->api.UpsertJSON(kConfigNamespace, action));
+			ASSERT_NO_FATAL_FAILURE(awaitNamespaceOwnership(secondary, kKeptNs, IsPrimary_False));
+		}
+		for (const auto role : {"leader", "none"}) {
+			const auto node{secondary.GetNode(secondaryLeader)};
+			ASSERT_NO_FATAL_FAILURE(node->SetAsyncReplicationConfig(AsyncReplicationConfigTest(role)));
+			ASSERT_EQ(node->GetServerConfig(ServerControl::ConfigType::Namespace).role, role);
+			ASSERT_NO_FATAL_FAILURE(awaitNamespaceOwnership(secondary, kKeptNs, IsPrimary_False));
+		}
+
+		// Leave one follower online: it cannot elect a leader or accept a cluster-wide reset.
+		const size_t other{(size_t(secondaryLeader) + 1) % secondary.Size()};
+		const auto offlinePort{secondary.GetNode(other)->RpcPort()};
+		ASSERT_TRUE(secondary.StopServer(other));
+		ASSERT_TRUE(secondary.StopServer(secondaryLeader));
+		config.nodes.front().nsList = NsSet{kKeptNs};
+		ASSERT_NO_FATAL_FAILURE(primary.ApplyAsyncReplicationConfig(primaryLeader, config));
+		ASSERT_NO_FATAL_FAILURE(source->api.UpsertJSON(kConfigNamespace, action));
+		ASSERT_TRUE(secondary.StartServer(secondaryLeader));
+		const int newLeader{AwaitClusterLeader(secondary)};
+		ASSERT_GE(newLeader, 0);
+		ASSERT_NO_FATAL_FAILURE(AwaitCondition(
+			kSyncTime, [&] { return secondary.GetSynchronizedNodesCount(newLeader) == secondary.Size() - 1; },
+			[] { return std::string("Secondary cluster has not synchronized after quorum was restored"); }));
+		ASSERT_NO_FATAL_FAILURE(awaitNamespaceOwnership(secondary, kOfflineNs, IsPrimary_False));
+		// The third member accepts TCP connections but never replies to the RPC login.
+		net::lst_socket silentNode;
+		ASSERT_EQ(silentNode.bind(fmt::format("127.0.0.1:{}", offlinePort), net::socket_domain::tcp), 0);
+		ASSERT_EQ(silentNode.listen(64), 0);
+		ASSERT_NO_FATAL_FAILURE(source->api.UpsertJSON(kConfigNamespace, action));
+		ASSERT_NO_FATAL_FAILURE(awaitNamespaceOwnership(secondary, kOfflineNs, IsPrimary_True));
+		ASSERT_NO_FATAL_FAILURE(awaitNamespaceOwnership(secondary, kKeptNs, IsPrimary_False));
+
+		// Removing the entire target must release the remaining namespace even with local async role follower.
+		ASSERT_EQ(source->GetServerConfig(ServerControl::ConfigType::Namespace).role, "follower");
+		config.nodes.clear();
+		ASSERT_NO_FATAL_FAILURE(primary.ApplyAsyncReplicationConfig(primaryLeader, config));
+		ASSERT_NO_FATAL_FAILURE(awaitNamespaceOwnership(secondary, kKeptNs, IsPrimary_True));
+		ASSERT_NO_FATAL_FAILURE(secondary.GetNode(newLeader)->api.UpsertJSON(kKeptNs, row));
+		ASSERT_EQ(silentNode.close(), 0);
+		ASSERT_TRUE(secondary.StartServer(other));
+		ASSERT_NO_FATAL_FAILURE(awaitNamespaceOwnership(secondary, kOfflineNs, IsPrimary_True));
+		ASSERT_NO_FATAL_FAILURE(awaitNamespaceOwnership(secondary, kKeptNs, IsPrimary_True));
+
+		// Write to the detached cluster, then attach it again and check that the primary's data wins.
+		constexpr int secondaryOnlyId = id + 1;
+		constexpr int primaryOnlyId = id + 2;
+		for (const auto& ns : {kNs, kDeniedNs}) {
+			SCOPED_TRACE(ns);
+			ASSERT_NO_FATAL_FAILURE(secondary.GetNode(newLeader)->api.UpsertJSON(ns, itemJSON(secondaryOnlyId, "detached")));
+			ASSERT_NO_FATAL_FAILURE(secondary.WaitSync(ns));
+			ASSERT_EQ(source->api.Select(Query(ns).Where("id", CondEq, secondaryOnlyId)).Count(), 0);
+		}
+		ASSERT_NO_FATAL_FAILURE(source->api.UpsertJSON(kConfigNamespace, initial));
+		for (const auto& ns : {kNs, kDeniedNs, kKeptNs, kOfflineNs}) {
+			SCOPED_TRACE(ns);
+			ASSERT_NO_FATAL_FAILURE(source->api.UpsertJSON(ns, itemJSON(primaryOnlyId, "reattached")));
+			ASSERT_NO_FATAL_FAILURE(awaitClusterReplication(primary, secondary, ns));
+			for (size_t i = 0; i < secondary.Size(); ++i) {
+				const auto node{secondary.GetNode(i)};
+				EXPECT_EQ(node->api.Select(Query(ns).Where("id", CondEq, secondaryOnlyId)).Count(), 0);
+				EXPECT_EQ(node->api.Select(Query(ns).Where("id", CondEq, primaryOnlyId)).Count(), 1);
+			}
+		}
 	}));
 	loop.run();
 }
@@ -717,7 +846,6 @@ TEST_F(ClusterToClusterReplicationApi, RoleSwapRoundTrip) {
 				clusterA.GetNode(leaderA)->api.UpsertJSON(kNs, itemJSON(id, fmt::format("old_a_{}", id - 99)));
 			}
 			clusterA.WaitSync(kNs, lsn_t(), lsn_t(), kSyncTime);
-			clusterB.GetNode(leaderB)->ResetReplicationRole(kNs);
 			awaitNamespaceOwnership(clusterB, kNs, IsPrimary_True);
 			clusterB.GetNode(leaderB)->api.UpsertJSON(kNs, itemJSON(200, "new_b"));
 			clusterB.WaitSync(kNs, lsn_t(), lsn_t(), kSyncTime);
@@ -740,7 +868,6 @@ TEST_F(ClusterToClusterReplicationApi, RoleSwapRoundTrip) {
 			std::ignore = awaitAsyncOnline(clusterB.GetNode(leaderB), 1);
 			clusterB.ApplyAsyncReplicationConfig(leaderB, stoppedConfig);
 			AwaitAsyncReplicationConfig(clusterB, stoppedConfig);
-			clusterA.GetNode(leaderA)->ResetReplicationRole(kNs);
 			awaitNamespaceOwnership(clusterA, kNs, IsPrimary_True);
 			clusterA.ApplyAsyncReplicationConfig(leaderA, configA);
 			awaitClusterReplication(clusterA, clusterB, kNs);
@@ -1069,6 +1196,7 @@ TEST_F(ClusterToClusterReplicationApi, MultiplePrimaries) {
 		endNode.Get()->MakeFollower();
 
 		mainA.InitNs(leaderA, kNsA);
+		mainA.InitNs(leaderA, kNsB);  // Only B replicates this namespace to transit.
 		mainB.InitNs(leaderB, kNsB);
 		mainA.GetNode(leaderA)->api.UpsertJSON(kNsA, itemJSON(0, "a0"));
 		mainA.GetNode(leaderA)->api.UpsertJSON(kNsA, itemJSON(1, "a1"));
@@ -1103,7 +1231,11 @@ TEST_F(ClusterToClusterReplicationApi, MultiplePrimaries) {
 			checkRows(endNode.Get(), kNsB, {{0, "b0"}, {1, "b1"}});
 		}
 		{
-			SCOPED_TRACE("Only B changes");
+			SCOPED_TRACE("A must not release B's namespace");
+			constexpr std::string_view action{R"({"type":"action","action":{"command":"synchronize_replication_roles"}})"};
+			ASSERT_NO_FATAL_FAILURE(mainA.GetNode(leaderA)->api.UpsertJSON(kConfigNamespace, action));
+			const auto err{TryUpsertJSON(transit.GetNode(transitLeader)->api, kNsB, itemJSON(100500, "local"))};
+			ASSERT_EQ(err.code(), errForbidden) << err.what();
 			mainB.GetNode(leaderB)->api.UpsertJSON(kNsB, itemJSON(1, "b1_updated"));
 			awaitData(mainB, kNsB);
 			checkRows(endNode.Get(), kNsA, {{0, "a0"}, {1, "a1_updated"}});
@@ -1122,6 +1254,31 @@ TEST_F(ClusterToClusterReplicationApi, MultiplePrimaries) {
 			awaitData(mainA, kNsA);
 			checkRows(endNode.Get(), kNsA, {{0, "a0"}, {1, "a1_updated"}, {2, "a2"}});
 			checkRows(endNode.Get(), kNsB, {{0, "b0"}, {1, "b1_updated"}, {2, "b2"}});
+		}
+		{
+			SCOPED_TRACE("A delayed reset from A after B takes ownership");
+			const auto target{transit.GetNode(transitLeader)};
+			mainA.ApplyAsyncReplicationConfig(leaderA, ClusterT::ClusterTargetConfig(transit, NsSet{"unrelated"}));
+			ASSERT_NO_FATAL_FAILURE(awaitNamespaceOwnership(transit, kNsA, IsPrimary_True));
+
+			mainB.InitNs(leaderB, kNsA);
+			ASSERT_NO_FATAL_FAILURE(mainB.GetNode(leaderB)->api.UpsertJSON(kNsA, itemJSON(0, "owned_by_b")));
+			mainB.ApplyAsyncReplicationConfig(leaderB, ClusterT::ClusterTargetConfig(transit, NsSet{kNsA, kNsB}));
+			ASSERT_NO_FATAL_FAILURE(awaitClusterReplication(mainB, transit, kNsA));
+			client::CoroReindexer staleClient;
+			auto err{staleClient.Connect(MakeDsn(reindexer_server::UserRole::kRoleReplication, target), loop,
+										 client::ConnectOpts().WithReplicationSender({.clusterTarget = true}))};
+			ASSERT_TRUE(err.ok()) << err.what();
+			err = staleClient.WithLSN(lsn_t(0, mainA.GetNode(leaderA)->Id()))
+					  .WithTimeout(kSyncTime)
+					  .SetClusterOperationStatus(kNsA, ClusterOperationStatus{{}, true});
+			ASSERT_EQ(err.code(), errForbidden) << err.what();
+			EXPECT_EQ(err.whatStr(), fmt::format("Cannot release namespace '{}' owned by another or unknown replication source", kNsA));
+			err = TryUpsertJSON(target->api, kNsA, itemJSON(100500, "local"));
+			ASSERT_EQ(err.code(), errForbidden) << err.what();
+			ASSERT_NO_FATAL_FAILURE(mainB.GetNode(leaderB)->api.UpsertJSON(kNsA, itemJSON(1, "after_reset")));
+			ASSERT_NO_FATAL_FAILURE(awaitData(mainB, kNsA));
+			checkRows(target, kNsA, {{0, "owned_by_b"}, {1, "after_reset"}});
 		}
 	}));
 	loop.run();

@@ -7,6 +7,7 @@
 #include "core/keyvalue/condition_comparison.h"
 #include "core/keyvalue/relaxed_allset.h"
 #include "core/keyvalue/uuid.h"
+#include "core/payload/fieldsset.h"
 #include "estl/tokenizer.h"
 #include "fmt/format.h"
 #include "tools/enum_compare.h"
@@ -108,6 +109,26 @@ TEST(EnumDiffClass, BaseTest) {
 
 	SkipByMask(diffCopy, maskE1, maskE2, maskE3);
 	EXPECT_TRUE(diffCopy.Equal());
+}
+
+TEST(FieldsSet, EqualityRequiresSameFieldOrder) {
+	using namespace reindexer;
+	const FieldsSet indexes{1, 2};
+	const FieldsSet reversed{2, 1};
+	EXPECT_NE(indexes, reversed);
+
+	const TagsPath path{3_Tag, 4_Tag};
+	FieldsSet pathFirst{indexes};
+	pathFirst.PushFront(path);
+	FieldsSet pathLast{indexes};
+	pathLast.PushBack(path);
+	EXPECT_NE(pathFirst, pathLast);
+
+	FieldsSet sameOrder;
+	sameOrder.PushBack(path);
+	sameOrder.PushBack(1);
+	sameOrder.PushBack(2);
+	EXPECT_EQ(pathFirst, sameOrder);
 }
 
 TEST(AllSetMatchState, RepeatedMatchesAndReset) {
@@ -240,21 +261,6 @@ TEST(RelaxedAllSet, IncompatibleTypes) {
 	const RelaxedAllSet text{VariantArray{Variant{"abc"}}};
 	EXPECT_FALSE(number.Check(VariantArray{Variant{"abc"}}));
 	EXPECT_FALSE(text.Check(VariantArray{Variant{2}}));
-}
-
-TEST(RelaxedAllSet, OwnsCopiedStrings) {
-	using namespace reindexer;
-	std::string first{"2"};
-	std::string second{"02"};
-	const auto copied = [&first, &second] {
-		const RelaxedAllSet original{VariantArray{Variant{first.c_str()}, Variant{second.c_str()}}};
-		return RelaxedAllSet{original};
-	}();
-	first[0] = '9';
-	second[0] = '9';
-	EXPECT_TRUE(copied.Check(VariantArray{Variant{2}}));
-	EXPECT_FALSE(copied.Check(VariantArray{Variant{"2"}}));
-	EXPECT_FALSE(copied.Check(VariantArray{Variant{9}, Variant{92}}));
 }
 
 namespace {

@@ -25,6 +25,9 @@ public:
 
 	/// Longest prefix Encode accepts, in bytes; the same limit the ABI carries.
 	static constexpr size_t kMaxPrefixBytes = 1024;
+	/// The largest dimension and input length a model may report. The metadata format has the same limits.
+	static constexpr uint32_t kMaxDimension = 65535;
+	static constexpr uint32_t kMaxInputTokens = 65535;
 
 	struct [[nodiscard]] ModelInfo {
 		uint32_t dimension = 0;
@@ -60,6 +63,9 @@ public:
 	/// nothing, so a missing or broken library shows up here only after something tried to use the module. Does not log.
 	static Error Status() noexcept;
 
+	/// Opens the library unless an earlier call has tried to, and returns Status(). Does not start the module.
+	static Error Probe() noexcept;
+
 	/// Version the module reports, or empty while nothing has opened the library.
 	static std::string_view VersionString() noexcept;
 
@@ -67,7 +73,7 @@ public:
 	static std::string_view PlatformLibName() noexcept;
 
 	/// Loads one model from an unpacked directory. The first call opens the library and starts the module with the process-wide part of
-	/// `config`. A value out of range is refused before the ABI, so that the message names a configuration field. On error `out` is kept.
+	/// `config`. On error `out` is kept.
 	static Error LoadModel(std::string_view modelDir, const EmbeddingRuntimeConfig& config, ModelHandle& out) noexcept;
 
 	/// Reports the properties of a loaded model. On error `out` stays as it was.

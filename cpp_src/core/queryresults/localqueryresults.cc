@@ -10,6 +10,7 @@
 #include "core/cjson/protobufbuilder.h"
 #include "core/id_type.h"
 #include "core/itemimpl.h"
+// NOLINTNEXTLINE(misc-include-cleaner)
 #include "core/namespace/namespace.h"
 #include "core/nsselecter/joins/item_context.h"
 #include "core/nsselecter/joins/iterators.h"
@@ -31,10 +32,8 @@ Error rawWALRecordError() {
 }
 }  // namespace
 
-void LocalQueryResults::AddNamespace(NamespaceImplPtr ns, [[maybe_unused]] bool noLock) {
-	assertrx(noLock);
+void LocalQueryResults::addNamespace(NamespaceImplPtr ns, StringsHolderPtr strHolder) {
 	const NamespaceImpl* nsPtr = ns.get();
-	auto strHolder = ns->strHolder();
 	const auto it = std::ranges::find_if(nsData_, [nsPtr](const NsDataHolder& nsData) { return nsData.HoldsPointerTo(nsPtr); });
 	if (it != nsData_.cend()) {
 		assertrx(it->StrHolderPtr() == strHolder.get());
@@ -455,15 +454,15 @@ CsvOrdering LocalQueryResults::MakeCSVTagOrdering(unsigned limit, unsigned offse
 	const auto* vectorFieldsFilter = filter.TryVectorFields();
 	if (regularFieldsFilter && vectorFieldsFilter) {
 		std::vector<TagName> ordering;
-		ordering.reserve(regularFieldsFilter->size() + vectorFieldsFilter->size());
-		for (const auto& tag : *regularFieldsFilter) {
-			if (tag > 0) {
-				ordering.emplace_back(tag);
+		ordering.reserve(regularFieldsFilter->Size() + vectorFieldsFilter->Size());
+		for (const auto field : *regularFieldsFilter) {
+			if (const auto* tag = field.TryIndex(); tag && *tag > 0) {
+				ordering.emplace_back(*tag);
 			}
 		}
-		for (const auto& tag : *vectorFieldsFilter) {
-			if (tag > 0) {
-				ordering.emplace_back(tag);
+		for (const auto field : *vectorFieldsFilter) {
+			if (const auto* tag = field.TryIndex(); tag && *tag > 0) {
+				ordering.emplace_back(*tag);
 			}
 		}
 		return ordering;

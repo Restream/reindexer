@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <unordered_map>
 #include <unordered_set>
+#include "auth_tools.h"
 #include "cluster/stats/replicationstats.h"
 #include "core/formatters/uuid_fmt.h"
 #include "core/namespace/system_index_names.h"

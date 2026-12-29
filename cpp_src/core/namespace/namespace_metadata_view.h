@@ -1,14 +1,15 @@
 #pragma once
 
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include "core/cjson/tagspath.h"
 #include "core/key_value_type.h"
+#include "core/payload/fieldsset.h"
 
 namespace reindexer {
 
-class FieldsSet;
 class Index;
 class PayloadType;
 class TagsMatcher;
@@ -85,6 +86,8 @@ public:
 	IndexMetadata GetIndexMetadata(int pos) const& noexcept;
 	/** @brief Returns the positions occupied by composite indexes in the current field layout. */
 	CompositeIndexesRange GetCompositeIndexesRange() const noexcept;
+	/** @brief Borrows the positions of composite indexes containing this field. */
+	std::span<const int> GetCompositeIndexesForField(int field) const& noexcept;
 	/** @brief Returns the fields of the index at pos. @pre pos is a valid index position. */
 	const FieldsSet& GetIndexFields(int pos) const& noexcept;
 	/** @brief Borrows the index's string comparison rules. @pre pos is a valid index position. */
@@ -99,6 +102,7 @@ public:
 	TagsPath GetTagsPath(std::string_view jsonPath) const;
 
 	auto GetIndexMetadata(int pos) const&& = delete;
+	auto GetCompositeIndexesForField(int field) const&& = delete;
 	auto GetIndexFields(int pos) const&& = delete;
 	auto GetIndexCollateOpts(int pos) const&& = delete;
 	auto GetIndexColumnData(int pos) const&& = delete;

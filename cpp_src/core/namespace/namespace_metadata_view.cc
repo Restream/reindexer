@@ -40,6 +40,14 @@ NamespaceMetadataView::CompositeIndexesRange NamespaceMetadataView::GetComposite
 	return {.begin = registry_->Indexes().firstCompositePos(), .end = registry_->Indexes().totalSize()};
 }
 
+std::span<const int> NamespaceMetadataView::GetCompositeIndexesForField(int field) const& noexcept {
+	const auto& composites = registry_->Composites();
+	if (const auto it = composites.find(field); it != composites.end()) {
+		return it->second;
+	}
+	return {};
+}
+
 const FieldsSet& NamespaceMetadataView::GetIndexFields(int pos) const& noexcept { return registry_->Indexes()[pos]->Fields(); }
 
 const CollateOpts& NamespaceMetadataView::GetIndexCollateOpts(int pos) const& noexcept {

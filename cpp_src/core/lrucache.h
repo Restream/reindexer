@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <unordered_map>
 #include "estl/atomic_unique_ptr.h"
 #include "estl/elist.h"
@@ -8,8 +9,6 @@
 #include "namespace/namespacestat.h"
 
 namespace reindexer {
-
-constexpr size_t kElemSizeOverhead = 256;
 
 template <typename K, typename V, typename HashT, typename EqualT>
 class [[nodiscard]] LRUCacheImpl {
@@ -34,9 +33,9 @@ public:
 		V val;
 	};
 	// Get cached val. Create new entry in cache if it does not exist
-	Iterator Get(const K& k);
-	// Put cached val
-	void Put(const K& k, V&& v);
+	Iterator Get(const K& k, size_t* maxValueSize = nullptr);
+	// Returns true if the new value was stored.
+	bool Put(const K& k, V&& v);
 	LRUCacheMemStat GetMemStat() const;
 	void Clear();
 
@@ -79,7 +78,10 @@ private:
 	struct [[nodiscard]] Entry {
 		V val;
 		typename LRUList::iterator lruPos;
-		int hitCount = 0;
+		size_t baseSize = 0;
+		size_t valueSize = 0;
+		uint32_t hitCount = 0;
+		bool oversized = false;
 		template <typename T>
 		void Dump(T& os) const {
 			os << "{val: ";
@@ -88,11 +90,17 @@ private:
 		}
 	};
 
-	bool eraseLRU();
+	using Items = std::unordered_map<K, Entry, HashT, EqualT>;
+	void touchOversized(Entry& entry) noexcept;
+	void forgetOversized(Entry& entry) noexcept;
+	bool makeRoom(size_t bytes, typename Items::iterator target);
+	void erase(typename Items::iterator);
 	void clearAll();
 
-	std::unordered_map<K, Entry, HashT, EqualT> items_;
+	Items items_;
 	LRUList lru_;
+	// Oversized entries form an LRU prefix evicted before regular entries. end() means no such entries.
+	typename LRUList::iterator lastOversized_ = lru_.end();
 	mutable mutex lock_;
 	size_t totalCacheSize_;
 	const size_t cacheSizeLimit_;
@@ -121,23 +129,21 @@ public:
 	}
 	virtual ~LRUCache() = default;
 
-	typename CacheT::Iterator Get(const typename CacheT::Key& k) const {
-		typename CacheT::Iterator it;
-		if (ptr_) {
-			it = ptr_->Get(k);
-			if (it.valid && it.val.IsInitialized()) {
-				stats_.hits.fetch_add(1, std::memory_order_relaxed);
-			} else {
-				stats_.misses.fetch_add(1, std::memory_order_relaxed);
-			}
-		}
-		return it;
+	// Both lookups update the LRU and the hit count used for admission.
+	// maxValueSize receives the value budget for the stored key, or zero for an invalid iterator.
+	Iterator Get(const typename CacheT::Key& k, size_t* maxValueSize = nullptr) const {
+		return get(k, LookupStats::Automatic, maxValueSize);
 	}
-	void Put(const typename CacheT::Key& k, typename CacheT::Value&& v) const {
+	// Use when a cached value needs validation. Call RecordLookupResult once with the actual hit or miss.
+	Iterator GetWithDeferredStats(const typename CacheT::Key& k, size_t* maxValueSize = nullptr) const {
+		return get(k, LookupStats::Deferred, maxValueSize);
+	}
+	void RecordLookupResult(bool hit) const noexcept {
 		if (ptr_) {
-			ptr_->Put(k, std::move(v));
+			stats_.RecordLookupResult(hit);
 		}
 	}
+	bool Put(const typename CacheT::Key& k, typename CacheT::Value&& v) const { return ptr_ && ptr_->Put(k, std::move(v)); }
 	LRUCacheMemStat GetMemStat() const { return ptr_ ? ptr_->GetMemStat() : LRUCacheMemStat(); }
 	LRUCachePerfStat GetPerfStat() const noexcept {
 		auto stats = stats_.GetPerfStat();
@@ -174,6 +180,22 @@ public:
 	void CopyInternalPerfStatsFrom(const LRUCache& o) noexcept { stats_ = o.stats_; }
 
 private:
+	enum class [[nodiscard]] LookupStats { Automatic, Deferred };
+
+	Iterator get(const typename CacheT::Key& k, LookupStats mode, size_t* maxValueSize) const {
+		if (maxValueSize) {
+			*maxValueSize = 0;
+		}
+		if (auto* cache = ptr_.get()) {
+			auto it = cache->Get(k, maxValueSize);
+			if (mode == LookupStats::Automatic) {
+				stats_.RecordLookupResult(it.valid && it.val.IsInitialized());
+			}
+			return it;
+		}
+		return {};
+	}
+
 	template <typename... Args>
 	CachePtrT makePtr(Args&&... args) {
 		return CachePtrT(new CacheT(std::forward<Args>(args)...));
@@ -183,6 +205,7 @@ private:
 	public:
 		Stats(uint64_t _hits = 0, uint64_t _misses = 0) noexcept : hits{_hits}, misses{_misses} {}
 		Stats(const Stats& o) : hits(o.hits.load(std::memory_order_relaxed)), misses(o.misses.load(std::memory_order_relaxed)) {}
+		void RecordLookupResult(bool hit) noexcept { (hit ? hits : misses).fetch_add(1, std::memory_order_relaxed); }
 		LRUCachePerfStat GetPerfStat() const noexcept {
 			return LRUCachePerfStat{.hits = hits.load(std::memory_order_relaxed), .misses = misses.load(std::memory_order_relaxed)};
 		}

@@ -3,6 +3,7 @@
 #include "gtests/tools.h"
 #include "net/cproto/cproto.h"
 #include "net/ev/ev.h"
+#include "reindexertestapi.h"
 #include "snapshot_api.h"
 
 namespace reindexer_tests {
@@ -10,6 +11,87 @@ namespace reindexer_tests {
 using reindexer_tests_tools::exceptionWrapper;
 
 const std::string SnapshotTestApi::kDefaultRPCServerAddr = std::string("127.0.0.1:") + std::to_string(SnapshotTestApi::kDefaultRPCPort);
+
+TEST(WALSnapshot, RejectsTruncateWithIncorrectLsn) {
+	constexpr std::string_view kNs = "snapshot_truncate";
+	ReindexerTestApi<reindexer::Reindexer> source, target;
+	for (auto* db : {&source, &target}) {
+		db->OpenNamespace(kNs);
+		db->AddIndex(kNs, {"id", "hash", "int", IndexOpts().PK()});
+		db->UpsertJSON(kNs, R"({"id":1})");
+	}
+
+	const auto base = target.GetReplicationState(kNs);
+	source.TruncateNamespace(kNs);
+	Snapshot snapshot;
+	auto err = source.reindexer->GetSnapshot(kNs, SnapshotOpts(ExtendedLsn(base.nsVersion, base.lsn)), snapshot);
+	ASSERT_TRUE(err.ok()) << err.what();
+	ASSERT_FALSE(snapshot.HasRawData());
+	ASSERT_EQ(snapshot.Size(), 1);
+
+	// The target has already used the LSN of the pending TRUNCATE for a different write.
+	target.UpsertJSON(kNs, R"({"id":2})");
+	const auto before = target.GetReplicationState(kNs);
+	ASSERT_EQ(snapshot.LastLSN().Counter(), before.lsn.Counter());
+
+	err = target.reindexer->ApplySnapshotChunk(kNs, snapshot.begin().Chunk());
+	EXPECT_EQ(err.code(), errParams) << err.what();
+	EXPECT_EQ(target.Select(Query(kNs)).Count(), 2);
+	const auto after = target.GetReplicationState(kNs);
+	EXPECT_EQ(after.lsn, before.lsn);
+	EXPECT_EQ(after.checksum, before.checksum);
+}
+
+TEST(WALSnapshot, RejectsIncorrectSnapshotWithoutChangingTagsMatcher) {
+	constexpr std::string_view kNs = "snapshot_tags_matcher";
+	ReindexerTestApi<reindexer::Reindexer> source, target;
+	for (auto* db : {&source, &target}) {
+		db->OpenNamespace(kNs);
+		db->AddIndex(kNs, {"id", "hash", "int", IndexOpts().PK()});
+		db->UpsertJSON(kNs, R"({"id":1})");
+	}
+
+	const auto base = target.GetReplicationState(kNs);
+	const SnapshotOpts opts(ExtendedLsn(base.nsVersion, base.lsn));
+	Snapshot unchanged;
+	auto err = source.reindexer->GetSnapshot(kNs, opts, unchanged);
+	ASSERT_TRUE(err.ok()) << err.what();
+	ASSERT_FALSE(unchanged.HasRawData());
+	ASSERT_EQ(unchanged.LastLSN(), base.lsn);
+	ASSERT_EQ(unchanged.Size(), 1);
+	const auto unchangedChunk = unchanged.begin().Chunk();
+	err = target.reindexer->ApplySnapshotChunk(kNs, unchangedChunk);
+	ASSERT_TRUE(err.ok()) << err.what();
+
+	// A transaction leaves the tags matcher in its own chunk. Reject that chunk before it can rename fields in local documents.
+	auto tx = source.NewTransaction(kNs);
+	auto item = tx.NewItem();
+	err = item.FromJSON(R"({"id":2,"remote":42})");
+	ASSERT_TRUE(err.ok()) << err.what();
+	err = tx.Upsert(std::move(item));
+	ASSERT_TRUE(err.ok()) << err.what();
+	ASSERT_EQ(source.CommitTransaction(tx).Count(), 1);
+
+	Snapshot changed;
+	err = source.reindexer->GetSnapshot(kNs, opts, changed);
+	ASSERT_TRUE(err.ok()) << err.what();
+	ASSERT_FALSE(changed.HasRawData());
+	ASSERT_GT(changed.Size(), 1);
+	const auto tmChunk = changed.begin().Chunk();
+	ASSERT_EQ(tmChunk.Records().size(), 1);
+	ASSERT_TRUE((changed.begin() + 1).Chunk().IsTx());
+
+	constexpr std::string_view kLocal = R"({"id":2,"local":17})";
+	target.UpsertJSON(kNs, kLocal);
+	err = target.reindexer->ApplySnapshotChunk(kNs, unchangedChunk);
+	EXPECT_EQ(err.code(), errParams) << err.what();
+	err = target.reindexer->ApplySnapshotChunk(kNs, tmChunk);
+	EXPECT_EQ(err.code(), errParams) << err.what();
+
+	auto row = target.Select(Query(kNs).Where("id", CondEq, 2));
+	ASSERT_EQ(row.Count(), 1);
+	EXPECT_EQ(row.begin().GetItem().GetJSON(), kLocal);
+}
 
 // ASAN randomly breaks on coroutines here
 #ifndef REINDEX_WITH_ASAN

@@ -209,16 +209,17 @@ type NamespaceMemStat struct {
 		CacheSize int64 `json:"cache_size"`
 		// Total memory size, occupied by index optimizer (in bytes)
 		IndexOptimizerMemory int64 `json:"index_optimizer_memory"`
-		// Total memory size, occupied by the AsyncStorage (in bytes)
+		// Sum of ProxySize and AsyncBatchesSize in bytes
 		InmemoryStorageSize int64 `json:"inmemory_storage_size"`
 	} `json:"total"`
 	// Summary of total async storage memory consumption
 	Storage struct {
 		// Total memory size, occupied by synchronous proxy map of the AsyncStorage (in bytes)
 		ProxySize int64 `json:"proxy_size"`
-		// Total memory consumption of async batches in the AsyncStorage (in bytes)
-		// TODO: Uncomment affter calculation async batches size in the AsyncStorage
-		// AsyncBatchesSize int64 `json:"async_batches_size"`
+		// Estimated serialized size in bytes of queued batches, excluding the batch being written
+		AsyncBatchesSize int64 `json:"async_batches_size"`
+		// Number of queued put and delete operations, excluding the batch being written
+		AsyncUpdatesCount int64 `json:"async_updates_count"`
 	} `json:"storage"`
 
 	// Replication status of namespace
@@ -248,6 +249,8 @@ type NamespaceMemStat struct {
 			// IsPrimary is false on a RAFT member when an external async source owns this namespace. Clients can only
 			// read the namespace, including on the secondary leader.
 			IsPrimary bool `json:"is_primary"`
+			// SourceServerID identifies the external node replicating this namespace to the RAFT cluster.
+			SourceServerID *int `json:"source_server_id,omitempty"`
 		} `json:"clusterization_status"`
 	} `json:"replication,omitempty"`
 	// Indexes memory statistic
@@ -345,6 +348,30 @@ type PerfStat struct {
 	MaxLatencyUs int64 `json:"max_latency_us"`
 	// Standard deviation of latency values
 	LatencyStddev float64 `json:"latency_stddev"`
+}
+
+// FlushPerfStat holds performance statistics for asynchronous storage flushes.
+type FlushPerfStat struct {
+	// Number of flushes that wrote at least one batch
+	TotalCount int64 `json:"total_count"`
+	// Number of flushes in the last completed second
+	LastSecCount int64 `json:"last_sec_count"`
+	// Average flush latency in microseconds
+	TotalAvgLatencyUs int64 `json:"total_avg_latency_us"`
+	// Average flush latency in microseconds in the last completed second
+	LastSecAvgLatencyUs int64 `json:"last_sec_avg_latency_us"`
+	// Minimum flush latency in microseconds
+	MinLatencyUs int64 `json:"min_latency_us"`
+	// Maximum flush latency in microseconds
+	MaxLatencyUs int64 `json:"max_latency_us"`
+	// Latency of the most recent flush in microseconds
+	LastFlushLatencyUs int64 `json:"last_flush_latency_us"`
+	// Total number of updates written to storage
+	TotalFlushedUpdatesCount int64 `json:"total_flushed_updates_count"`
+	// Number of updates written in the last completed second
+	LastSecFlushedUpdatesCount int64 `json:"last_sec_flushed_updates_count"`
+	// Number of updates written by the most recent flush
+	LastFlushedUpdatesCount int64 `json:"last_flushed_updates_count"`
 }
 
 // TxPerfStat is information about transactions performance statistics
@@ -485,6 +512,8 @@ type NamespacePerfStat struct {
 	Selects PerfStat `json:"selects"`
 	// Performance statistics for transactions
 	Transactions TxPerfStat `json:"transactions"`
+	// Performance statistics for asynchronous storage flushes
+	Flushes FlushPerfStat `json:"flushes"`
 	// Performance statistics for JOINs cache
 	JoinCache LRUCachePerfStat `json:"join_cache"`
 	// Performance statistics for CountCached aggregation cache
@@ -763,6 +792,9 @@ type DBNamespacesConfig struct {
 	// 0 - disables synchronous storage flush. In this case storage will be flushed in background thread only
 	// Default value is 20000
 	SyncStorageFlushLimit int `json:"sync_storage_flush_limit"`
+	// Maximum estimated size of an async storage chunk in bytes. A larger operation gets its own chunk.
+	// The default of 0 keeps only the 11000-operation limit.
+	StorageFlushChunkSizeBytes int `json:"storage_flush_chunk_size_bytes"`
 	// Delay between last namespace update and background ANN-indexes storage cache creation. Storage cache is required for ANN-indexes for faster startup
 	// 0 - disables background cache creation (cache will still be created on the database shutdown)
 	// Default value is 5000 ms
@@ -957,6 +989,7 @@ func DefaultDBNamespaceConfig(namespace string) *DBNamespacesConfig {
 		MaxIterationsIdSetPreResult:   20000,
 		ANNStorageCacheBuildTimeoutMs: 5000,
 		SyncStorageFlushLimit:         20000,
+		StorageFlushChunkSizeBytes:    0,
 		CacheConfig:                   cacheCfg,
 	}
 }

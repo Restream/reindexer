@@ -44,6 +44,7 @@ static void traced_delete_mt(const void* ptr) {
 	}
 }
 
+#ifndef __APPLE__
 static void traced_new(const void* ptr, size_t size) {
 	if (ptr && size) {
 		tracer.traced_new(reindexer::alloc_ext::instance()->GetAllocatedSize(const_cast<void*>(ptr)));
@@ -55,8 +56,13 @@ static void traced_delete(const void* ptr) {
 		tracer.traced_delete(reindexer::alloc_ext::instance()->GetAllocatedSize(const_cast<void*>(ptr)));
 	}
 }
+#endif	// !__APPLE__
 
 void allocdebug_init() {
+#ifdef __APPLE__
+	// The per-thread counters are thread_local, which the hooks cannot use on macOS.
+	allocdebug_init_mt();
+#else
 	if (reindexer::alloc_ext::TCMallocIsAvailable() && reindexer::alloc_ext::TCMallocHooksAreAvailable()) {
 		std::ignore = reindexer::alloc_ext::MallocHook_AddNewHook(traced_new);
 		std::ignore = reindexer::alloc_ext::MallocHook_AddDeleteHook(traced_delete);
@@ -65,6 +71,7 @@ void allocdebug_init() {
 		logFmt(LogWarning,
 			   "Reindexer was compiled with GPerf tools, but tcmalloc was not successfully linked. Malloc new hook is unavailable");
 	}
+#endif
 }
 
 void allocdebug_init_mt() {

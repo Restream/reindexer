@@ -49,6 +49,15 @@ void CjsonTreeLoader::loadArrayIndexed(Serializer& rdser, const ConstPayload& pv
 
 	auto count = rdser.GetVarUInt();
 	int& cnt = fieldsoutcnt_[indexNum];
+	if (f.IsFloatVector() && f.IsArray() && pv.GetFieldLen(indexNum) == 0) {
+		assertrx_dbg(count == 0);
+		assertrx_dbg(cnt == 0);
+		// An empty vector array has no payload element, unlike a single empty vector.
+		TreeNode& array = node.AddArray(tagName, 0);
+		array.SetIndex(indexNum);
+		array.SetHomogeneousArray(true);
+		return;
+	}
 	f.Type().EvaluateOneOf(
 		[&](KeyValueType::Bool) { loadIndexedArrayValues<bool>(node, indexNum, pv, tagName, count); },
 		[&](KeyValueType::Int) { loadIndexedArrayValues<int>(node, indexNum, pv, tagName, count); },

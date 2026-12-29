@@ -1,7 +1,7 @@
 #pragma once
 
 #include <string_view>
-#include "core/enums.h"
+#include "core/tag_name_index.h"
 #include "vendor/frozen/string.h"
 #include "vendor/frozen/unordered_map.h"
 

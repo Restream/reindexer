@@ -1,6 +1,8 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include <limits>
 #include <tuple>
+#include <type_traits>
 #include "core/cjson/cjsonbuilder.h"
 #include "core/cjson/jsonbuilder.h"
 #include "core/cjson/jsondecoder.h"
@@ -253,6 +255,89 @@ TEST(JSONParsingTest, ItemTrailingData) {
 			EXPECT_EQ(endp, batchData.data() + std::string_view(R"({"id":1})").size()) << json << "; unsafe: " << unsafe;
 			EXPECT_EQ(batchItem["id"].As<int>(), 1) << json << "; unsafe: " << unsafe;
 		}
+	}
+}
+
+namespace {
+
+template <typename T, typename... Args>
+T readNumber(std::string_view number, Args... args) {
+	const std::string json = R"({"v":)" + std::string(number) + "}";
+	gason::JsonParser parser;
+	const auto root = parser.Parse(std::string_view(json));
+	return root["v"].As<T>(args...);
+}
+
+}  // namespace
+
+// The bounds are compared before the number narrows to T.
+TEST(JSONParsingTest, BoundsBeforeNarrowing) {
+	EXPECT_EQ(readNumber<uint32_t>("4294967295"), std::numeric_limits<uint32_t>::max());
+	EXPECT_THROW(readNumber<uint32_t>("4294967296"), gason::Exception);
+	EXPECT_THROW(readNumber<int32_t>("3000000000"), gason::Exception);
+	EXPECT_THROW(readNumber<int32_t>("-2147483649"), gason::Exception);
+	EXPECT_THROW(readNumber<uint8_t>("300"), gason::Exception);
+	EXPECT_THROW(readNumber<uint16_t>("65536", uint16_t(0), 1, 65535), gason::Exception);
+	EXPECT_EQ(readNumber<int64_t>("-9223372036854775808"), std::numeric_limits<int64_t>::min());
+	EXPECT_EQ(readNumber<uint64_t>("18446744073709551615"), std::numeric_limits<uint64_t>::max());
+	EXPECT_EQ(readNumber<uint32_t>("5.7"), 5u);
+	EXPECT_EQ(readNumber<int32_t>("-5.7"), -5);
+
+	try {
+		std::ignore = readNumber<uint32_t>("4294967297");
+		ADD_FAILURE();
+	} catch (const gason::Exception& e) {
+		EXPECT_EQ(std::string_view(e.what()), "Value of 'v' - 4294967297 is out of bounds: [0,4294967295]");
+	}
+}
+
+template <typename T>
+class [[nodiscard]] JSONFloatingPointParsingTest : public ::testing::Test {};
+
+using JsonFloatingPointTypes = ::testing::Types<float, double>;
+TYPED_TEST_SUITE(JSONFloatingPointParsingTest, JsonFloatingPointTypes);
+
+TYPED_TEST(JSONFloatingPointParsingTest, LimitRoundTrip) {
+	constexpr TypeParam maxValue = std::numeric_limits<TypeParam>::max();
+	for (const TypeParam value : {maxValue, -maxValue}) {
+		reindexer::WrSerializer ser;
+		ser << value;
+		EXPECT_EQ(readNumber<TypeParam>(ser.Slice()), value) << ser.Slice();
+	}
+}
+
+TYPED_TEST(JSONFloatingPointParsingTest, RejectsOverflow) {
+	const std::string overflow = std::is_same_v<TypeParam, float> ? "3.5e+38" : "1.8e+308";
+	EXPECT_THROW(readNumber<TypeParam>(overflow), gason::Exception);
+	EXPECT_THROW(readNumber<TypeParam>("-" + overflow), gason::Exception);
+	EXPECT_THROW(readNumber<TypeParam>("1e400"), gason::Exception);
+}
+
+TYPED_TEST(JSONFloatingPointParsingTest, ExplicitBounds) {
+	EXPECT_EQ(readNumber<TypeParam>("5.0", TypeParam(0), 0.0, 5.0), TypeParam(5));
+	EXPECT_THROW(readNumber<TypeParam>("5.0000001", TypeParam(0), 0.0, 5.0), gason::Exception);
+	EXPECT_THROW(readNumber<TypeParam>("-5.0000001", TypeParam(0), -5.0), gason::Exception);
+}
+
+// WrSerializer writes an unsigned value as a signed one, so a negative number keeps its bits in an unsigned type.
+TEST(JSONParsingTest, NegativeNumberKeepsBitsInUnsignedType) {
+	EXPECT_EQ(readNumber<uint32_t>("-1"), std::numeric_limits<uint32_t>::max());
+	EXPECT_EQ(readNumber<uint64_t>("-1"), std::numeric_limits<uint64_t>::max());
+	EXPECT_THROW(readNumber<uint32_t>("-1", reindexer::CheckUnsigned_True), gason::Exception);
+
+	for (const uint64_t value : {uint64_t(0xFFFFFFFFFFFFFFF0), uint64_t(1) << 63, uint64_t(42)}) {
+		reindexer::WrSerializer ser;
+		ser << "{\"v\":" << value << "}";
+		gason::JsonParser parser;
+		const auto root = parser.Parse(ser.Slice());
+		EXPECT_EQ(root["v"].As<uint64_t>(), value) << ser.Slice();
+	}
+	for (const uint32_t value : {uint32_t(0xFFFFFFF0), uint32_t(7)}) {
+		reindexer::WrSerializer ser;
+		ser << "{\"v\":" << value << "}";
+		gason::JsonParser parser;
+		const auto root = parser.Parse(ser.Slice());
+		EXPECT_EQ(root["v"].As<uint32_t>(), value) << ser.Slice();
 	}
 }
 

@@ -255,8 +255,7 @@ bool Snippet::Process(ItemRef& res, const PayloadType& plType, const FtFuncStruc
 
 	init(func);
 
-	FtCtx::Ptr ftctx = reindexer::static_ctx_pointer_cast<FtCtx>(func.ctx);
-	auto& dataFtCtx = *(reindexer::static_ctx_pointer_cast<FtCtxAreaData<Area>>(ftctx->GetData()));
+	auto& dataFtCtx = *(reindexer::static_ctx_pointer_cast<FtCtxAreaData<Area>>(func.ctx));
 
 	if (!dataFtCtx.holders.has_value()) {
 		return false;
@@ -297,7 +296,7 @@ bool Snippet::Process(ItemRef& res, const PayloadType& plType, const FtFuncStruc
 		std::string resultString;
 		resultString.reserve(data.size());
 
-		RecalcZoneHelper recalcZoneHelper(data, ftctx->GetData()->splitter, after_, before_, leftBound_, rightBound_);
+		RecalcZoneHelper recalcZoneHelper(data, dataFtCtx.splitter, after_, before_, leftBound_, rightBound_);
 		if (needAreaStr_) {
 			buildResultWithPrefix(recalcZoneHelper, areasByArrayIdxs_[arrIdx], data, resultString);
 		} else {

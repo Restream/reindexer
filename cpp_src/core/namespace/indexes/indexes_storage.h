@@ -3,6 +3,7 @@
 #include <memory>
 #include <span>
 #include <vector>
+#include "core/index/index.h"
 #include "metadata.h"
 
 namespace reindexer {

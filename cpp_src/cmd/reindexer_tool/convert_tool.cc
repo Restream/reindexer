@@ -1,4 +1,6 @@
 #include "convert_tool.h"
+#include <algorithm>
+#include "core/embedding/model_registry.h"
 #include "core/reindexer.h"
 #include "core/storage/storagefactory.h"
 #include "core/system_ns_names.h"
@@ -10,6 +12,7 @@
 namespace reindexer_tool {
 
 using reindexer::datastorage::StorageType;
+using reindexer::embedding::ModelRegistry;
 
 const char kStoragePlaceholderFilename[] = ".reindexer.storage";
 const std::string kBuiltinPrefix = "builtin://";
@@ -21,6 +24,16 @@ StorageTypeOpt getOpt(StorageType type) {
 		return kStorageTypeOptLevelDB;
 	}
 	return kStorageTypeOptRocksDB;
+}
+
+// Whether the embedders directory holds a cache of the embedders, that is, anything besides the models directory.
+bool hasEmbeddersCache(const std::string& embeddersPath) {
+	std::vector<reindexer::fs::DirEntry> entries;
+	if (reindexer::fs::ReadDir(embeddersPath, entries) < 0) {
+		return true;
+	}
+	return std::any_of(entries.begin(), entries.end(),
+					   [](const reindexer::fs::DirEntry& entry) { return entry.name != ModelRegistry::kModelsDirName; });
 }
 
 }  // namespace
@@ -41,6 +54,17 @@ Error ConvertTool::ConvertStorage(std::string_view dsn, std::string_view convert
 
 		if (pathParts.empty()) {
 			return Error(errParams, "Invalid DSN format for convertation: {}. Empty database name.", dsn);
+		}
+
+		// A database with models is refused before anything changes, the previous backup included.
+		bool hasModels = false;
+		if (Error err = ModelRegistry::HasModels(std::string(path), hasModels); !err.ok()) {
+			return err;
+		}
+		if (hasModels) {
+			return Error(errParams, "Unable to convert '{}': the database has models in '{}', and their conversion is not supported yet",
+						 path,
+						 reindexer::fs::JoinPath(std::string(path), reindexer::kEmbeddersPseudoNamespace, ModelRegistry::kModelsDirName));
 		}
 
 		std::string_view dbName = pathParts.back();
@@ -102,8 +126,7 @@ Error ConvertTool::ConvertStorage(std::string_view dsn, std::string_view convert
 
 			for (auto& ns : foundNs) {
 				if (ns.name == reindexer::kEmbeddersPseudoNamespace) {
-					// contains not only . and ..
-					if (ns.internalFilesCount > 2) {
+					if (hasEmbeddersCache(reindexer::fs::JoinPath(std::string(path), ns.name))) {
 						std::cout << "Warning: " << reindexer::kEmbeddersPseudoNamespace
 								  << " namespace can not be converted. Embedders cache will be lost after conversion." << std::endl;
 					}

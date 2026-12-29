@@ -23,8 +23,13 @@ void Aggregation::Insert(State& state) {
 }
 
 void Aggregation::RegisterAllCases() {
+#ifdef REINDEX_WITH_TSAN
+	constexpr size_t kItems = 10'000;
+#else
+	constexpr size_t kItems = 100'000;
+#endif
 	// NOLINTBEGIN(*cplusplus.NewDeleteLeaks)
-	Register("Insert", &Aggregation::Insert<100000>, this)->Iterations(1);
+	Register("Insert", &Aggregation::Insert<kItems>, this)->Iterations(1);
 	Register("Facet", &Aggregation::Facet, this);
 	Register("MultiFacet", &Aggregation::MultiFacet, this);
 	Register("ArrayFacet", &Aggregation::ArrayFacet, this);

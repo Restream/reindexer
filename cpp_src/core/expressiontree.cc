@@ -1,5 +1,5 @@
 #include "expressiontree.h"
-#include "core/namespace/namespaceimpl.h"
+#include "core/index/index.h"
 #include "core/nsselecter/querypreprocessor.h"
 #include "core/sorting/sortexpression.h"
 
@@ -81,7 +81,7 @@ public:
 
 	MergeResult Merge(QueryEntry& entry, uint16_t dst, uint16_t src, std::optional<OpType> nextOp, Changed) {
 		if (entry.IsFieldIndexed() && !entry.ForcedSortOptEntry()) {
-			const Index& index = *qPreproc_.ns_.indexes()[entry.IndexNo()];
+			const Index& index = *qPreproc_.context_.indexes[entry.IndexNo()];
 			if (index.IsFulltext() || index.IsFloatVector()) {
 				return MergeResult::NotMerged;
 			}
@@ -104,8 +104,8 @@ public:
 					const auto orderedFlag = index.IsOrdered() ? MergeOrdered::Yes : MergeOrdered::No;
 					const auto mergeRes =
 						IsComposite(index.Type())
-							? qPreproc_.mergeQueryEntries<ValuesType::Composite>(iidxRef - 1, src, orderedFlag, qPreproc_.ns_.payloadType(),
-																				 index.Fields())
+							? qPreproc_.mergeQueryEntries<ValuesType::Composite>(
+								  iidxRef - 1, src, orderedFlag, qPreproc_.context_.metadata.GetPayloadType(), index.Fields())
 							: qPreproc_.mergeQueryEntries<ValuesType::Scalar>(iidxRef - 1, src, orderedFlag, indexOpts.collateOpts_);
 					if (mergeRes == MergeResult::Annihilated) {
 						iidxRef = 0;

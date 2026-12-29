@@ -14,13 +14,14 @@
 #include "knn_raw_result.h"
 #include "sort/pdqsort.hpp"
 #include "tools/blas_extension.h"
-#include "tools/cpucheck.h"
 #include "tools/logger.h"
 #include "tools/normalize.h"
 
 #include <cstddef>
 #include <limits>
 #include <numeric>
+#include <type_traits>
+#include <variant>
 
 #ifdef RX_WITH_OPENMP
 #include <omp.h>
@@ -142,6 +143,9 @@ void IvfIndex::del(FloatVectorId id, MustExist mustExist) {
 	}
 }
 
+template <bool isArray>
+using IvfRowIds = std::conditional_t<isArray, fast_hash_set<IdType>, std::monostate>;
+
 struct [[nodiscard]] IVFSearchArgsKnn {
 	const float* keyData;
 	size_t k;
@@ -155,7 +159,7 @@ static h_vector<float, 128> search(base_idset& idset, const IVFSearchArgsKnn& ar
 	h_vector<faiss::idx_t, 128> ids(args.k);
 	h_vector<float, 128> dists(args.k);
 	map->search(1, args.keyData, args.k, dists.data(), ids.data(), &args.params);
-	fast_hash_set<IdType> addedIds;
+	[[maybe_unused]] IvfRowIds<isArray> addedIds;
 	if constexpr (isArray) {
 		addedIds.reserve(args.k);
 	}
@@ -228,7 +232,7 @@ static h_vector<float, 128> search(base_idset& idset, const IVFSearchArgsKnn& ar
 	h_vector<float, 128> dists;
 	dists.reserve(size);
 
-	fast_hash_set<IdType> addedIds;
+	[[maybe_unused]] IvfRowIds<isArray> addedIds;
 	if constexpr (isArray) {
 		addedIds.reserve(size);
 	}
@@ -280,7 +284,7 @@ static IvfKnnRawResult searchRaw(const IVFSearchArgsKnn& args, const auto& map, 
 	auto& ids = rawResults.Ids();
 	auto& dists = rawResults.Dists();
 
-	fast_hash_set<IdType> addedIds;
+	[[maybe_unused]] IvfRowIds<isArray> addedIds;
 	if constexpr (isArray) {
 		addedIds.reserve(size);
 	}

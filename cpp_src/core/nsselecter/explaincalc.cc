@@ -148,11 +148,6 @@ RX_NO_INLINE static std::string buildPreselectDescription(const joins::PreSelect
 							"using preselected_rows, because joined query contains nested JOIN and joined query's "
 							"expected max iterations count of {} is less than max_iterations_idset_preresult limit of {}",
 							props.qresMaxIterations, props.maxIterationsIdSetPreSelect);
-					case joins::PreSelect::ValuesOptimizationStatus::DisabledByArithmeticExpression:
-						return fmt::format(
-							"using preselected_rows, because joined query contains a WHERE arithmetic expression and its "
-							"expected max iterations count of {} is less than max_iterations_idset_preresult limit of {}",
-							props.qresMaxIterations, props.maxIterationsIdSetPreSelect);
 					case joins::PreSelect::ValuesOptimizationStatus::Enabled:
 						return fmt::format(
 							"using preselected_rows, because joined query's expected max iterations count of {} is less than "
@@ -214,8 +209,8 @@ static std::string addToJSON(JsonBuilder& builder, const joins::ItemsProcessor& 
 			if (js.PreSelectResults().properties) {
 				jsonSel.Put("description"sv, buildPreselectDescription(js.PreSelectResults()));
 			}
-			if (!js.ExplainOneSelect().empty()) {
-				jsonSel.Raw("explain_select"sv, js.ExplainOneSelect());
+			if (!js.ExplainSelect().empty()) {
+				jsonSel.Raw("explain_select"sv, js.ExplainSelect());
 			}
 			break;
 		}
@@ -429,7 +424,7 @@ std::string SelectIteratorContainer::explainJSON(const_iterator begin, const_ite
 				jsonSel.Put("cost"sv, std::round(c.Cost(iters)));
 				jsonSel.Put("method"sv, "scan"sv);
 				jsonSel.Put("matched"sv, c.GetMatchedCount(it->operation == OpNot));
-				jsonSel.Put("type"sv, std::is_same_v<FieldsComparator, decltype(c)> ? "TwoFieldsComparison"sv : "Comparator"sv);
+				jsonSel.Put("type"sv, std::is_same_v<FieldsComparator, T> ? "TwoFieldsComparison"sv : "Comparator"sv);
 				name << opName(it->operation, it == begin) << c.Name();
 			},
 			[&](const ArithmeticComparator& c) {

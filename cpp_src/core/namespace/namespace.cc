@@ -1,10 +1,13 @@
 #include "namespace.h"
+#include <functional>
+#include "bgnamespacedeleter.h"
 #include "core/querystat.h"
 #include "snapshot/snapshothandler.h"
 #include "snapshot/snapshotrecord.h"
 #include "tools/flagguard.h"
 #include "tools/fsops.h"
 #include "tools/logger.h"
+#include "tools/scope_guard.h"
 
 namespace reindexer {
 
@@ -23,108 +26,142 @@ void Namespace::CommitTransaction(LocalTransaction& tx, LocalQueryResults& resul
 	QueryStatCalculator statCalculator(long_actions::MakeLogger(tx, params, wasCopied), params.thresholdUs >= 0);
 
 	PerfStatCalculatorMT txCommitCalc(commitStatsCounter_, enablePerfCounters);
-	if (needNamespaceCopy(nsl, tx)) {
-		PerfStatCalculatorMT calc(nsl->updatePerfCounter_, enablePerfCounters);
-
+	// Iteration-scoped locks and counters point into *nsl: it is replaced only before they are created or between iterations
+	for (;; nsl = atomicLoadMainNs()) {
+		if (!needNamespaceCopy(nsl, tx)) {
+			break;
+		}
+		const auto calcStart = system_clock_w::now();
 		auto clonerLck = statCalculator.CreateLock<contexted_unique_lock>(clonerMtx_, ctx.rdxContext);
 
 		nsl = ns_;
 		auto nslName = nsl->GetName(ctx.rdxContext);
-		if (needNamespaceCopy(nsl, tx) &&
-			(tx.GetSteps().size() >= static_cast<uint32_t>(txSizeToAlwaysCopy_.load(std::memory_order_relaxed)) ||
-			 isExpectingSelectsOnNamespace(nsl, ctx))) {
-			NamespaceImpl::Ptr nsCopy;
-
-			PerfStatCalculatorMT nsCopyCalc(copyStatsCounter_, enablePerfCounters);
-			calc.SetCounter(nsl->updatePerfCounter_);
-			calc.LockHit();
-			logFmt(LogTrace, "Namespace::CommitTransaction creating copy for ({})", nslName);
-			hasCopy_.store(true, std::memory_order_release);
-			CounterGuardAIR32 cg(nsl->cancelCommitCnt_);
-			const auto tmStart = system_clock_w::now();
-			system_clock_w::time_point tmAwaitIdleStart, tmCopyStart, tmCommitStart, tmOptimizeStart, tmWarmupStart, tmWarmupEnd;
-			try {
-				auto nsRlck = statCalculator.CreateLock(*nsl, &NamespaceImpl::rLock, ctx.rdxContext);
-				tx.ValidatePK(nsl->pkFields());
-
-				using StorageLock = decltype(statCalculator)::LoggableLock<AsyncStorage::FullLock>;
-				auto storageLock = nsl->storage_.LockForCopy<StorageLock>(statCalculator);
-
-				// Await background optimization. It's already canceled by cancelCommitCnt_ at this moment
-				tmAwaitIdleStart = system_clock_w::now();
-				nsl->indexOptimizer_.AwaitIdle(ctx.rdxContext);
-				tmCopyStart = system_clock_w::now();
-
-				auto lvectorIndexes = nsl->getVectorIndexes();
-				nsCopy.reset(new NamespaceImpl(
-					*nsl, !lvectorIndexes.empty() ? tx.CalculateNewCapacity(nsl->itemsCount()) : nsl->itemsCount(), storageLock));
-				cg.Reset();
-				nsCopyCalc.HitManualy();
-				NsContext nsCtx(ctx);
-				nsCtx.isCopiedNsRequest = true;
-				tmCommitStart = system_clock_w::now();
-				nsCopy->CommitTransaction(tx, result, nsCtx, statCalculator);
-				tmOptimizeStart = system_clock_w::now();
-				nsCopy->optimizeIndexes(nsCtx);
-				tmWarmupStart = system_clock_w::now();
-				nsCopy->warmupFtIndexes();
-				tmWarmupEnd = system_clock_w::now();
-				// Record writes may fail before ownership is transferred. Keep the source namespace alive in that case.
-				nsCopy->storage_.InheritUpdatesFrom(nsl->storage_, storageLock);
-
-				calc.SetCounter(nsCopy->updatePerfCounter_);
-				nsl->markReadOnly();
-				atomicStoreMainNs(std::move(nsCopy));
-				wasCopied = true;  // NOLINT(*deadcode.DeadStores)
-				hasCopy_.store(false, std::memory_order_release);
-				if (!ns_->isTemporary() && !nsCtx.IsInSnapshot()) {
-					// If commit happens in ns copy, then the copier have to handle replication
-					const auto replWard = ctx.rdxContext.BeforeSimpleState(Activity::WaitReplication);
-					auto err = ns_->observers_.SendUpdate(
-						updates::UpdateRecord{updates::URType::CommitTx, ns_->name_, ns_->wal_.LastLSN(), ns_->repl_.nsVersion,
-											  ctx.EmitterServerId()},
-						// NOLINTNEXTLINE(rx-perf-lambda-to-std-function-allocation)
-						[&clonerLck, &storageLock, &nsRlck]() RX_NO_THREAD_SAFETY_ANALYSIS {
-							storageLock.unlock();
-							nsRlck.unlock();
-							clonerLck.unlock();
-						},
-						ctx.rdxContext);
-					if (!err.ok()) {
-						throw Error(errUpdateReplication, err.what());
-					}
-				}
-			} catch (Error& e) {
-				logFmt(LogInfo, "Namespace::CommitTransaction copying tx for ({}) was terminated by exception:'{}'", nslName, e.what());
-				calc.Disable();
-				result.Clear();
-				hasCopy_.store(false, std::memory_order_release);
-				throw;
-			} catch (...) {
-				logFmt(LogInfo, "Namespace::CommitTransaction copying tx for ({}) was terminated by unknown exception", nslName);
-				calc.Disable();
-				result.Clear();
-				hasCopy_.store(false, std::memory_order_release);
-				throw;
-			}
-			logFmt(LogInfo,
-				   "Namespace::CommitTransaction copying tx for ({}) has succeed, total time: {} us, await locks: {} us, "
-				   "await idle: {} us, copy time: {} us, commit transaction: {} us, optimize indexes: {} us, warmup ft indexes: {} us",
-				   nslName, ElapsedUs(tmStart, system_clock_w::now()), ElapsedUs(tmStart, tmAwaitIdleStart),
-				   ElapsedUs(tmAwaitIdleStart, tmCopyStart), ElapsedUs(tmCopyStart, tmCommitStart),
-				   ElapsedUs(tmCommitStart, tmOptimizeStart), ElapsedUs(tmOptimizeStart, tmWarmupStart),
-				   ElapsedUs(tmWarmupStart, tmWarmupEnd));
-			if (clonerLck.owns_lock()) {
-				nsl = ns_;
-				clonerLck.unlock();
-				statCalculator.LogFlushDuration(nsl->storage_, &AsyncStorage::TryForceFlush);
-			} else {
-				statCalculator.LogFlushDuration(getMainNs()->storage_, &AsyncStorage::TryForceFlush);
-			}
-			return;
-		} else {
-			calc.Disable();
+		if (!(needNamespaceCopy(nsl, tx) &&
+			  (tx.GetSteps().size() >= static_cast<uint32_t>(txSizeToAlwaysCopy_.load(std::memory_order_relaxed)) ||
+			   isExpectingSelectsOnNamespace(nsl, ctx)))) {
+			break;
 		}
+
+		CounterGuardAIR32 cg(nsl->cancelCommitCnt_);
+		const auto tmStart = system_clock_w::now();
+		system_clock_w::time_point tmAwaitIdleStart, tmCopyStart, tmCommitStart, tmOptimizeStart, tmWarmupStart, tmWarmupEnd;
+		auto nsRlck = statCalculator.CreateLock(*nsl, &NamespaceImpl::rLock, ctx.rdxContext);
+		try {
+			if (nsl->checkWriteAdmission(ctx.rdxContext, true)) {
+				auto name = nsl->name_;
+				// Drop both locks before the wait. Leader initial sync deadlocks otherwise: a non-tx snapshot
+				// chunk takes exclusive dataWLock, and a tx chunk enters this CommitTransaction and takes clonerMtx_.
+				cg.Reset();
+				nsRlck.unlock();
+				clonerLck.unlock();
+				nsl->locker_.Syncer().AwaitInitialSync(name, ctx.rdxContext);
+				continue;
+			}
+		} catch (const Error& e) {
+			cg.Reset();
+			if (nsRlck.owns_lock()) {
+				nsRlck.unlock();
+			}
+			if (clonerLck.owns_lock()) {
+				clonerLck.unlock();
+			}
+			if (e.code() != errNamespaceInvalidated) {
+				throw;
+			}
+			std::this_thread::yield();
+			continue;
+		}
+
+		// Must outlive calc: after the publication calc counts into nsCopy, which a concurrent copying tx may replace
+		NamespaceImpl::Ptr nsCopy;
+		PerfStatCalculatorMT calc(nsl->updatePerfCounter_, calcStart, enablePerfCounters);
+		PerfStatCalculatorMT nsCopyCalc(copyStatsCounter_, enablePerfCounters);
+		calc.LockHit();
+		logFmt(LogTrace, "Namespace::CommitTransaction creating copy for ({})", nslName);
+		hasCopy_.store(true, std::memory_order_release);
+		auto copyGuard = MakeScopeGuard([this]() noexcept { hasCopy_.store(false, std::memory_order_release); });
+		try {
+			tx.ValidatePK(nsl->pkFields());
+
+			using StorageLock = decltype(statCalculator)::LoggableLock<AsyncStorage::FullLock>;
+			auto storageLock = nsl->storage_.LockForCopy<StorageLock>(statCalculator);
+
+			// Await background optimization. It's already canceled by cancelCommitCnt_ at this moment
+			tmAwaitIdleStart = system_clock_w::now();
+			nsl->indexOptimizer_.AwaitIdle(ctx.rdxContext);
+			tmCopyStart = system_clock_w::now();
+
+			auto lvectorIndexes = nsl->getVectorIndexes();
+			nsCopy.reset(new NamespaceImpl(*nsl, !lvectorIndexes.empty() ? tx.CalculateNewCapacity(nsl->itemsCount()) : nsl->itemsCount(),
+										   storageLock));
+			cg.Reset();
+			nsCopyCalc.HitManualy();
+			NsContext nsCtx(ctx);
+			nsCtx.isCopiedNsRequest = true;
+			tmCommitStart = system_clock_w::now();
+			nsCopy->CommitTransaction(tx, result, nsCtx, statCalculator);
+			tmOptimizeStart = system_clock_w::now();
+			nsCopy->optimizeIndexes(nsCtx);
+			tmWarmupStart = system_clock_w::now();
+			nsCopy->warmupFtIndexes();
+			tmWarmupEnd = system_clock_w::now();
+
+			// Lock the private copy without a cancellation point. Once published, it must block writers until CommitTx is queued.
+			const RdxContext publishCtx;
+			auto copyRlck = nsCopy->rLock(publishCtx);
+
+			// Record writes may fail before ownership is transferred. Keep the source namespace alive in that case.
+			nsCopy->storage_.InheritUpdatesFrom(nsl->storage_, storageLock);
+
+			calc.SetCounter(nsCopy->updatePerfCounter_);
+			nsl->markReadOnly();
+			auto replacedNs = atomicExchangeMainNs(nsCopy);
+			assertrx_dbg(replacedNs == nsl);
+			bgDeleter_.Add(std::move(replacedNs));
+			wasCopied = true;  // NOLINT(*deadcode.DeadStores)
+			hasCopy_.store(false, std::memory_order_release);
+			// A replication failure may arrive after beforeWait releases clonerMtx_ and another copy starts.
+			copyGuard.Disable();
+			if (!nsCopy->isTemporary() && !nsCtx.IsInSnapshot()) {
+				const auto replWard = ctx.rdxContext.BeforeSimpleState(Activity::WaitReplication);
+				const auto beforeWait = [&]() RX_NO_THREAD_SAFETY_ANALYSIS {
+					storageLock.unlock();
+					nsRlck.unlock();
+					copyRlck.unlock();
+					clonerLck.unlock();
+				};
+				updates::UpdateRecord commit{updates::URType::CommitTx, nsCopy->name_, nsCopy->wal_.LastLSN(), nsCopy->repl_.nsVersion,
+											 ctx.EmitterServerId()};
+				auto err = nsCopy->observers_.SendUpdate(std::move(commit), std::cref(beforeWait), ctx.rdxContext);
+				if (!err.ok()) {
+					throw Error(errUpdateReplication, err.what());
+				}
+			}
+		} catch (Error& e) {
+			logFmt(LogInfo, "Namespace::CommitTransaction copying tx for ({}) was terminated by exception:'{}'", nslName, e.what());
+			calc.Disable();
+			result.Clear();
+			throw;
+		} catch (...) {
+			logFmt(LogInfo, "Namespace::CommitTransaction copying tx for ({}) was terminated by unknown exception", nslName);
+			calc.Disable();
+			result.Clear();
+			throw;
+		}
+		logFmt(LogInfo,
+			   "Namespace::CommitTransaction copying tx for ({}) has succeed, total time: {} us, await locks: {} us, "
+			   "await idle: {} us, copy time: {} us, commit transaction: {} us, optimize indexes: {} us, warmup ft indexes: {} us",
+			   nslName, ElapsedUs(tmStart, system_clock_w::now()), ElapsedUs(tmStart, tmAwaitIdleStart),
+			   ElapsedUs(tmAwaitIdleStart, tmCopyStart), ElapsedUs(tmCopyStart, tmCommitStart), ElapsedUs(tmCommitStart, tmOptimizeStart),
+			   ElapsedUs(tmOptimizeStart, tmWarmupStart), ElapsedUs(tmWarmupStart, tmWarmupEnd));
+		if (clonerLck.owns_lock()) {
+			nsRlck.unlock();
+			clonerLck.unlock();
+			statCalculator.LogFlushDuration(nsCopy->storage_, &AsyncStorage::TryForceFlush);
+		} else {
+			statCalculator.LogFlushDuration(getMainNs()->storage_, &AsyncStorage::TryForceFlush);
+		}
+		return;
 	}
 	nsFuncWrapper<&NamespaceImpl::CommitTransaction>(tx, result, ctx, statCalculator);
 }

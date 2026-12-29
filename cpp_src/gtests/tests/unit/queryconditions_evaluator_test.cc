@@ -33,9 +33,11 @@ protected:
 			int index = 0;
 			if (pt.FieldByName(field.FieldName(), index)) {
 				const auto type = pt.Field(index).Type();
-				field.SetIndexData(index, field.FieldName(), FieldsSet{index}, type, type, {});
+				field.SetIndexData(index, field.FieldName(), FieldsSet{index}, type, type, pt.Field(index).IsArray(), {});
 			} else {
-				field.SetField(FieldsSet{tm.path2tag(field.FieldName())});
+				FieldsSet fields;
+				fields.PushBack(tm.path2tag(field.FieldName()));
+				field.SetField(std::move(fields));
 			}
 		};
 		for (size_t i = 0; i < entries.Size(); ++i) {
@@ -290,7 +292,7 @@ TEST_F(QueryConditionsEvaluatorApi, CompositeNanMatchesSelectComparator) {
 		const auto query = Query(ns).Where("pair", test.condition, test.values);
 		QueryEntries entries{Impl(query).Entries()};
 		auto& entry = entries.Get<QueryEntry>(0);
-		entry.SetIndexData(0, "pair", FieldsSet{fields}, KeyValueType::Composite{}, KeyValueType::Composite{},
+		entry.SetIndexData(0, "pair", FieldsSet{fields}, KeyValueType::Composite{}, KeyValueType::Composite{}, IsArray_False,
 						   {KeyValueType::Int{}, KeyValueType::Double{}});
 		IndexingCondition::VerifyQueryEntry(entry, nullptr, pt);
 		const auto evaluator = QueryConditionsEvaluator::PrepareForEvaluation(entries, pt);
@@ -354,7 +356,7 @@ TEST_F(QueryConditionsEvaluatorApi, CompositeHashNanDoesNotMatch) {
 		EXPECT_EQ(ids(rt.Select(query)), test.expected);
 		QueryEntries entries{Impl(query).Entries()};
 		auto& entry = entries.Get<QueryEntry>(0);
-		entry.SetIndexData(0, "pair", FieldsSet{fields}, KeyValueType::Composite{}, KeyValueType::Composite{},
+		entry.SetIndexData(0, "pair", FieldsSet{fields}, KeyValueType::Composite{}, KeyValueType::Composite{}, IsArray_False,
 						   {KeyValueType::Int{}, KeyValueType::Double{}});
 		IndexingCondition::VerifyQueryEntry(entry, nullptr, pt);
 		const auto evaluator = QueryConditionsEvaluator::PrepareForEvaluation(entries, pt);

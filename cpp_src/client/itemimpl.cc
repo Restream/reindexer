@@ -2,6 +2,7 @@
 #include "client/queryresults.h"
 #include "client/reindexerimpl.h"
 #include "client/rpcclient.h"
+#include "core/query/query.h"
 
 namespace reindexer {
 namespace client {

@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <chrono>
+#include <limits>
 #include <set>
 #include <utility>
 #include <vector>
@@ -9,7 +10,6 @@
 #include "core/namespace/itemsloader.h"
 #include "core/namespace/snapshot/snapshot.h"
 #include "core/system_ns_names.h"
-#include "json_helpers.h"
 #include "reindexertestapi.h"
 #include "tools/fsops.h"
 #include "vendor/gason/gason.h"
@@ -925,34 +925,23 @@ TEST_F(FtIndexingConditionApi, RejectsIndexingConditionReferencingFloatVectorInd
 	EXPECT_NE(updateErr.whatStr().find("must not reference float vector index 'embedding'"), std::string::npos);
 }
 
-TEST_F(FtIndexingConditionApi, RejectsIndexingConditionWithFunctions) {
-	const struct [[nodiscard]] TestCase {
-		std::string_view condition;
-		std::string_view error;
-	} cases[] = {
-		{.condition = "id = now()", .error = "Invalid indexing_condition: Function 'now' is not supported"},
-		{.condition = "flat_array_len(arr) > 0", .error = "Invalid indexing_condition: Function 'flat_array_len' is not supported"},
-		{.condition = "type = 'series' AND (id = now())", .error = "Invalid indexing_condition: Function 'now' is not supported"},
-		{.condition = "type = 'series' AND (flat_array_len(arr) > 0)",
-		 .error = "Invalid indexing_condition: Function 'flat_array_len' is not supported"},
-		{.condition = "id = flat_array_len(arr)", .error = "Invalid indexing_condition: arithmetic expressions are not supported"},
-		{.condition = "now() = id", .error = "Invalid indexing_condition: arithmetic expressions are not supported"},
-	};
+TEST_F(FtIndexingConditionApi, RejectsNonDeterministicIndexingConditionFunctions) {
 	UpsertItem(1, "series", "function token");
 	UpsertItem(2, "episode", "function token");
 	ASSERT_EQ(SelectByTitle("function").Count(), 1);
 
-	for (const auto& test : cases) {
-		SCOPED_TRACE(test.condition);
-		IndexDef newIdx{"notes", {"notes"}, "text", "string", IndexOpts{}, 0, std::string(test.condition)};
+	for (const auto condition : {"id = now()", "now() = id", "type = 'series' AND (id = now())", "score + now() > id", "score > id + now()",
+								 "type = 'series' AND (now() * 0 + 1 > score)"}) {
+		SCOPED_TRACE(condition);
+		IndexDef newIdx{"notes", {"notes"}, "text", "string", IndexOpts{}, 0, condition};
 		const auto addErr = reindexer->AddIndex(kNs, newIdx);
 		EXPECT_EQ(addErr.code(), errParams) << addErr.what();
-		EXPECT_EQ(addErr.whatStr(), test.error);
+		EXPECT_NE(addErr.whatStr().find("Function 'now' is not supported"), std::string::npos) << addErr.what();
 
-		IndexDef existingIdx{"title", {"title"}, "text", "string", IndexOpts{}, 0, std::string(test.condition)};
+		IndexDef existingIdx{"title", {"title"}, "text", "string", IndexOpts{}, 0, condition};
 		const auto updateErr = reindexer->UpdateIndex(kNs, existingIdx);
 		EXPECT_EQ(updateErr.code(), errParams) << updateErr.what();
-		EXPECT_EQ(updateErr.whatStr(), test.error);
+		EXPECT_NE(updateErr.whatStr().find("Function 'now' is not supported"), std::string::npos) << updateErr.what();
 		EXPECT_EQ(SelectByTitle("function").Count(), 1);
 	}
 
@@ -1286,8 +1275,8 @@ TEST_F(FtIndexingConditionApi, SingleComponentCompositeMatchesScalarFields) {
 
 TEST_F(FtIndexingConditionApi, BoundaryConditionsMatchWhereOnRebuildAndInsert) {
 	AddIndex(kNs, IndexDef{"indexed_y", {"indexed_y"}, "hash", "int", IndexOpts{}.Array()});
+	AddIndex(kNs, IndexDef{"indexed_x", {"indexed_x"}, "hash", "string", IndexOpts{}.Array()});
 	constexpr std::string_view kLikeError = "For condition LIKE fields should be of string type";
-	constexpr std::string_view kRangeError = "For condition range second field should be an array of 2 values";
 	const struct [[nodiscard]] TestCase {
 		std::string_view condition;
 		std::string_view fields;
@@ -1314,18 +1303,30 @@ TEST_F(FtIndexingConditionApi, BoundaryConditionsMatchWhereOnRebuildAndInsert) {
 		{.condition = "x LIKE y", .fields = R"("x":["series",null],"y":"s%")", .count = 0, .error = kLikeError},
 		{.condition = "x LIKE 's%'", .fields = R"("x":[123,"series"])", .count = 1},
 		{.condition = "x LIKE 's%'", .fields = R"("x":["series",123])", .count = 1},
+		{.condition = "indexed_x LIKE 's%'", .fields = R"("indexed_x":[null,"series"])", .count = 1},
+		{.condition = "indexed_x LIKE 's%'", .fields = R"("indexed_x":["series",null])", .count = 1},
+		{.condition = "indexed_x LIKE 's%'", .fields = R"("indexed_x":[null])", .count = 0},
 		{.condition = "x RANGE y", .fields = R"("x":[0,1],"y":[1,2])", .count = 1},
 		{.condition = "x RANGE y", .fields = R"("x":[],"y":[1,2])", .count = 0},
 		{.condition = "x RANGE y", .fields = R"("x":[0,3],"y":[1,2])", .count = 0},
 		{.condition = "x RANGE y", .fields = R"("x":2.0,"y":[1,2])", .count = 1},
 		{.condition = "x RANGE y", .fields = R"("x":"1","y":[1,2])", .count = 0},
 		{.condition = "x RANGE y", .fields = R"("x":[null,1],"y":[1,2])", .count = 1},
-		{.condition = "x RANGE y", .fields = R"("x":1,"y":[1,2,0])", .count = 1},
-		{.condition = "x RANGE y", .fields = R"("x":1,"y":[])", .count = 0, .error = kRangeError},
-		{.condition = "x RANGE y", .fields = R"("x":1,"y":[1])", .count = 0, .error = kRangeError},
-		{.condition = "x RANGE y", .fields = R"("x":1,"y":[null,2])", .count = 0, .error = kRangeError},
-		{.condition = "x RANGE y", .fields = R"("x":1,"y":[1,null])", .count = 0, .error = kRangeError},
-		{.condition = "x RANGE y", .fields = R"("x":[],"y":[])", .count = 0, .error = kRangeError},
+		{.condition = "x RANGE y", .fields = R"("x":1,"y":[1,2,0])", .count = 0},
+		{.condition = "x RANGE y", .fields = R"("x":1,"y":[])", .count = 0},
+		{.condition = "x RANGE y", .fields = R"("x":1,"y":[1])", .count = 0},
+		{.condition = "x RANGE y", .fields = R"("x":1,"y":[null,2])", .count = 0},
+		{.condition = "x RANGE y", .fields = R"("x":1,"y":[1,null])", .count = 0},
+		{.condition = "x RANGE y", .fields = R"("x":[],"y":[])", .count = 0},
+		{.condition = "x RANGE y", .fields = R"("x":5,"y":["1","10"])", .count = 0},
+		{.condition = "x RANGE y", .fields = R"("x":"m","y":["a","z"])", .count = 1},
+		{.condition = "x RANGE y", .fields = R"("x":"m","y":["z","a"])", .count = 0},
+		{.condition = "id RANGE indexed_y", .fields = R"("indexed_y":[0,1])", .count = 1},
+		{.condition = "id RANGE indexed_y", .fields = R"("indexed_y":[2,3])", .count = 0},
+		{.condition = "id RANGE indexed_y", .fields = R"("indexed_y":[0,1,2])", .count = 0},
+		{.condition = "id RANGE indexed_y", .fields = R"("indexed_y":[1])", .count = 0},
+		{.condition = "id RANGE indexed_y", .fields = R"("indexed_y":[])", .count = 0},
+		{.condition = "id RANGE indexed_y", .fields = R"("x":1)", .count = 0},
 		{.condition = "x RANGE (1,2)", .fields = R"("x":[0,1])", .count = 1},
 		{.condition = "x RANGE (1,2)", .fields = R"("x":[])", .count = 0},
 		{.condition = "x RANGE (1,2)", .fields = R"("x":[0,3])", .count = 0},
@@ -1422,6 +1423,154 @@ TEST_F(FtIndexingConditionApi, BoundaryConditionsMatchWhereOnRebuildAndInsert) {
 			EXPECT_EQ(Select(Query(kNs)).Count(), 0);
 		}
 	}
+}
+
+TEST_F(FtIndexingConditionApi, RangeRequiresArrayIndexOnTheRight) {
+	AddIndex(kNs, IndexDef{"scalar_y", {"scalar_y"}, "hash", "int", IndexOpts{}});
+	AddIndex(kNs, IndexDef{"array_y", {"array_y"}, "hash", "int", IndexOpts{}.Array()});
+	constexpr std::string_view kError =
+		"Condition RANGE requires an array field on the right side, but indexed field 'scalar_y' is not an array";
+
+	const IndexDef newIdx{"notes", {"notes"}, "text", "string", IndexOpts{}, 0, "id RANGE scalar_y"};
+	const auto addErr = reindexer->AddIndex(kNs, newIdx);
+	EXPECT_EQ(addErr.code(), errParams) << addErr.what();
+	EXPECT_EQ(addErr.whatStr(), kError);
+
+	const IndexDef existingIdx{"title", {"title"}, "text", "string", IndexOpts{}, 0, "id RANGE scalar_y"};
+	const auto updateErr = reindexer->UpdateIndex(kNs, existingIdx);
+	EXPECT_EQ(updateErr.code(), errParams) << updateErr.what();
+	EXPECT_EQ(updateErr.whatStr(), kError);
+
+	UpdateIndex(kNs, IndexDef{"title", {"title"}, "text", "string", IndexOpts{}, 0, "id RANGE loose_y"});
+	UpdateIndex(kNs, IndexDef{"title", {"title"}, "text", "string", IndexOpts{}, 0, "id RANGE array_y"});
+	const auto toScalarErr = reindexer->UpdateIndex(kNs, IndexDef{"array_y", {"array_y"}, "hash", "int", IndexOpts{}});
+	EXPECT_EQ(toScalarErr.code(), errParams) << toScalarErr.what();
+	EXPECT_NE(toScalarErr.whatStr().find("indexed field 'array_y' is not an array"), std::string::npos) << toScalarErr.what();
+
+	constexpr std::string_view kDocuments[]{
+		R"json({"id":1,"type":"series","title":"range token","array_y":[0,5]})json",
+		R"json({"id":2,"type":"series","title":"range token","array_y":[5,10]})json",
+		R"json({"id":3,"type":"series","title":"range token","array_y":[0,1,5]})json",
+		R"json({"id":4,"type":"series","title":"range token"})json",
+		R"json({"id":5,"type":"series","title":"range token","array_y":[0,7,8]})json",
+		R"json({"id":6,"type":"series","title":"range token","array_y":[6]})json",
+		R"json({"id":7,"type":"series","title":"range token","array_y":[10,0]})json",
+		R"json({"id":8,"type":"series","title":"range token","array_y":[2,4]})json",
+		R"json({"id":9,"type":"series","title":"range token","array_y":[1,2]})json",
+	};
+	const auto upsertDocuments = [&] {
+		for (const auto json : kDocuments) {
+			UpsertJSON(kNs, json);
+		}
+	};
+	const auto idsOf = [](const QueryResults& qr) {
+		std::set<int> ids;
+		for (auto it : qr) {
+			ids.insert(it.GetItem()["id"].As<int>());
+		}
+		return ids;
+	};
+	upsertDocuments();
+	EXPECT_EQ(idsOf(SelectByTitle("range")), std::set<int>{1});
+
+	const std::pair<std::string_view, std::set<int>> conditions[]{
+		{"3 RANGE array_y", {1, 8}},
+		{"3+0 RANGE array_y", {1, 8}},
+		{"flat_array_len(array_y) RANGE array_y", {1, 8, 9}},
+	};
+	for (const auto& [condition, expected] : conditions) {
+		SCOPED_TRACE(condition);
+		UpdateIndex(kNs, IndexDef{"title", {"title"}, "text", "string", IndexOpts{}, 0, std::string{condition}});
+		EXPECT_EQ(idsOf(SelectByTitle("range")), expected);
+		EXPECT_EQ(idsOf(Select(Query::FromSQL(fmt::format("SELECT * FROM {} WHERE {}", kNs, condition)))), expected);
+		TruncateNamespace(kNs);
+		upsertDocuments();
+		EXPECT_EQ(idsOf(SelectByTitle("range")), expected);
+	}
+}
+
+TEST_F(FtIndexingConditionApi, RangeUsesCollationOfTheLeftIndex) {
+	AddIndex(kNs, IndexDef{"name", {"name"}, "hash", "string", IndexOpts{}.SetCollateMode(CollateASCII)});
+	AddIndex(kNs, IndexDef{"names", {"names"}, "hash", "string", IndexOpts{}.Array()});
+	UpsertJSON(kNs, R"json({"id":1,"type":"series","title":"range token","name":"M","names":["a","z"]})json");
+	UpsertJSON(kNs, R"json({"id":2,"type":"series","title":"range token","name":"x","names":["b","c"]})json");
+	UpdateIndex(kNs, IndexDef{"title", {"title"}, "text", "string", IndexOpts{}, 0, "name RANGE names"});
+	UpsertJSON(kNs, R"json({"id":3,"type":"series","title":"range token","name":"m","names":["A","Z"]})json");
+	UpsertJSON(kNs, R"json({"id":4,"type":"series","title":"range token","name":"y","names":["b","c"]})json");
+
+	const auto idsOf = [](const QueryResults& qr) {
+		std::set<int> ids;
+		for (auto it : qr) {
+			ids.insert(it.GetItem()["id"].As<int>());
+		}
+		return ids;
+	};
+	EXPECT_EQ(idsOf(SelectByTitle("range")), (std::set<int>{1, 3}));
+	EXPECT_EQ(idsOf(Select(Query::FromSQL(fmt::format("SELECT * FROM {} WHERE name RANGE names", kNs)))), (std::set<int>{1, 3}));
+}
+
+TEST_F(FtIndexingConditionApi, ValuesOnTheLeftAreValidatedAgainstCollateUTF8FieldOnTheRight) {
+	AddIndex(kNs, IndexDef{"utf8_bounds", {"utf8_bounds"}, "hash", "string", IndexOpts{}.Array().SetCollateMode(CollateUTF8)});
+	AddIndex(kNs, IndexDef{"bounds", {"bounds"}, "hash", "string", IndexOpts{}.Array()});
+	constexpr std::string_view kInvalidUTF8 = "\xC1\xA1";
+	constexpr std::string_view kError = "Invalid UTF8 string passed to index with CollateUTF8 mode";
+
+	for (const auto& condition :
+		 {fmt::format("'{}' RANGE utf8_bounds", kInvalidUTF8), fmt::format("('m', '{}') RANGE utf8_bounds", kInvalidUTF8),
+		  fmt::format("('m', '{}') ALLSET utf8_bounds", kInvalidUTF8)}) {
+		SCOPED_TRACE(condition);
+		const auto addErr = reindexer->AddIndex(kNs, IndexDef{"notes", {"notes"}, "text", "string", IndexOpts{}, 0, condition});
+		EXPECT_EQ(addErr.code(), errParams) << addErr.what();
+		EXPECT_EQ(addErr.whatStr(), kError);
+		const auto updateErr = reindexer->UpdateIndex(kNs, IndexDef{"title", {"title"}, "text", "string", IndexOpts{}, 0, condition});
+		EXPECT_EQ(updateErr.code(), errParams) << updateErr.what();
+		EXPECT_EQ(updateErr.whatStr(), kError);
+	}
+
+	UpdateIndex(kNs, IndexDef{"title", {"title"}, "text", "string", IndexOpts{}, 0, fmt::format("'{}' RANGE bounds", kInvalidUTF8)});
+	UpsertJSON(kNs, R"json({"id":1,"type":"series","title":"range token","bounds":["a","z"]})json");
+	EXPECT_EQ(SelectByTitle("range").Count(), 0);
+	UpdateIndex(kNs, IndexDef{"title", {"title"}, "text", "string", IndexOpts{}, 0, "'m' RANGE utf8_bounds"});
+	UpsertJSON(kNs, R"json({"id":2,"type":"series","title":"range token","utf8_bounds":["a","z"]})json");
+	EXPECT_EQ(SelectByTitle("range").Count(), 1);
+}
+
+TEST_F(FtIndexingConditionApi, ConditionValuesAreValidatedForCollateUTF8Index) {
+	AddIndex(kNs, IndexDef{"utf8_name", {"utf8_name"}, "hash", "string", IndexOpts{}.SetCollateMode(CollateUTF8)});
+	AddIndex(kNs, IndexDef{"utf8_tags", {"utf8_tags"}, "tree", "string", IndexOpts{}.Array().SetCollateMode(CollateUTF8)});
+	AddIndex(kNs, IndexDef{"plain_name", {"plain_name"}, "hash", "string", IndexOpts{}});
+	constexpr std::string_view kInvalidUTF8 = "\xC1\xA1";
+	constexpr std::string_view kError = "Invalid UTF8 string passed to index with CollateUTF8 mode";
+
+	for (const auto& condition :
+		 {fmt::format("utf8_name = '{}'", kInvalidUTF8), fmt::format("'{}' = utf8_name", kInvalidUTF8),
+		  fmt::format("utf8_name IN ('m', '{}')", kInvalidUTF8), fmt::format("utf8_name > '{}'", kInvalidUTF8),
+		  fmt::format("utf8_name LIKE '{}%'", kInvalidUTF8), fmt::format("utf8_tags RANGE ('a', '{}')", kInvalidUTF8),
+		  fmt::format("utf8_tags ALLSET ('a', '{}')", kInvalidUTF8),
+		  fmt::format("id = 1 OR (id > 0 AND utf8_name = '{}')", kInvalidUTF8)}) {
+		SCOPED_TRACE(condition);
+		QueryResults qr;
+		const auto whereErr = SelectErr(Query::FromSQL(fmt::format("SELECT * FROM {} WHERE {}", kNs, condition)), qr);
+		EXPECT_EQ(whereErr.code(), errParams) << whereErr.what();
+		EXPECT_EQ(whereErr.whatStr(), kError);
+		const auto addErr = reindexer->AddIndex(kNs, IndexDef{"notes", {"notes"}, "text", "string", IndexOpts{}, 0, condition});
+		EXPECT_EQ(addErr.code(), errParams) << addErr.what();
+		EXPECT_EQ(addErr.whatStr(), kError);
+		const auto updateErr = reindexer->UpdateIndex(kNs, IndexDef{"title", {"title"}, "text", "string", IndexOpts{}, 0, condition});
+		EXPECT_EQ(updateErr.code(), errParams) << updateErr.what();
+		EXPECT_EQ(updateErr.whatStr(), kError);
+	}
+
+	UpdateIndex(kNs, IndexDef{"title", {"title"}, "text", "string", IndexOpts{}, 0, fmt::format("plain_name = '{}'", kInvalidUTF8)});
+	const auto toUTF8Err =
+		reindexer->UpdateIndex(kNs, IndexDef{"plain_name", {"plain_name"}, "hash", "string", IndexOpts{}.SetCollateMode(CollateUTF8)});
+	EXPECT_EQ(toUTF8Err.code(), errParams) << toUTF8Err.what();
+	EXPECT_NE(toUTF8Err.whatStr().find(kError), std::string::npos) << toUTF8Err.what();
+
+	UpdateIndex(kNs, IndexDef{"title", {"title"}, "text", "string", IndexOpts{}, 0, "utf8_name = 'привет'"});
+	UpsertJSON(kNs, R"json({"id":1,"type":"series","title":"utf token","utf8_name":"привет"})json");
+	UpsertJSON(kNs, R"json({"id":2,"type":"series","title":"utf token","utf8_name":"пока"})json");
+	EXPECT_EQ(SelectByTitle("utf").Count(), 1);
 }
 
 TEST_F(FtIndexingConditionApi, PreparedIndexedAllSetMatchesWhereOnRebuildAndInsert) {
@@ -1608,7 +1757,7 @@ TEST(FtIndexingCondition, CompositeNormalizationPreservesNullValues) {
 	pt.Add({KeyValueType::Int{}, "score", {"score"}, IsArray_False});
 	pt.Add({KeyValueType::Int{}, "id", {"id"}, IsArray_False});
 	QueryEntry entry{"score_id", CondEq, VariantArray{}};
-	entry.FieldData().SetIndexData(0, "score_id", FieldsSet{0, 1}, KeyValueType::Composite{}, KeyValueType::Composite{},
+	entry.FieldData().SetIndexData(0, "score_id", FieldsSet{0, 1}, KeyValueType::Composite{}, KeyValueType::Composite{}, IsArray_False,
 								   {KeyValueType::Int{}, KeyValueType::Int{}});
 	// Set values directly: the QueryEntry constructor rewrites an equality to NULL as IS NULL.
 	entry.SetCondAndValues(CondEq, VariantArray{Variant{}});
@@ -1656,14 +1805,161 @@ TEST_F(FtIndexingConditionApi, CompositeConstantConversionsMatchWhere) {
 	EXPECT_EQ(restored.begin().GetItem()["id"].As<int>(), 1);
 }
 
-TEST_F(FtIndexingConditionApi, RejectsIndexingConditionWithArithmetic) {
-	for (const auto condition : {"score + 1 > 0", "score > id + 1", "type = 'series' AND (score + 1 > id * 2)"}) {
-		SCOPED_TRACE(condition);
-		IndexDef ftIdx{"notes", {"notes"}, "text", "string", IndexOpts{}, 0, condition};
-		const auto err = reindexer->AddIndex(kNs, ftIdx);
-		EXPECT_EQ(err.code(), errParams) << err.what();
-		EXPECT_TRUE(err.whatStr().starts_with("Invalid indexing_condition:")) << err.what();
+TEST_F(FtIndexingConditionApi, SupportsIndexingConditionExpressions) {
+	enum class [[nodiscard]] CheckWhere { Yes, No };
+	UpsertJSON(
+		kNs,
+		R"json({"id":1,"type":"series","score":3,"threshold":2,"arr":[10],"other":[7],"offset":1,"limit":1,"title":"expression token","notes":"expression token"})json");
+	UpsertJSON(
+		kNs,
+		R"json({"id":2,"type":"series","score":2,"threshold":2,"arr":[],"other":[7],"offset":0,"limit":0,"title":"expression token","notes":"expression token"})json");
+	UpsertJSON(
+		kNs,
+		R"json({"id":3,"type":"episode","score":5,"threshold":3,"arr":[10,20,30],"other":[7,8,9],"offset":0,"limit":2,"title":"expression token","notes":"expression token"})json");
+	UpsertJSON(
+		kNs,
+		R"json({"id":4,"type":"series","score":1,"threshold":2,"arr":[10,20],"other":[7],"offset":0,"limit":1,"title":"expression token","notes":"expression token"})json");
+	constexpr std::string_view kLongIn = "IN (20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 2, 0, 2)";
+	const struct [[nodiscard]] TestCase {
+		std::string condition;
+		std::set<int> ids;
+		CheckWhere checkWhere{CheckWhere::Yes};
+	} cases[] = {
+		{.condition = "id = flat_array_len(arr)", .ids = {1, 3}},
+		{.condition = "flat_array_len(arr) > 0", .ids = {1, 3, 4}},
+		{.condition = "flat_array_len(arr) > 1.5", .ids = {3, 4}},
+		{.condition = "flat_array_len(arr) = 1.5", .ids = {}},
+		{.condition = "flat_array_len(arr) = '2'", .ids = {4}},
+		{.condition = "flat_array_len(arr) + 0 = '2'", .ids = {4}},
+		{.condition = "flat_array_len(arr) = true", .ids = {1}},
+		{.condition = "flat_array_len(arr) <= 1.5", .ids = {1, 2}},
+		{.condition = "flat_array_len(arr) IN (0, 1.5, 3.0)", .ids = {2, 3}},
+		{.condition = fmt::format("flat_array_len(arr) {}", kLongIn), .ids = {2, 4}},
+		{.condition = fmt::format("flat_array_len(arr) + 0 {}", kLongIn), .ids = {2, 4}},
+		{.condition = fmt::format("flat_array_len(arr) / 2 {}", kLongIn), .ids = {2}},
+		{.condition = "flat_array_len(arr) RANGE (1.5, 3.0)", .ids = {3, 4}},
+		{.condition = "flat_array_len(arr) = 4294967296", .ids = {}},
+		{.condition = "score + 1 >= threshold * 2", .ids = {1, 3}},
+		{.condition = "type = 'series' AND (flat_array_len(arr) + offset > limit)", .ids = {1, 4}},
+		{.condition = "flat_array_len(arr) = flat_array_len(other)", .ids = {1, 3}},
+		{.condition = "NOT (flat_array_len(arr) = 0 OR score + 1 < threshold * 2)", .ids = {1, 3}},
+		// WHERE may reorder predicates; these cases verify the indexing condition's short-circuit evaluation only.
+		{.condition = "flat_array_len(arr) > 0 AND score / flat_array_len(arr) >= 1", .ids = {1, 3}, .checkWhere = CheckWhere::No},
+		{.condition = "flat_array_len(arr) = 0 OR score / flat_array_len(arr) >= 1", .ids = {1, 2, 3}, .checkWhere = CheckWhere::No},
+	};
+	for (const auto& test : cases) {
+		SCOPED_TRACE(test.condition);
+		if (test.checkWhere == CheckWhere::Yes) {
+			std::set<int> whereIds;
+			for (auto it : Select(Query::FromSQL(fmt::format("SELECT * FROM {} WHERE {}", kNs, test.condition)))) {
+				whereIds.insert(it.GetItem()["id"].As<int>());
+			}
+			EXPECT_EQ(whereIds, test.ids);
+		}
+		AddIndex(kNs, IndexDef{"notes", {"notes"}, "text", "string", IndexOpts{}, 0, test.condition});
+		UpdateIndex(kNs, IndexDef{"title", {"title"}, "text", "string", IndexOpts{}, 0, test.condition});
+		for (const auto index : {"title", "notes"}) {
+			std::set<int> ids;
+			for (auto it : Select(Query(kNs).Where(index, CondEq, "expression"))) {
+				ids.insert(it.GetItem()["id"].As<int>());
+			}
+			EXPECT_EQ(ids, test.ids) << index;
+		}
+		DropIndex(kNs, "notes");
 	}
+}
+
+TEST_F(FtIndexingConditionApi, SparseFunctionArgumentsMatchWhereAndIndexingCondition) {
+	AddIndex(kNs, IndexDef{"arr_alias", {"metadata.arr"}, "hash", "int", IndexOpts{}.Sparse().Array()});
+	UpsertJSON(kNs, R"json({"id":1,"score":2,"title":"sparse token"})json");
+	UpsertJSON(kNs, R"json({"id":2,"score":2,"metadata":{"arr":[]},"title":"sparse token"})json");
+	UpsertJSON(kNs, R"json({"id":3,"score":2,"metadata":{"arr":[10]},"title":"sparse token"})json");
+	UpsertJSON(kNs, R"json({"id":4,"score":2,"metadata":{"arr":[10,20]},"title":"sparse token"})json");
+	const auto check = [this](std::string_view condition, const std::set<int>& expected) {
+		for (const auto& query :
+			 {Query::FromSQL(fmt::format("SELECT * FROM {} WHERE {}", kNs, condition)), Query(kNs).Where("title", CondEq, "sparse")}) {
+			std::set<int> ids;
+			for (auto it : Select(query)) {
+				ids.insert(it.GetItem()["id"].As<int>());
+			}
+			EXPECT_EQ(ids, expected) << query.GetSQL();
+		}
+	};
+	for (const std::string_view field : {"arr_alias", "metadata.arr"}) {
+		for (const auto& condition : {fmt::format("flat_array_len({}) > 1.5", field), fmt::format("flat_array_len({}) + 0 > 1.5", field),
+									  fmt::format("score = flat_array_len({})", field)}) {
+			SCOPED_TRACE(condition);
+			UpdateIndex(kNs, IndexDef{"title", {"title"}, "text", "string", IndexOpts{}, 0, condition});
+			ASSERT_NO_FATAL_FAILURE(check(condition, {4}));
+		}
+	}
+	const std::string condition = "flat_array_len(arr_alias) + 0 > 1.5";
+	UpdateIndex(kNs, IndexDef{"title", {"title"}, "text", "string", IndexOpts{}, 0, condition});
+	ASSERT_EQ(Update(Query(kNs).Where("id", CondEq, 3).Set("metadata.arr", {10, 20})), 1);
+	ASSERT_NO_FATAL_FAILURE(check(condition, {3, 4}));
+}
+
+TEST_F(FtIndexingConditionApi, ExpressionRejectsArrayByIndexNameAndJsonPath) {
+	AddIndex(kNs, IndexDef{"numbers_idx", {"numbers"}, "hash", "int", IndexOpts{}.Array()});
+	UpsertJSON(kNs, R"json({"id":1,"type":"series","numbers":[1],"title":"array token"})json");
+	for (const std::string_view field : {"numbers_idx", "numbers"}) {
+		SCOPED_TRACE(field);
+		const auto condition = fmt::format("{} + 1 > 0", field);
+		QueryResults qr;
+		const auto selectErr = reindexer->Select(Query::FromSQL(fmt::format("SELECT * FROM {} WHERE {}", kNs, condition)), qr);
+		EXPECT_FALSE(selectErr.ok());
+		const auto indexErr = reindexer->UpdateIndex(kNs, IndexDef{"title", {"title"}, "text", "string", IndexOpts{}, 0, condition});
+		EXPECT_FALSE(indexErr.ok());
+	}
+	EXPECT_EQ(SelectByTitle("array").Count(), 1);
+}
+
+TEST_F(FtIndexingConditionApi, ReappliesExpressionConditionWhenOperandsChange) {
+	AddIndex(kNs, IndexDef{"array_index", {"metadata.arr"}, "hash", "int", IndexOpts{}.Array()});
+	UpdateIndex(kNs,
+				IndexDef{"title", {"title"}, "text", "string", IndexOpts{}, 0, "flat_array_len(array_index) + score > metadata.limit * 2"});
+	UpsertJSON(kNs, R"json({"id":1,"score":0,"metadata":{"arr":[],"limit":0},"title":"dependency token"})json");
+	EXPECT_EQ(SelectByTitle("dependency").Count(), 0);
+
+	ASSERT_EQ(Update(Query(kNs).Where("id", CondEq, 1).Set("metadata.arr", {1, 2})), 1);
+	EXPECT_EQ(SelectByTitle("dependency").Count(), 1);
+	ASSERT_EQ(Update(Query(kNs).Where("id", CondEq, 1).Set("metadata.limit", {1})), 1);
+	EXPECT_EQ(SelectByTitle("dependency").Count(), 0);
+	ASSERT_EQ(Update(Query(kNs).Where("id", CondEq, 1).Set("score", {1})), 1);
+	EXPECT_EQ(SelectByTitle("dependency").Count(), 1);
+
+	Restart(kNs);
+	EXPECT_EQ(SelectByTitle("dependency").Count(), 1);
+	ASSERT_EQ(Update(Query(kNs).Where("id", CondEq, 1).SetObject("metadata", R"json({"arr":[1],"limit":1})json")), 1);
+	EXPECT_EQ(SelectByTitle("dependency").Count(), 0);
+	ASSERT_EQ(Update(Query(kNs).Where("id", CondEq, 1).Set("metadata.arr", {1, 2})), 1);
+	EXPECT_EQ(SelectByTitle("dependency").Count(), 1);
+}
+
+TEST_F(FtIndexingConditionApi, ExpressionConditionTracksReferencedIndexChanges) {
+	AddIndex(kNs, IndexDef{"array_index", {"metadata.arr"}, "hash", "int", IndexOpts{}.Array()});
+	UpdateIndex(kNs, IndexDef{"title", {"title"}, "text", "string", IndexOpts{}, 0, "flat_array_len(array_index) > score + 1"});
+	UpsertJSON(kNs, R"json({"id":1,"score":0,"metadata":{"arr":[1,2]},"title":"schema token"})json");
+	const auto before = EnumNamespaces(reindexer::EnumNamespacesOpts().WithFilter(kNs));
+	ASSERT_EQ(before.size(), 1);
+
+	for (const auto field : {"array_index", "score"}) {
+		SCOPED_TRACE(field);
+		const auto err = reindexer->DropIndex(kNs, IndexDef{field});
+		EXPECT_EQ(err.code(), errLogic) << err.what();
+		EXPECT_NE(err.whatStr().find("referenced by indexing_condition"), std::string::npos) << err.what();
+	}
+	CheckIndexDefinitions(before[0].indexes);
+	EXPECT_EQ(SelectByTitle("schema").Count(), 1);
+
+	UpdateIndex(kNs, IndexDef{"array_index", {"metadata.other"}, "hash", "int", IndexOpts{}.Array()});
+	EXPECT_EQ(SelectByTitle("schema").Count(), 0);
+	ASSERT_EQ(Update(Query(kNs).Where("id", CondEq, 1).Set("metadata.other", {1, 2})), 1);
+	EXPECT_EQ(SelectByTitle("schema").Count(), 1);
+	UpdateIndex(kNs, IndexDef{"score", {"score"}, "tree", "int64", IndexOpts{}});
+	EXPECT_EQ(SelectByTitle("schema").Count(), 1);
+	ASSERT_EQ(Update(Query(kNs).Where("id", CondEq, 1).Set("score", {2})), 1);
+	EXPECT_EQ(SelectByTitle("schema").Count(), 0);
 }
 
 TEST_F(FtIndexingConditionApi, ArithmeticUpdateReappliesIndexingCondition) {
@@ -2044,6 +2340,48 @@ TEST_F(FtIndexingConditionApi, FailedConditionEvaluationLeavesUpsertStateUnchang
 	ASSERT_EQ(Delete(Query(kNs)), 2);
 	EXPECT_EQ(SelectByTitle("changed").Count(), 0);
 	EXPECT_EQ(SelectByTitle("token").Count(), 0);
+}
+
+TEST_F(FtIndexingConditionApi, FailedExpressionEvaluationPreservesDocumentAndIndex) {
+	UpdateIndex(kNs, IndexDef{"title", {"title"}, "text", "string", IndexOpts{}, 0, "(score + divisor) / divisor > 1"});
+	UpsertJSON(kNs, R"json({"id":1,"score":4,"divisor":2,"title":"original token"})json");
+	ASSERT_EQ(SelectByTitle("original").Count(), 1);
+	const auto stateBefore = GetReplicationState(kNs);
+	const auto checkUnchanged = [this, &stateBefore] {
+		const auto state = GetReplicationState(kNs);
+		EXPECT_EQ(state.lsn, stateBefore.lsn);
+		EXPECT_EQ(state.checksum, stateBefore.checksum);
+		EXPECT_EQ(state.dataCount, stateBefore.dataCount);
+		const auto items = Select(Query(kNs));
+		ASSERT_EQ(items.Count(), 1);
+		const auto item = items.begin().GetItem();
+		EXPECT_EQ(item["divisor"].As<int64_t>(), 2);
+		EXPECT_EQ(item["title"].As<std::string>(), "original token");
+		EXPECT_EQ(SelectByTitle("original").Count(), 1);
+		EXPECT_EQ(SelectByTitle("changed").Count(), 0);
+	};
+	for (const int id : {1, 2}) {
+		SCOPED_TRACE(id);
+		auto item = NewItem(kNs);
+		const std::string json =
+			std::string(R"json({"id":)json") + std::to_string(id) + R"json(,"score":4,"divisor":0,"title":"changed token"})json";
+		ASSERT_TRUE(item.FromJSON(json).ok());
+		const auto err = reindexer->Upsert(kNs, item);
+		EXPECT_EQ(err.code(), errLogic) << err.what();
+		EXPECT_NE(err.whatStr().find("Division by zero"), std::string::npos) << err.what();
+		ASSERT_NO_FATAL_FAILURE(checkUnchanged());
+	}
+	const std::pair<int64_t, std::string_view> failedUpdates[] = {
+		{0, "Division by zero"}, {std::numeric_limits<int64_t>::max(), "Integer overflow in arithmetic expression"}};
+	for (const auto& [divisor, expectedError] : failedUpdates) {
+		SCOPED_TRACE(divisor);
+		QueryResults result;
+		const auto err =
+			reindexer->Update(Query(kNs).Where("id", CondEq, 1).Set("title", {"changed token"}).Set("divisor", {divisor}), result);
+		EXPECT_EQ(err.code(), errLogic) << err.what();
+		EXPECT_NE(err.whatStr().find(expectedError), std::string::npos) << err.what();
+		ASSERT_NO_FATAL_FAILURE(checkUnchanged());
+	}
 }
 
 TEST_F(FtIndexingConditionApi, FailedUpdateRestoresConditionalIndexes) {

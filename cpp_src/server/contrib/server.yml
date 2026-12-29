@@ -8,7 +8,7 @@ info:
   license:
     name: Apache 2.0
     url: https://www.apache.org/licenses/LICENSE-2.0.html
-  version: 5.19.0
+  version: 5.20.0
 servers:
   - url: /api/v1
 tags:
@@ -30,6 +30,8 @@ tags:
     description: Transactions management
   - name: logging
     description: Server logging management
+  - name: embedders
+    description: Embedder models management
 paths:
   /db:
     get:
@@ -1692,6 +1694,221 @@ paths:
               schema:
                 $ref: '#/components/schemas/StatusResponse'
       x-codegen-request-body-name: body
+  /db/{database}/embedders:
+    get:
+      tags:
+        - embedders
+      summary: List embedder models
+      description: |
+        This operation will return the embedder models of the database in name order, with their states and metadata.
+        Embedder models are stored on this node only: replication and sharding do not copy them to other nodes.
+        Requires the data_read role or higher.
+      operationId: getEmbedders
+      parameters:
+        - name: database
+          in: path
+          description: Database name
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Successful operation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Embedders'
+        '403':
+          description: Forbidden
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatusResponse'
+        '404':
+          description: Database not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatusResponse'
+        '500':
+          description: The registry of embedder models of the database is not available, or an unexpected internal error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatusResponse'
+  /db/{database}/embedders/{name}:
+    put:
+      tags:
+        - embedders
+      summary: Upload an embedder model
+      description: |
+        This operation will upload a model container and make it the embedder model with the given name. A model that
+        already has this name is replaced only after the new one has been loaded; until then the old model keeps working.
+
+        The body is streamed to disk: the 'Content-Length' header is required, chunked transfer encoding is not supported.
+        The role, the name, the size, the disk space and the embedding library are checked before the body is read, so
+        with 'Expect: 100-continue' a refused request does not send its body. If no part of the body comes during 60
+        seconds, the upload ends with 408.
+
+        Embedder models are stored on this node only: replication and sharding do not copy them to other nodes.
+        Requires the owner role.
+      operationId: putEmbedder
+      parameters:
+        - name: database
+          in: path
+          description: Database name
+          required: true
+          schema:
+            type: string
+        - name: name
+          in: path
+          description: |
+            Embedder name: letters, digits, '_', '-' and '#', at most 255 bytes. The case is ignored, and the name is stored
+            in lower case.
+          required: true
+          schema:
+            type: string
+        - name: Request-Timeout
+          in: header
+          description: |
+            Time limit for the whole body, in seconds. Without this header the body has no time limit, and only a pause of
+            60 seconds ends the upload.
+          required: false
+          schema:
+            type: integer
+      requestBody:
+        description: Model container, at most 10 GiB
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+        required: true
+      responses:
+        '200':
+          description: Successful operation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatusResponse'
+        '400':
+          description: Invalid name, invalid or ambiguous 'Content-Length' or 'Transfer-Encoding' headers, a container larger
+            than 10 GiB, a broken or unsupported container, a dimension mismatch, a model that the module refuses, or a database
+            without disk storage
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatusResponse'
+        '403':
+          description: Forbidden
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatusResponse'
+        '404':
+          description: Database not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatusResponse'
+        '408':
+          description: No part of the body came during the idle timeout, or the body did not come within 'Request-Timeout'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatusResponse'
+        '409':
+          description: Another upload or deletion of this embedder is in progress. Repeat the request later
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatusResponse'
+        '411':
+          description: The 'Content-Length' header is missing
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatusResponse'
+        '413':
+          description: The 'Content-Length' value does not fit in 64 bits
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatusResponse'
+        '500':
+          description: A chunked body (not supported), not enough free disk space or memory for the model, a failure of the
+            filesystem, the module or the registry of embedder models, or the database was dropped during the upload
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatusResponse'
+        '501':
+          description: The embedding library is not available
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatusResponse'
+    delete:
+      tags:
+        - embedders
+      summary: Delete an embedder model
+      description: |
+        This operation will delete the embedder model and its files. Inferences that are running already finish on it.
+        Embedder models are stored on this node only: replication and sharding do not delete them on other nodes.
+        Requires the owner role.
+      operationId: deleteEmbedder
+      parameters:
+        - name: database
+          in: path
+          description: Database name
+          required: true
+          schema:
+            type: string
+        - name: name
+          in: path
+          description: |
+            Embedder name: letters, digits, '_', '-' and '#', at most 255 bytes. The case is ignored, and the name is stored
+            in lower case.
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Successful operation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatusResponse'
+        '400':
+          description: Invalid name
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatusResponse'
+        '403':
+          description: Forbidden
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatusResponse'
+        '404':
+          description: Embedder or database not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatusResponse'
+        '409':
+          description: Another upload or deletion of this embedder is in progress. Repeat the request later
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatusResponse'
+        '500':
+          description: The registry of embedder models of the database is not available, or an unexpected internal error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatusResponse'
   /db/{database}/protobuf_schema:
     get:
       tags:
@@ -4197,6 +4414,92 @@ components:
         total_items:
           type: integer
           description: Total count of namespaces
+    Embedders:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Embedder'
+        total_items:
+          type: integer
+          description: Total count of embedder models
+    Embedder:
+      type: object
+      description: |
+        An embedder model. Only `name`, `state` and `error` are present when the record of the model in the registry could
+        not be read.
+      required:
+        - name
+        - state
+      properties:
+        name:
+          type: string
+          description: Embedder name, in lower case
+        state:
+          type: string
+          description: |
+            `loaded` - the model is ready for inference; `error` - the model could not be loaded, and `error` tells why
+          enum:
+            - loaded
+            - error
+        error:
+          type: string
+          description: The reason of the `error` state. Present only in this state
+        model_name:
+          type: string
+          description: Name of the source model, `model.name` of the container metadata
+        model_source:
+          type: string
+          description: Origin of the source model, `model.source` of the container metadata. Empty when the metadata has none
+        generation:
+          type: integer
+          format: int64
+          description: Number of the upload of this model. A replacement gets a larger number
+        checksum:
+          type: string
+          description: MD5 of the container without its 64-byte prefix, 32 lower case hex digits
+        dimension:
+          type: integer
+          description: Dimension of the vectors that the model produces
+        pooling:
+          type: string
+          description: Pooling of the token vectors
+          enum:
+            - mean
+            - cls
+            - last_token
+            - none
+        normalize:
+          type: boolean
+          description: Whether the vectors are normalized
+        max_length:
+          type: integer
+          description: The largest number of tokens of one text
+        default_query_prefix:
+          type: string
+          description: Prefix of query texts when the request does not set one
+        default_passage_prefix:
+          type: string
+          description: Prefix of document texts when the request does not set one
+        container_size:
+          type: integer
+          format: int64
+          description: Size of the uploaded container, in bytes
+        unpacked_size:
+          type: integer
+          format: int64
+          description: Size of the model files on disk, in bytes
+        memory_usage_bytes:
+          type: integer
+          format: int64
+          description: |
+            Bytes of the private memory arena of the inference session, as the module reports them. This is not the whole memory
+            of the model. Absent when the model is not loaded or the module did not report the size for this request
+        created_at:
+          type: integer
+          format: int64
+          description: Time of the upload, milliseconds since the Unix epoch
     Namespace:
       type: object
       properties:
@@ -4631,14 +4934,17 @@ components:
             - KNN
         op:
           type: string
-          description: Logic operator
+          description: >-
+            Logical operator for this filter. Defaults to AND.
+            OR has higher precedence than AND, so A AND B OR C means A AND (B OR C).
+            Use nested 'filters' arrays to group conditions explicitly.
           enum:
             - AND
             - OR
             - NOT
         filters:
           type: array
-          description: Filter for results documents
+          description: A group of conditions that acts like parentheses in SQL.
           items:
             $ref: '#/components/schemas/FilterDef'
         join_query:
@@ -5477,16 +5783,17 @@ components:
           default: false
         max_areas_in_doc:
           maximum: 1000000000
-          type: number
+          minimum: -1
+          type: integer
+          default: 5
           description:
-            Max number of highlighted areas for each field in each document (for
-            snippet() and highlight()). '-1' means unlimited
+            Maximum number of areas per field per document for snippet() and highlight(). -1 means unlimited.
         max_total_areas_to_cache:
           maximum: 1000000000
+          default: -1
           type: number
           description:
-            "Max total number of highlighted areas in ft result, when result
-            still remains cacheable. '-1' means unlimited"
+            Maximum total number of areas in fulltext result, when result still remains cacheable. -1 means unlimited
         bm25_config:
           type: object
           properties:
@@ -6310,8 +6617,7 @@ components:
                 'Total memory size, occupation by index optimizer (in bytes)'
             inmemory_storage_size:
               type: integer
-              description:
-                'Total memory size, occupied by the AsyncStorage (in bytes)'
+              description: Sum of storage.proxy_size and storage.async_batches_size in bytes
           description: Summary of total namespace memory consumption
         storage:
           type: object
@@ -6321,6 +6627,14 @@ components:
               description:
                 'Total memory size, occupied by synchronous proxy map of the
                 AsyncStorage (in bytes)'
+            async_batches_size:
+              type: integer
+              format: int64
+              description: Estimated serialized size in bytes of queued batches, excluding the batch being written
+            async_updates_count:
+              type: integer
+              format: int64
+              description: Number of queued put and delete operations, excluding the batch being written
           description: 'Summary of total async storage memory consumption'
         join_cache:
           $ref: '#/components/schemas/JoinCacheMemStats'
@@ -6676,6 +6990,11 @@ components:
                 False on a RAFT member when an external async source owns this namespace.
                 Such namespaces are read-only for clients, including on the secondary leader.
                 Ownership is tracked separately for each namespace.
+            source_server_id:
+              type: integer
+              description:
+                Server ID of the external node replicating this namespace to the RAFT cluster.
+                Omitted when the namespace is primary or the source is unknown.
         checksum:
           type: integer
           description: Checksum of all records in namespace
@@ -6720,6 +7039,8 @@ components:
           $ref: '#/components/schemas/SelectPerfStats'
         transactions:
           $ref: '#/components/schemas/TransactionsPerfStats'
+        flushes:
+          $ref: '#/components/schemas/FlushPerfStats'
         join_cache:
           $ref: '#/components/schemas/LRUCachePerfStats'
         query_count_cache:
@@ -6748,6 +7069,50 @@ components:
               query_embedder:
                 description: Performance statistics for query embedder
                 $ref: '#/components/schemas/EmbedderPerfStat'
+    FlushPerfStats:
+      type: object
+      description: Performance of asynchronous storage flushes. A flush can write multiple batches.
+      properties:
+        total_count:
+          type: integer
+          format: int64
+          description: Number of flushes that wrote at least one batch
+        last_sec_count:
+          type: integer
+          format: int64
+          description: Number of flushes in the last completed second
+        total_avg_latency_us:
+          type: integer
+          format: int64
+          description: Average flush latency in microseconds
+        last_sec_avg_latency_us:
+          type: integer
+          format: int64
+          description: Average flush latency in microseconds in the last completed second
+        min_latency_us:
+          type: integer
+          format: int64
+          description: Minimum flush latency in microseconds
+        max_latency_us:
+          type: integer
+          format: int64
+          description: Maximum flush latency in microseconds
+        last_flush_latency_us:
+          type: integer
+          format: int64
+          description: Latency of the most recent flush in microseconds
+        total_flushed_updates_count:
+          type: integer
+          format: int64
+          description: Total number of updates written to storage
+        last_sec_flushed_updates_count:
+          type: integer
+          format: int64
+          description: Number of updates written in the last completed second
+        last_flushed_updates_count:
+          type: integer
+          format: int64
+          description: Number of updates written by the most recent flush
     CommonPerfStats:
       type: object
       properties:
@@ -7255,6 +7620,17 @@ components:
             updates count is more than sync_storage_flush_limit. 0 - disables
             synchronous storage flush, in this case storage will be flushed in
             background thread only'
+        storage_flush_chunk_size_bytes:
+          minimum: 0
+          maximum: 2147483647
+          default: 0
+          type: integer
+          description:
+            Maximum estimated size of an async storage chunk in bytes. A
+            larger operation gets its own chunk. Zero keeps only the
+            11000-operation limit. This setting takes effect on the next
+            operation and does not trigger a synchronous flush or change
+            buffer recycling.
         ann_storage_cache_build_timeout_ms:
           minimum: 0
           default: 5000
@@ -7776,7 +8152,7 @@ components:
         namespace:
           type: string
           default: '*'
-          description: Omit this field or use `*` to include all namespaces with an upsert embedder.
+          description: Omit this field or use `*` to include all namespaces with an upsert embedder. On a RAFT follower, both forms skip cluster namespaces and log a warning for each one.
         batch_size:
           type: integer
           minimum: 0

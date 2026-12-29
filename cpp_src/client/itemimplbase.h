@@ -4,7 +4,6 @@
 #include "core/keyvalue/float_vectors_holder.h"
 #include "core/keyvalue/variant.h"
 #include "core/payload/payloadiface.h"
-#include "core/query/query.h"
 #include "tools/serilize/serializer.h"
 #include "tools/serilize/wrserializer.h"
 

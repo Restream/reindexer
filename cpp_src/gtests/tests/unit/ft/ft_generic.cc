@@ -1458,6 +1458,60 @@ TEST_P(FTGenericApi, MemoryStatsBreakdown) {
 	checkStats(3, Built::Yes);	// Full rebuild drops the deleted word.
 }
 
+TEST_P(FTGenericApi, DebugRankCacheLimits) {
+	auto cfg = GetDefaultConfig();
+	Init(cfg);
+	std::string text;
+	for (int i = 0; i < 256; ++i) {
+		text += "target filler ";
+	}
+	Add(text);
+
+	const auto plain = Query("nm1").Where("ft3", CondEq, "target").WithRank();
+	const auto debug = Query(plain).AddFunction("ft3=debug_rank()");
+	const auto selectText = [&](const Query& query) {
+		const auto res = rt.Select(query);
+		EXPECT_EQ(res.Count(), 1u);
+		return res.Count() ? res.begin().GetItem()["ft1"].As<std::string>() : std::string{};
+	};
+	const auto cacheSize = [&] { return GetFTIndexMemStats("nm1", "ft3")["idset_cache"]["total_size"].as<size_t>(); };
+	const auto setCacheLimit = [&](size_t bytes) {
+		rt.UpsertJSON(
+			"#config",
+			fmt::format(
+				R"({{"type":"namespaces","namespaces":[{{"namespace":"nm1","cache":{{"ft_index_hits_to_cache":1,"ft_index_cache_size":{}}}}}]}})",
+				bytes));
+	};
+
+	setCacheLimit(1024 * 1024);
+	const auto annotated = selectText(debug);
+	ASSERT_NE(annotated.find("term:target, pattern:target"), std::string::npos);
+	ASSERT_GT(annotated.size(), text.size() + 8192);
+	const size_t debugBytes = cacheSize();
+	ASSERT_GE(debugBytes, annotated.size() - text.size());
+
+	setCacheLimit(debugBytes);
+	ASSERT_EQ(selectText(plain), text);
+	ASSERT_LT(cacheSize(), debugBytes);
+	EXPECT_EQ(selectText(debug), annotated);
+	EXPECT_EQ(cacheSize(), debugBytes);
+
+	const auto checkRankEntryPreserved = [&] {
+		ASSERT_EQ(selectText(plain), text);
+		const size_t rankBytes = cacheSize();
+		ASSERT_GT(rankBytes, 0u);
+		EXPECT_EQ(selectText(debug), annotated);
+		EXPECT_EQ(cacheSize(), rankBytes);
+	};
+	setCacheLimit(debugBytes - 1);
+	checkRankEntryPreserved();
+
+	setCacheLimit(1024 * 1024);
+	cfg.maxTotalAreasToCache = 0;
+	SetFTConfig(cfg);
+	checkRankEntryPreserved();
+}
+
 TEST_P(FTGenericApi, SynonymsMemoryStats) {
 	auto cfg = GetDefaultConfig();
 	cfg.stopWords.clear();
@@ -2095,6 +2149,52 @@ TEST_P(FTGenericApi, MergeLimitConstraints) {
 	cfg.mergeLimit = reindexer::kMaxMergeLimitValue;
 	err = SetFTConfig(cfg, "nm1", "ft3", {"ft1", "ft2"});
 	ASSERT_TRUE(err.ok()) << err.what();
+}
+
+TEST_P(FTGenericApi, MaxAreasInDocConstraints) {
+	constexpr std::string_view kNs = "max_areas_in_doc";
+	const auto storage = reindexer::fs::JoinPath(reindexer::fs::GetTempDir(), "FTGenericApi",
+												 ::testing::UnitTest::GetInstance()->current_test_info()->name());
+	std::ignore = reindexer::fs::RmDirAll(storage);
+	Init(GetDefaultConfig(), 0, storage);
+	rt.OpenNamespace(kNs);
+	rt.DefineNamespaceDataset(kNs, {IndexDeclaration{"id", "hash", "int", IndexOpts().PK(), 0}});
+	const auto index = [this](int maxAreas) {
+		auto cfg = GetDefaultConfig(1);
+		cfg.maxAreasInDoc = maxAreas;
+		return reindexer::IndexDef("text", {"text"}, IndexFastFT, IndexOpts().SetConfig(IndexFastFT, GetFTConfigJSON(cfg, {"text"})));
+	};
+
+	rt.AddIndex(kNs, index(-2));
+
+	rt.UpsertJSON(kNs, R"({"id":1,"text":"alpha beta gap alpha beta gap alpha beta gap alpha beta gap alpha beta gap alpha beta"})");
+	const auto query = Query(kNs).Where("text", CondEq, "'alpha beta'").WithRank();
+	const auto checkAreas = [&](int expected) {
+		const auto plain = rt.Select(query);
+		ASSERT_EQ(plain.Count(), 1u);
+		const auto qr = rt.Select(Query(query).AddFunction("text = highlight(!,!)"));
+		ASSERT_EQ(qr.Count(), 1u);
+		EXPECT_EQ(qr.begin().GetItemRefRanked().Rank(), plain.begin().GetItemRefRanked().Rank());
+		EXPECT_EQ(std::ranges::count(qr.begin().GetItem()["text"].As<std::string>(), '!'), 2 * expected);
+	};
+	checkAreas(6);
+	rt.UpdateIndex(kNs, index(1));
+	checkAreas(1);
+
+	for (int limit : {-1, -2, std::numeric_limits<int>::min(), 0}) {
+		SCOPED_TRACE(limit);
+		rt.UpdateIndex(kNs, index(limit));
+		rt.CloseNamespace(kNs);
+		rt.OpenNamespace(kNs, StorageOpts().Enabled());
+		const auto defs = rt.EnumNamespaces(reindexer::EnumNamespacesOpts().WithFilter(kNs));
+		ASSERT_EQ(defs.size(), 1u);
+		ASSERT_EQ(defs.front().indexes.size(), 2u);
+		const auto& text = defs.front().indexes.back();
+		ASSERT_EQ(text.Name(), "text");
+		gason::JsonParser parser;
+		EXPECT_EQ(parser.Parse(std::string_view(text.Opts().Config()))["max_areas_in_doc"].As<int>(), limit);
+		checkAreas(limit == 0 ? 0 : 6);
+	}
 }
 
 TEST_P(FTGenericApi, IncorrectFieldBoost) {
@@ -3256,6 +3356,44 @@ TEST_P(FTGenericApi, SearchAfterUpdates) {
 	}
 }
 
+TEST_P(FTGenericApi, EmptyPhraseWithBooleanOperatorsAndRanks) {
+	auto cfg = GetDefaultConfig();
+	cfg.fullMatchBoost = 2.0;
+	cfg.synonyms = {{{"asteroid"}, {"meteor"}}};
+	Init(cfg);
+	Add("quartz");
+	Add("quartz nebula");
+	Add("orbit meteor");
+	Add("galaxy");
+
+	const auto selectRanks = [this](std::string_view dsl) {
+		auto results = rt.Select(Query("nm1").Where("ft3", CondEq, dsl).WithRank());
+		std::map<std::string, float> ranks;
+		for (auto it : results.ToLocalQr()) {
+			ranks.emplace(it.GetItem()["ft1"].As<std::string>(), it.GetItemRefRanked().Rank().Value());
+		}
+		return ranks;
+	};
+	const auto optionalRanks = selectRanks("zzyxwv quartz");
+	const auto excludedRanks = selectRanks("quartz -zzyxwv");
+	ASSERT_EQ(optionalRanks.size(), 2u);
+	ASSERT_EQ(excludedRanks.size(), 2u);
+	const auto matchingPhrase = selectRanks(R"("orbit asteroid")");
+	ASSERT_EQ(matchingPhrase.size(), 1u);
+	EXPECT_TRUE(matchingPhrase.contains("orbit meteor"));
+
+	for (const std::string_view phrase : {R"("orbit zzyxwv")", R"("orbit galaxy")", R"("meteor orbit")"}) {
+		SCOPED_TRACE(phrase);
+		EXPECT_TRUE(selectRanks(phrase).empty());
+		EXPECT_TRUE(selectRanks(fmt::format("quartz +{}", phrase)).empty());
+		EXPECT_EQ(selectRanks(fmt::format("{} quartz", phrase)), optionalRanks);
+		EXPECT_EQ(selectRanks(fmt::format("quartz -{}", phrase)), excludedRanks);
+		const auto ranks = selectRanks(fmt::format(R"({} "orbit asteroid")", phrase));
+		ASSERT_EQ(ranks.size(), 1u);
+		EXPECT_TRUE(ranks.contains("orbit meteor"));
+	}
+}
+
 TEST_P(FTGenericApi, PhraseSearchInLargeArray) {
 	const auto cfg = GetDefaultConfig(1);
 	Init(cfg, 0);
@@ -3447,9 +3585,10 @@ TEST(FTCompositeRefreshKey, KeepsBuiltIndexAndReleasesOldPayloadForNaN) {
 	PayloadType pt{"ft_nan"};
 	pt.Add(PayloadFieldType{KeyValueType::String{}, "-tuple", {}, IsArray_False});
 	pt.Add(PayloadFieldType{KeyValueType::Int{}, "extra", {"extra"}, IsArray_False});
-	const TagName scoreTag{1};
-	FieldsSet fields{TagsPath{scoreTag}};
-	fields.push_back(std::string{"score"});
+	TagsMatcher tm;
+	const auto scoreTag = tm.name2tag("score", CanAddField_True);
+	FieldsSet fields;
+	fields.PushBack(TagsPath{scoreTag});
 	const IndexDef def{"search", {"score"}, IndexCompositeFastFT, IndexOpts{}};
 	const auto id = IdType::FromNumber(0);
 
@@ -3467,7 +3606,7 @@ TEST(FTCompositeRefreshKey, KeepsBuiltIndexAndReleasesOldPayloadForNaN) {
 		newPayload.Clone();
 		Payload{pt, newPayload}.Set(1, Variant{1});
 
-		IndexText<PayloadValue> index{def, PayloadType{pt}, FieldsSet{fields}, NamespaceCacheConfigData{}};
+		IndexText<PayloadValue> index{def, PayloadType{pt}, FieldsSet{fields}, tm, NamespaceCacheConfigData{}};
 		bool clearCache = false;
 		std::ignore = index.Upsert(Variant{oldPayload}, id, clearCache);
 		index.CommitFulltext();

@@ -70,8 +70,7 @@ public:
 		emplaceUpdate(k);
 	}
 
-	int64_t commitUpdated(T& idx_map, unsigned sortedIdxCount) {
-		int64_t plainDelta = 0;
+	void commitUpdated(T& idx_map, unsigned sortedIdxCount, int64_t& plainDelta) {
 		for (const auto& valIt : updated_) {
 			auto keyIt = idx_map.find(valIt);
 			assertrx(keyIt != idx_map.end());
@@ -80,7 +79,6 @@ public:
 			assertrx(keyIt->second.Unsorted().Size());
 			plainDelta += int64_t(keyIt->second.Unsorted().PlainHeapSize()) - int64_t(oldPlain);
 		}
-		return plainDelta;
 	}
 
 	void markDeleted(typename T::iterator& k) noexcept {

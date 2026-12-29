@@ -1,6 +1,5 @@
 #include "fieldsset.h"
 #include <sstream>
-#include "core/cjson/tagsmatcher.h"
 #include "core/enums.h"
 
 namespace reindexer {
@@ -9,62 +8,31 @@ namespace reindexer {
 	throw Error(errLogic, "Can not push_back({}) to IndexesFieldsSet. Value must be in scope [-1,{}]", f, kMaxIndexes - 1);
 }
 
-FieldsSet::FieldsSet(const TagsMatcher& tagsMatcher, const h_vector<std::string, 1>& fields) : mask_(0) {
-	for (const std::string& str : fields) {
-		if (auto tagsPath = tagsMatcher.path2tag(str); !tagsPath.empty()) {
-			tagsPaths_.emplace_back(std::move(tagsPath));
-		}
-	}
-}
-
-std::string FieldsSet::ToString(DumpWithMask withMask) const {
+template <concepts::OneOf<TagsPath, TagsPathWithSubscripts> Path>
+std::string FieldsSetImpl<Path>::ToString(DumpWithMask withMask) const {
 	std::stringstream ret;
 	Dump(ret, withMask);
 	return ret.str();
 }
 
-void FieldsSet::throwMaxValueError(int f) {
-	throw Error(errLogic, "Can not push_back({}) to FieldsSet. Value must be in scope [-1,{}]", f, kMaxIndexes - 1);
+template <concepts::OneOf<TagsPath, TagsPathWithSubscripts> Path>
+void FieldsSetImpl<Path>::throwMaxValueError(int f) {
+	throw Error(errLogic, "Can not PushBack({}) to FieldsSet. Value must be in scope [-1,{}]", f, kMaxIndexes - 1);
 }
 
-template <typename Os>
-class [[nodiscard]] FieldsSet::DumpFieldsPath {
-public:
-	DumpFieldsPath(Os& os) noexcept : os_{os} {}
-	void operator()(const TagsPath& tp) const {
-		os_ << '[';
-		for (auto b = tp.cbegin(), it = b, e = tp.cend(); it != e; ++it) {
-			if (it != b) {
-				os_ << ", ";
-			}
-			os_ << it->AsNumber();
-		}
-		os_ << ']';
-	}
-	void operator()(const IndexedTagsPath& tp) const {
-		os_ << '[';
-		for (auto b = tp.cbegin(), it = b, e = tp.cend(); it != e; ++it) {
-			if (it != b) {
-				os_ << ", ";
-			}
-			os_ << '?';
-		}
-		os_ << ']';
-	}
+template <concepts::OneOf<TagsPath, TagsPathWithSubscripts> Path>
+void FieldsSetImpl<Path>::throwMaxPathsError() {
+	throw Error(errLogic, "FieldsSet can reference at most {} JSON paths", kMaxPaths);
+}
 
-private:
-	Os& os_;
-};
-
-template <typename Os>
-void FieldsSet::Dump(Os& os, DumpWithMask withMask) const {
-	const DumpFieldsPath fieldsPathDumper{os};
+template <concepts::OneOf<TagsPath, TagsPathWithSubscripts> Path>
+void FieldsSetImpl<Path>::Dump(std::ostream& os, DumpWithMask withMask) const {
 	os << "{[";
-	for (auto b = begin(), it = b, e = end(); it != e; ++it) {
+	for (auto b = fieldCodes_.cbegin(), it = b, e = fieldCodes_.cend(); it != e; ++it) {
 		if (it != b) {
 			os << ", ";
 		}
-		os << *it;
+		os << (isPath(*it) ? static_cast<int>(IndexValueType::SetByJsonPath) : *it);
 	}
 	os << "], ";
 	if (withMask == DumpWithMask_True) {
@@ -75,19 +43,25 @@ void FieldsSet::Dump(Os& os, DumpWithMask withMask) const {
 		if (it != b) {
 			os << ", ";
 		}
-		std::visit(fieldsPathDumper, *it);
-	}
-	os << "]}";
-	os << "], jsonPaths: [";
-	for (auto b = jsonPaths_.cbegin(), it = b, e = jsonPaths_.cend(); it != e; ++it) {
-		if (it != b) {
-			os << ", ";
+		os << '[';
+		for (bool first = true; const auto& node : *it) {
+			if (!std::exchange(first, false)) {
+				os << ", ";
+			}
+			if constexpr (std::is_same_v<Path, TagsPath>) {
+				os << node.AsNumber();
+			} else if (node.IsTagName()) {
+				os << node.GetTagName().AsNumber();
+			} else {
+				os << '?';
+			}
 		}
-		os << *it;
+		os << ']';
 	}
 	os << "]}";
 }
 
-template void FieldsSet::Dump(std::ostream&, DumpWithMask) const;
+template class FieldsSetImpl<TagsPath>;
+template class FieldsSetImpl<TagsPathWithSubscripts>;
 
 }  // namespace reindexer

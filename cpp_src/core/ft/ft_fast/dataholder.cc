@@ -112,10 +112,10 @@ IDataHolder::MemStat IDataHolder::GetMemStat() {
 
 	mem.auxiliarySize = sizeof(memoryStats_) + stemmedTermsBoost.allocated_mem_size();
 	for (const auto& [term, _] : stemmedTermsBoost) {
-		mem.auxiliarySize += term.capacity() * sizeof(typename std::string::value_type);
+		mem.auxiliarySize += HeapStringSize(term);
 	}
 	for (const auto& [lang, _] : stemmers_) {
-		mem.auxiliarySize += lang.capacity() * sizeof(typename std::string::value_type);
+		mem.auxiliarySize += HeapStringSize(lang);
 	}
 	if (translit_) {
 		mem.auxiliarySize += sizeof(*translit_);
@@ -622,7 +622,7 @@ void DataHolder<IdCont>::updateOccurences(const NewWordsOccurencesPtr& nwo, uint
 			updatedWordOrdinals->emplace_back(wordOrdinal);
 		}
 		if (inserted) {
-			wordsMapStringsHeapSize_ += it->first.capacity() * sizeof(std::string::value_type);
+			wordsMapStringsHeapSize_ += HeapStringSize(it->first);
 			const auto wordId = words_.Add(utf8_to_utf16(it->first), wordOrdinal);
 			wordIds_.emplace_back(wordId);
 			wordOccurences_.emplace_back(makeEmptyOccurences(numDeletedDocs));
@@ -683,7 +683,7 @@ void DataHolder<IdCont>::updateOccurencesParallel(const std::vector<NewWordsOccu
 					updatedWordOrdinals->emplace_back(wordOrdinal);
 				}
 				if (inserted) {
-					wordsMapStringsHeapSize_ += it->first.capacity() * sizeof(std::string::value_type);
+					wordsMapStringsHeapSize_ += HeapStringSize(it->first);
 					const auto wordId = words_.Add(utf8_to_utf16(it->first), wordOrdinal);
 					wordIds_.emplace_back(wordId);
 					wordOccurences_.emplace_back(makeEmptyOccurences(numDeletedDocs));

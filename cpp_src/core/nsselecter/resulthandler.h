@@ -1,7 +1,11 @@
 #pragma once
 
+#include "core/nsselecter/joins/items_processor.h"
 #include "core/nsselecter/joins/preselect.h"
 #include "core/nsselecter/joins/results.h"
+// NOLINTNEXTLINE(misc-include-cleaner)
+#include "core/nsselecter/selectctx.h"
+#include "core/nsselecter/selectctx_traits.h"
 #include "core/queryresults/localqueryresults.h"
 #include "estl/type_traits.h"
 #include "tools/logger.h"
@@ -22,7 +26,7 @@ public:
 		if constexpr (IsJoinPreSelectResult) {
 			addItemForPreSelectBuild(ctx, rank, rowId, properRowId, item, tm, pt);
 		} else if constexpr (IsJoinSelectResult || IsMainSelectResult) {
-			addItem(ctx, rank, rowId, properRowId, item, tm, pt, nsName);
+			addItem(ctx, rank, properRowId, item, tm, pt, nsName);
 		} else {
 			static_assert(always_false<Ctx>::value, "Unsupported Context type");
 		}
@@ -78,7 +82,7 @@ public:
 	}
 
 private:
-	RX_ALWAYS_INLINE void addItem(Ctx& ctx, RankT rank, IdType rowId, IdType properRowId, const PayloadValue& item, const TagsMatcher& tm,
+	RX_ALWAYS_INLINE void addItem(Ctx& ctx, RankT rank, IdType properRowId, const PayloadValue& item, const TagsMatcher& tm,
 								  const PayloadType& pt, const NamespaceName& nsName) {
 		if (!ctx.sortingContext.expressions.empty()) {
 			if (result_.haveRank) {
@@ -86,7 +90,7 @@ private:
 			} else {
 				result_.AddItemRef(properRowId, unsigned(ctx.sortingContext.exprResults[0].size()), ctx.nsid);
 			}
-			calculateSortExpressions(ctx, rank, rowId, item, tm, pt);
+			calculateSortExpressions(ctx, rank, properRowId, item, tm, pt);
 		} else {
 			if (result_.haveRank) {
 				result_.AddItemRef(rank, properRowId, item, ctx.nsid);
@@ -113,7 +117,7 @@ private:
 									  } else {
 										  values.EmplaceBack(properRowId, unsigned(ctx.sortingContext.exprResults[0].size()), ctx.nsid);
 									  }
-									  calculateSortExpressions(ctx, rank, rowId, item, tm, pt);
+									  calculateSortExpressions(ctx, rank, properRowId, item, tm, pt);
 								  } else {
 									  if (result_.haveRank) {
 										  values.EmplaceBack(rank, properRowId, item, ctx.nsid);
@@ -126,15 +130,15 @@ private:
 				   ctx.preSelect.Result().payload);
 	}
 
-	void calculateSortExpressions(Ctx& ctx, RankT rank, IdType rowId, const PayloadValue& pv, const TagsMatcher& tm,
+	void calculateSortExpressions(Ctx& ctx, RankT rank, IdType properRowId, const PayloadValue& pv, const TagsMatcher& tm,
 								  const PayloadType& pt) {
 		const auto& exprs = ctx.sortingContext.expressions;
 		auto& exprResults = ctx.sortingContext.exprResults;
 		assertrx_throw(exprs.size() == exprResults.size());
 		const ConstPayload item{pt, pv};
-		const auto joinedResultPtr = ctx.nsid < result_.Joined().size() ? &result_.Joined()[ctx.nsid] : nullptr;
+		const auto joinedResultPtr = joins::LeftNsJoinedResults(ctx.joinItemsProcessors);
 		for (size_t i = 0; i < exprs.size(); ++i) {
-			exprResults[i].emplace_back(exprs[i].Calculate(rowId, item, joinedResultPtr, ctx.joinItemsProcessors, rank, tm, 0));
+			exprResults[i].emplace_back(exprs[i].Calculate(properRowId, item, joinedResultPtr, ctx.joinItemsProcessors, rank, tm, 0));
 		}
 	}
 

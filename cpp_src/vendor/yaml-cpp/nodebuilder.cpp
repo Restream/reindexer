@@ -3,6 +3,7 @@
 
 #include "nodebuilder.h"
 #include "yaml-cpp/node/detail/node.h"
+// NOLINTNEXTLINE(misc-include-cleaner)
 #include "yaml-cpp/node/impl.h"
 #include "yaml-cpp/node/node.h"
 #include "yaml-cpp/node/type.h"

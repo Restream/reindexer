@@ -5,6 +5,22 @@
 
 namespace reindexer_tests {
 
+TEST_F(ReindexerStorageApi, EmptyJsonPathSegmentsSurviveReopen) {
+	rt.AddIndex(default_namespace, {"id", "hash", "int", reindexer::IndexOpts().PK()});
+	const reindexer::IndexDef sparse{"code_idx", {"meta..code"}, "hash", "string", reindexer::IndexOpts().Sparse()};
+	const reindexer::IndexDef regular{"label_idx", {"meta..label"}, "hash", "string", reindexer::IndexOpts()};
+	rt.AddIndex(default_namespace, sparse);
+	rt.AddIndex(default_namespace, regular);
+	const std::string json = R"({"id":1,"meta":{"":{"code":"value","label":"nested"},"code":"direct"}})";
+	rt.UpsertJSON(default_namespace, json);
+	ReopenNamespace();
+	rt.AddIndex(default_namespace, sparse);
+	rt.AddIndex(default_namespace, regular);
+	auto qr = rt.Select(Query(default_namespace).Where("meta..code", CondEq, "value").Where("meta..label", CondEq, "nested"));
+	ASSERT_EQ(qr.Count(), 1);
+	EXPECT_EQ(rt.GetSerializedQrItems(qr), std::vector<std::string>{json});
+}
+
 TEST_F(ReindexerStorageApi, ItemWritesPreserveVectorsAcrossPkUpdateAndReopen) {
 	rt.AddIndex(default_namespace, {"id", "hash", "int", reindexer::IndexOpts().PK()});
 	rt.AddIndex(default_namespace,

@@ -77,7 +77,7 @@ HttpStatus checkStreamFraming(const Headers& headers, uint64_t& contentLength) {
 			return HttpStatus(StatusBadRequest, "'Content-Length' and 'Transfer-Encoding' headers can not be used together");
 		}
 		if (encodingCount == 1 && iequals(encodingValue, "chunked"sv)) {
-			// The same answer as for the other routes
+			// The code and the text of the answer on the other routes
 			return HttpStatus(StatusInternalServerError, "Sorry, chunked encoded body not implemented");
 		}
 		return HttpStatus(StatusBadRequest, "Unsupported 'Transfer-Encoding' header");
@@ -583,15 +583,14 @@ bool ServerConnection::startStream(const Router::StreamRoute& route, std::string
 		req.headers.push_back(hdr);
 	}
 
+	// The body can not be skipped safely, so any answer before the body closes the connection
+	closeConn_ = true;
 	uint64_t contentLength = 0;
 	if (const auto framing = checkStreamFraming(req.headers, contentLength); framing.code() != StatusOK) [[unlikely]] {
-		stream_.reset();
-		badRequest(framing.code(), framing.what());
+		endStreamRequest(framing);
 		return false;
 	}
 
-	// The body can not be skipped safely, so any answer before the body closes the connection
-	closeConn_ = true;
 	auto& ctx = st.ctx;
 	const auto mw = callStreamHandler(
 		[&] { return router_.runMiddlewares(ctx) == 0 ? HttpStatus() : HttpStatus(StatusInternalServerError, "Request was refused"); });
@@ -722,7 +721,7 @@ void ServerConnection::endStreamRequest(const HttpStatus& status) {
 	auto& ctx = st.ctx;
 	if (!st.writer.IsRespSent()) {
 		const auto response = responseStatus(status);
-		setStatus(ctx, response.code() == StatusOK, response.code(), response.whatStr());
+		setJsonStatus(ctx, response.code() == StatusOK, response.code(), response.whatStr());
 	}
 	ctx.stat.sizeStat.reqSizeBytes = st.request.size + size_t(st.bodySize - st.bodyLeft);
 	finishResponse(ctx);

@@ -1,7 +1,7 @@
 #pragma once
 #include <stdint.h>
 #include <cstring>
-#include <string>
+#include <string_view>
 #include "core/type_consts.h"
 #include "estl/defines.h"
 

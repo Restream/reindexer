@@ -6,7 +6,6 @@
 #include "core/embedding/embedderscache.h"
 #include "core/embedding/httpconnector.h"
 #include "core/namespace/namespacestat.h"
-#include "estl/chunk.h"
 #include "tools/logger.h"
 
 namespace reindexer {

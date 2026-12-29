@@ -52,7 +52,7 @@ public:
 	const TagsLengths& GetTagsMeasures(ConstPayload& pl, IJoinsDatasource<Builder>* ds = nullptr);
 
 private:
-	using IndexedTagsPathInternalT = IndexedTagsPathImpl<16>;
+	using TagsPathWithSubscriptsInternalT = TagsPathWithSubscriptsImpl<16>;
 	constexpr static bool kWithTagsPathTracking = std::is_same_v<ProtobufBuilder, Builder>;
 	constexpr static bool kWithFieldArrayAnalizer = concepts::OneOf<Builder, cjson::FieldArrayAnalizer, cjson::FieldsArrayValueExtractor>;
 	constexpr static bool kWithMultidimensionalArrayChecker = std::is_same_v<Builder, MultidimensionalArrayChecker>;
@@ -77,7 +77,7 @@ private:
 	const FieldsFilter* filter_{nullptr};
 	WrSerializer tmpPlTuple_;
 	TagsPath curTagsPath_;
-	IndexedTagsPathInternalT indexedTagsPath_;
+	TagsPathWithSubscriptsInternalT indexedTagsPath_;
 	TagsLengths tagsLengths_;
 	ScalarIndexesSetT objectScalarIndexes_;
 };

@@ -1,9 +1,10 @@
 #include "server.h"
 
-#if REINDEX_WITH_LIBDL
+#if REINDEX_WITH_LIBDL && (defined(__APPLE__) || defined(WITH_GRPC))
 #include <dlfcn.h>
 #endif
 
+#include <signal.h>
 #include <future>
 #include <vector>
 
@@ -236,12 +237,7 @@ int ServerImpl::run() {
 	}
 
 	if (config_.DebugAllocs) {
-#ifdef __APPLE__
-		// tcmalloc + osx is crashing with thread_local storage access from malloc hooks
-		allocdebug_init_mt();
-#else
 		allocdebug_init();
-#endif
 
 #if !REINDEX_WITH_GPERFTOOLS
 		logger_.warn("debug.allocs is enabled in config, but reindexer complied without gperftools - Can't enable feature.");
@@ -416,6 +412,11 @@ int ServerImpl::run() {
 		// Install handlers before starting listeners: shared HTTP can report readiness before the main loop runs (#2033).
 		// Keep SIGTERM/SIGINT at their default disposition during Init(), so a hung initialization can still be terminated.
 		ev::sig sterm, sint, shup;
+#ifdef _WIN32
+		// CTRL_BREAK_EVENT (SIGBREAK) is the only console control event, that can be sent to a single process group:
+		// CTRL_C_EVENT can not be targeted and is disabled for processes, created with CREATE_NEW_PROCESS_GROUP (#2627)
+		ev::sig sbreak;
+#endif
 
 		if (enableHandleSignals_) {
 			sterm.set(loop_);
@@ -432,6 +433,10 @@ int ServerImpl::run() {
 			shup.set(loop_);
 			shup.set(sigHupCallback);
 			shup.start(SIGHUP);
+#else
+			sbreak.set(loop_);
+			sbreak.set(sigCallback);
+			sbreak.start(SIGBREAK);
 #endif
 		}
 

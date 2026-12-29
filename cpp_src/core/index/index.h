@@ -194,7 +194,7 @@ public:
 		return OrderedConditionEstimate{.keys = cap, .ids = cap, .indexSize = Size(), .complete = false};
 	}
 
-	static std::unique_ptr<Index> New(const IndexDef& idef, PayloadType&& payloadType, FieldsSet&& fields_,
+	static std::unique_ptr<Index> New(const IndexDef& idef, PayloadType&& payloadType, FieldsSet&& fields_, const TagsMatcher&,
 									  const NamespaceCacheConfigData& cacheCfg, size_t currentNsSize, LogCreation = LogCreation_False);
 
 	KeyValueType KeyType() const noexcept { return keyType_; }

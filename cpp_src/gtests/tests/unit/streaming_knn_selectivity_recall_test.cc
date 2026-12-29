@@ -59,6 +59,26 @@ static std::unordered_set<int> collectIds(const reindexer::QueryResults& qr) {
 	return ids;
 }
 
+static std::unordered_set<int> collectReachablePage(const reindexer::QueryResults& qr, const std::unordered_set<int>& reachableIds,
+													size_t offset, size_t limit) {
+	std::unordered_set<int> ids;
+	ids.reserve(limit);
+	size_t skipped = 0;
+	for (auto it = qr.begin(); it != qr.end() && ids.size() < limit; ++it) {
+		const auto& item = it.GetItemRefRanked();
+		const int id = item.NotRanked().Id().ToNumber();
+		if (!reachableIds.contains(id)) {
+			continue;
+		}
+		if (skipped < offset) {
+			++skipped;
+			continue;
+		}
+		ids.insert(id);
+	}
+	return ids;
+}
+
 static void fillItem(reindexer::Item& item, int id, std::array<float, kDimension>& vecBuf) {
 	reindexer_tests_tools::rndFloatVector(vecBuf);
 
@@ -364,13 +384,15 @@ protected:
 	};
 	static constexpr int kMaxRetries = 3;
 
-	ScenarioResult runTestScenario(std::string_view nsName, const RecallScenario& scenario, int retryCount) {
+	ScenarioResult runTestScenario(std::string_view nsName, const RecallScenario& scenario, const std::unordered_set<int>& reachableIds,
+								   int retryCount) {
 		const auto makeFilteredQuery = [&]() {
 			Query q{nsName};
 			scenario.applyFilters(q);
 			return q;
 		};
 
+		const size_t unreachableCount = kMaxElements - reachableIds.size();
 		std::array<float, kDimension> queryBuf{};
 		float avgRecall = 0.f;
 		const int count = 10;
@@ -380,8 +402,7 @@ protected:
 
 			auto ref = rt.Select(makeFilteredQuery()
 									 .WhereKNN(kFieldBf, query, reindexer::BruteForceSearchParams{}.K(kMaxElements))
-									 .Limit(scenario.limit)
-									 .Offset(scenario.offset)
+									 .Limit(scenario.offset + scenario.limit + unreachableCount)
 									 .WithRank());
 
 			auto streaming = rt.Select(makeFilteredQuery()
@@ -390,7 +411,7 @@ protected:
 										   .Offset(scenario.offset)
 										   .WithRank());
 
-			const auto refIds = collectIds(ref);
+			const auto refIds = collectReachablePage(ref, reachableIds, scenario.offset, scenario.limit);
 			const auto streamIds = collectIds(streaming);
 
 			if (refIds.empty()) {
@@ -398,9 +419,10 @@ protected:
 				return ScenarioResult::Failure;
 			}
 
+			EXPECT_LE(streaming.Count(), scenario.limit) << scenario.name;
 			if (kIsRelease) {
-				EXPECT_EQ(ref.Count(), scenario.limit) << scenario.name;
-				EXPECT_LE(std::abs(float(ref.Count()) - float(streaming.Count())) / ref.Count(), 0.1f) << scenario.name;
+				EXPECT_GE(ref.Count(), scenario.offset + scenario.limit) << scenario.name;
+				EXPECT_GE(float(streaming.Count()), 0.9f * float(refIds.size())) << scenario.name;
 			}
 			avgRecall += calcRecall(streamIds, refIds);
 		}
@@ -419,13 +441,28 @@ protected:
 		}
 	}
 
+	std::unordered_set<int> collectReachableIds(std::string_view nsName) {
+		std::array<float, kDimension> queryBuf{};
+		reindexer_tests_tools::rndFloatVector(queryBuf);
+		const auto qr = rt.Select(Query{nsName}
+									  .WhereKNN(kFieldHnsw, reindexer::ConstFloatVectorView{queryBuf},
+												reindexer::HnswSearchParams{}.K(kMaxElements).Ef(kMaxElements))
+									  .WithRank());
+		auto ids = collectIds(qr);
+		TEST_COUT << "Items reachable via HNSW graph links: " << ids.size() << " of " << kMaxElements << std::endl;
+		EXPECT_EQ(ids.size(), qr.Count());
+		EXPECT_GE(ids.size(), size_t(0.95 * kMaxElements));
+		return ids;
+	}
+
 	void runSelectivityRecall(VectorMetric metric) {
 		const std::string nsName = std::string("fv_streaming_recall_") + std::string(VectorMetricToStr(metric));
 		setupNamespace(metric, nsName);
+		const auto reachableIds = collectReachableIds(nsName);
 		for (const auto& scenario : scenarios(metric)) {
 			ScenarioResult result = ScenarioResult::Failure;
 			for (int i = 0; i < kMaxRetries; ++i) {
-				result = runTestScenario(nsName, scenario, i);
+				result = runTestScenario(nsName, scenario, reachableIds, i);
 				if (result != ScenarioResult::Retry) {
 					break;
 				}

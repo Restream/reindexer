@@ -27,12 +27,12 @@ template <typename NonCompositeIndexLookup>
 			if (tagsPath.empty()) {
 				throw Error(errLogic, "Unable to get or create json-path '{}' for composite index '{}'", jsonPath, indexDef.Name());
 			}
-			fields.push_back(std::move(tagsPath));
-			fields.push_back(jsonPath);
+			fields.PushBack(std::move(tagsPath));
 		}
-		fields.push_back(idx.value_or(IndexValueType::SetByJsonPath));
+		if (idx) {
+			fields.PushBack(*idx);
+		}
 	}
-	assertrx_throw(fields.getJsonPathsLength() == fields.getTagsPathsLength());
 	return fields;
 }
 

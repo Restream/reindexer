@@ -20,6 +20,7 @@ class [[nodiscard]] NsSelecter {
 	template <typename It>
 	class MainNsValueGetter;
 	class JoinedNsValueGetter;
+	class FirstSortKeyTracker;
 
 public:
 	NsSelecter(NamespaceImpl* parent) noexcept : ns_(parent) {}
@@ -62,8 +63,8 @@ protected:
 	void addSelectResult(SelectCtxT& ctx, ResultHandler<ResultType, SelectCtxT>& resultHandler, RankT, IdType rowId, IdType properRowId,
 						 h_vector<Aggregator, 4>& aggregators, bool needAggsCalc, bool preselectForFt);
 
-	template <typename SelectCtxT, typename Results>
-	bool sortPreSelectBuildValues(LoopCtx<SelectCtxT>& ctx, size_t initSize, const SortingOptions& sortingOptions, Results& results);
+	template <typename SelectCtxT>
+	bool sortPreSelectBuildValues(LoopCtx<SelectCtxT>& ctx, size_t initSize, const SortingOptions& sortingOptions);
 
 	h_vector<Aggregator, 4> getAggregators(const std::vector<AggregateEntry>& aggEntrys, StrictMode strictMode) const;
 	void setLimitAndOffset(ItemRefVector& result, size_t offset, size_t limit);
@@ -75,6 +76,7 @@ protected:
 									   StrictMode);
 	void getSortIndexValue(const SortingContext& sortCtx, IdType rowId, VariantArray& value, RankT, const joins::NamespaceResults*,
 						   std::span<const joins::ItemsProcessor>, int shardId);
+	int getSortIndexScalarField(const SortingContext& sortCtx) const;
 	const CollateOpts& getSortIndexCollateOpts(const SortingContext& sortCtx, std::span<const joins::ItemsProcessor>);
 	void processLeftJoins(LocalQueryResults& qr, SelectCtx& sctx, size_t startPos, const RdxContext&);
 	bool checkIfThereAreLeftJoins(SelectCtx& sctx) const;

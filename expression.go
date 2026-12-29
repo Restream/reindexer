@@ -16,7 +16,8 @@ const (
 )
 
 // IExpression is a serializable operand for WhereExpressions: a field reference, literal values,
-// a nested query, or a built-in function (see Field, Values, SubQuery, FlatArrayLen, Now, etc.).
+// a nested query, a built-in function or an arithmetic expression
+// (see Field, Values, SubQuery, FlatArrayLen, Now, ArithmeticExpression).
 type IExpression interface {
 	Type() int
 	Serialize(ser *cjson.Serializer)
@@ -47,6 +48,15 @@ type FlatArrayLen struct {
 // Now is the now(time_unit) expression; implements IFunction and IExpression.
 type Now struct {
 	TimeUnit TimeUnit
+}
+
+// ArithmeticExpression is expression text for WhereExpressions and Set.
+// WhereExpressions parses it with the SQL WHERE rules when the query is executed:
+// fields, numbers, brackets, +, -, *, /, now() and flat_array_len(), for example "price * 2".
+// Names are double-quoted by the SQL rules, e.g. `"a-b" * 2` or `"not" + 1`.
+// Set passes the text to SetExpression, so it follows the UPDATE SET rules.
+type ArithmeticExpression struct {
+	Expression string
 }
 
 // ==================== IExpressions implemetations list ends here ====================
@@ -87,6 +97,17 @@ func (q SubQuery) Type() int {
 func (s SubQuery) Serialize(ser *cjson.Serializer) {
 	ser.PutVarCUInt(int(s.Type()))
 	serializeSubQuery(s.SubQuery, ser, s.SubQuery.queryFormatVersion)
+}
+
+// Type returns expressionTypeArithmetic.
+func (e ArithmeticExpression) Type() int {
+	return expressionTypeArithmetic
+}
+
+// Serialize writes the arithmetic expression tag and the expression text.
+func (e ArithmeticExpression) Serialize(ser *cjson.Serializer) {
+	ser.PutVarCUInt(int(e.Type()))
+	ser.PutVString(e.Expression)
 }
 
 func (f FlatArrayLen) FunctionType() int {

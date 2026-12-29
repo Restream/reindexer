@@ -3,6 +3,7 @@
 #include <chrono>
 #include <string>
 #include <vector>
+#include "core/reindexerconfig.h"
 #include "tools/errors.h"
 
 using reindexer::Error;
@@ -60,6 +61,7 @@ struct [[nodiscard]] ServerConfig {
 	std::string StoragePath;
 	std::string SslCertPath;
 	std::string SslKeyPath;
+	/// A database opens despite load errors of its namespaces, embedder models or model registry.
 	bool StartWithErrors;
 	bool AllowNamespaceLeak;
 #ifndef _WIN32
@@ -88,6 +90,8 @@ struct [[nodiscard]] ServerConfig {
 	int64_t AllocatorCacheLimit;
 	float AllocatorCachePart;
 	size_t BackgroundThreads;
+	/// Mirror of the core embedding configuration, passed to every database. YAML section 'embedders', CLI flags '--embedders-*'.
+	reindexer::EmbeddingRuntimeConfig Embedders;
 
 	constexpr static std::string_view kDedicatedThreading = "dedicated";
 	constexpr static std::string_view kSharedThreading = "shared";
@@ -100,6 +104,7 @@ struct [[nodiscard]] ServerConfig {
 
 protected:
 	Error fromYaml(YAML::Node& root);
+	void embeddersFromYaml(const YAML::Node& node);
 
 private:
 	bool defaultHttpWriteTimeout_ = true;

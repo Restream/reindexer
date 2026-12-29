@@ -1,5 +1,6 @@
 #include "collateopts.h"
 
+// NOLINTNEXTLINE(misc-include-cleaner)
 #include <ostream>
 
 namespace reindexer {

@@ -7,6 +7,8 @@
 #include "core/keyvalue/variant.h"
 #include "core/payload/fieldsset.h"
 #include "core/payload/payloadtype.h"
+// NOLINTNEXTLINE (misc-include-cleaner)
+#include "core/payload/payloadtypeimpl.h"
 #include "core/queryresults/fields_filter.h"
 #include "equalposition_comparator_impl.h"
 
@@ -22,6 +24,23 @@ struct [[nodiscard]] FieldPathPart {
 using FieldPath = h_vector<FieldPathPart, 4>;
 namespace equal_position_helpers {
 void ParseStrPath(std::string_view str, FieldPath& path);
+
+class [[nodiscard]] Context {
+public:
+	Context(const VariantArray&, CondType, const CollateOpts&);
+	bool Compare(const Variant&);
+	size_t ApproximateHeapSize() const noexcept;
+
+private:
+	CondType cond_;
+	EqualPositionComparatorTypeImpl<bool> cmpBool_;
+	EqualPositionComparatorTypeImpl<int> cmpInt_;
+	EqualPositionComparatorTypeImpl<int64_t> cmpInt64_;
+	EqualPositionComparatorTypeImpl<float> cmpFloat_;
+	EqualPositionComparatorTypeImpl<double> cmpDouble_;
+	EqualPositionComparatorTypeImpl<key_string> cmpString_;
+	EqualPositionComparatorTypeImpl<Uuid> cmpUuid_;
+};
 }  // namespace equal_position_helpers
 
 class [[nodiscard]] EqualPositionComparator {
@@ -30,7 +49,8 @@ public:
 		: payloadType_{payloadType}, name_{"EqualPositions"} {}
 
 	void BindField(const std::string& name, int field, const VariantArray&, CondType, const CollateOpts&);
-	void BindField(const std::string& name, const FieldsPath&, const VariantArray&, CondType);
+	void BindField(const std::string& name, const TagsPath&, const VariantArray&, CondType);
+	size_t ApproximateHeapSize() const noexcept;
 	bool Compare(const PayloadValue&, IdType);
 	bool IsBinded() noexcept { return !ctx_.empty(); }
 	int GetMatchedCount(bool invert) const noexcept {
@@ -41,8 +61,8 @@ public:
 	const std::string& Name() const& noexcept { return name_; }
 	const std::string& Dump() const& noexcept { return Name(); }
 	double Cost(double expectedIterations) const noexcept {
-		const auto nonIdxFields = fields_.getTagsPathsLength();
-		const auto idxFields = fields_.size() - nonIdxFields;
+		const auto nonIdxFields = fields_.Paths().size();
+		const auto idxFields = fields_.Size() - nonIdxFields;
 		// Comparatos with non index fields must have much higher cost, than comparators with index fields
 		return comparators::kNonIdxFieldComparatorCostMultiplier * double(expectedIterations) * double(nonIdxFields) +
 			   comparators::kIdxOffsetComparatorCostMultiplier * double(expectedIterations) * double(idxFields) + 2.0;
@@ -54,26 +74,13 @@ public:
 	auto Dump() const&& = delete;
 
 private:
-	bool compareField(size_t field, const Variant&);
 	void bindField(const std::string& name, const VariantArray&, CondType, const CollateOpts&);
-
-	struct [[nodiscard]] Context {
-		Context(const CollateOpts& collate) : cmpString{collate} {}
-		CondType cond;
-		EqualPositionComparatorTypeImpl<bool> cmpBool;
-		EqualPositionComparatorTypeImpl<int> cmpInt;
-		EqualPositionComparatorTypeImpl<int64_t> cmpInt64;
-		EqualPositionComparatorTypeImpl<float> cmpFloat;
-		EqualPositionComparatorTypeImpl<double> cmpDouble;
-		EqualPositionComparatorTypeImpl<key_string> cmpString;
-		EqualPositionComparatorTypeImpl<Uuid> cmpUuid;
-	};
 
 	int totalCalls_{0};
 	int matchedCount_{0};
 	PayloadType payloadType_;
 	FieldsSet fields_;
-	std::vector<Context> ctx_;
+	std::vector<equal_position_helpers::Context> ctx_;
 	std::string name_;
 };
 
@@ -125,6 +132,7 @@ public:
 		: payloadType_{payloadType}, tm_(tm), name_{"GroupingEqualPosition"} {}
 
 	void BindField(const std::string& name, const VariantArray&, CondType, const std::string& fieldStr);
+	size_t ApproximateHeapSize() const noexcept;
 	bool Compare(const PayloadValue&, IdType);
 	bool IsBinded() noexcept { return !ctx_.empty(); }
 	int GetMatchedCount(bool invert) const noexcept {
@@ -145,20 +153,6 @@ public:
 	auto Dump() const&& = delete;
 
 private:
-	bool compareField(size_t field, const Variant&);
-
-	struct [[nodiscard]] Context {
-		Context(const CollateOpts& collate) : cmpString{collate} {}
-		CondType cond;
-		EqualPositionComparatorTypeImpl<bool> cmpBool;
-		EqualPositionComparatorTypeImpl<int> cmpInt;
-		EqualPositionComparatorTypeImpl<int64_t> cmpInt64;
-		EqualPositionComparatorTypeImpl<float> cmpFloat;
-		EqualPositionComparatorTypeImpl<double> cmpDouble;
-		EqualPositionComparatorTypeImpl<key_string> cmpString;
-		EqualPositionComparatorTypeImpl<Uuid> cmpUuid;
-	};
-
 	int totalCalls_{0};
 	int matchedCount_{0};
 	PayloadType payloadType_;
@@ -166,7 +160,7 @@ private:
 	std::deque<std::string> fieldStrs_;	 // fieldPath - string_view on this string, recreating is not allowed
 	std::vector<FieldPath> fieldPaths_;
 	std::vector<FieldsFilter> filters_;
-	std::vector<Context> ctx_;
+	std::vector<equal_position_helpers::Context> ctx_;
 	std::string name_;
 	FieldEqPosCacheImpl eqPosVals;
 };

@@ -1,12 +1,12 @@
 #pragma once
 
 #include <functional>
-#include <iostream>
+#include <iosfwd>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 #include "estl/elist.h"
-#include "tools/terminalutils.h"
 
 namespace reindexer::table_view {
 
@@ -43,14 +43,12 @@ public:
 	int GetOutputWidth() const noexcept { return outputWidth_; }
 
 private:
-	void calculate(std::vector<std::string>&& jsonData);
+	void calculate(std::vector<std::string>&& jsonData, int columnsOpts);
 
 	Header header_;
 	Rows rows_;
-	TerminalSize terminalSize_;
 	ColumnsData columnsData_;
 	const int outputWidth_;
-	const int opts_;
 };
 
 class [[nodiscard]] TableViewBuilder {
@@ -61,7 +59,8 @@ public:
 	TableViewBuilder operator=(const TableViewBuilder&) = delete;
 	TableViewBuilder operator=(TableViewBuilder&&) = delete;
 
-	void Build(std::ostream& o, std::vector<std::string>&& jsonData, const std::function<bool(void)>& isCanceled, int columnsOpts);
+	void Build(std::ostream& o, std::vector<std::string>&& jsonData, int outputWidth, const std::function<bool(void)>& isCanceled,
+			   int columnsOpts);
 
 	void BuildHeader(std::ostream& o, TableCalculator& tableCalculator, const std::function<bool(void)>& isCanceled);
 	void BuildTable(std::ostream& o, TableCalculator& tableCalculator, const std::function<bool(void)>& isCanceled);

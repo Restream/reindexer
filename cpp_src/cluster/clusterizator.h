@@ -4,7 +4,6 @@
 #include "core/dbconfig.h"
 #include "estl/mutex.h"
 #include "idatareplicator.h"
-#include "net/ev/ev.h"
 #include "replication/asyncdatareplicator.h"
 #include "replication/clusterdatareplicator.h"
 
@@ -63,7 +62,8 @@ public:
 	std::optional<SharedSyncState::RejectedAsyncReplConfig> GetRejectedAsyncReplConfig() const noexcept {
 		return sharedSyncState_.GetRejectedAsyncReplConfig();
 	}
-	void ResetRejectedAsyncReplConfig() noexcept { sharedSyncState_.ResetRejectedAsyncReplConfig(); }
+	ReplPermission GetRaftReplPermission() const noexcept { return sharedSyncState_.GetRaftReplPermission(); }
+	void ResetRejectedAsyncReplConfig(uint64_t epoch) noexcept { sharedSyncState_.ResetRejectedAsyncReplConfig(epoch); }
 	bool IsRaftCluster() const noexcept { return sharedSyncState_.IsRaftCluster(); }
 	ReplicationStats GetAsyncReplicationStats() const;
 	ReplicationStats GetClusterReplicationStats(std::optional<int64_t> thisNodeSourceId = std::nullopt) const;

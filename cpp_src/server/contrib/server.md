@@ -30,6 +30,9 @@
   * [Drop index from namespace](#drop-index-from-namespace)
   * [Get namespace schema](#get-namespace-schema)
   * [Set namespace schema](#set-namespace-schema)
+  * [List embedder models](#list-embedder-models)
+  * [Upload an embedder model](#upload-an-embedder-model)
+  * [Delete an embedder model](#delete-an-embedder-model)
   * [Get protobuf communication parameters schema](#get-protobuf-communication-parameters-schema)
   * [Convert SQL query](#convert-sql-query)
   * [Convert DSL query](#convert-dsl-query)
@@ -75,6 +78,8 @@
   * [Databases](#databases)
   * [Database](#database)
   * [Namespaces](#namespaces)
+  * [Embedders](#embedders)
+  * [Embedder](#embedder)
   * [Namespace](#namespace)
   * [Index](#index)
   * [JsonObjectDef](#jsonobjectdef)
@@ -131,6 +136,7 @@
   * [ReplicationStats](#replicationstats)
   * [DatabasePerfStats](#databaseperfstats)
   * [NamespacePerfStats](#namespaceperfstats)
+  * [FlushPerfStats](#flushperfstats)
   * [CommonPerfStats](#commonperfstats)
   * [UpdatePerfStats](#updateperfstats)
   * [SelectPerfStats](#selectperfstats)
@@ -177,7 +183,7 @@
 
 <!-- tocstop -->
 
-> Version 5.19.0
+> Version 5.20.0
 
 ## Overview
 
@@ -186,6 +192,7 @@
 **Reindexer** is an embeddable, in-memory, document-oriented database with a high-level Query builder interface.
 Reindexer's goal is to provide fast search with complex queries.
 Reindexer is compact, fast and it does not have heavy dependencies.
+
 
 
 ## Path Table
@@ -216,6 +223,9 @@ Reindexer is compact, fast and it does not have heavy dependencies.
 | DELETE | [/db/{database}/namespaces/{name}/indexes/{indexname}](#deletedbdatabasenamespacesnameindexesindexname) | Drop index from namespace |
 | GET | [/db/{database}/namespaces/{name}/schema](#getdbdatabasenamespacesnameschema) | Get namespace schema |
 | PUT | [/db/{database}/namespaces/{name}/schema](#putdbdatabasenamespacesnameschema) | Set namespace schema |
+| GET | [/db/{database}/embedders](#getdbdatabaseembedders) | List embedder models |
+| PUT | [/db/{database}/embedders/{name}](#putdbdatabaseembeddersname) | Upload an embedder model |
+| DELETE | [/db/{database}/embedders/{name}](#deletedbdatabaseembeddersname) | Delete an embedder model |
 | GET | [/db/{database}/protobuf_schema](#getdbdatabaseprotobuf_schema) | Get protobuf communication parameters schema |
 | POST | [/query/convert/sql](#postqueryconvertsql) | Convert SQL query |
 | POST | [/query/convert/dsl](#postqueryconvertdsl) | Convert DSL query |
@@ -265,6 +275,8 @@ Reindexer is compact, fast and it does not have heavy dependencies.
 | Databases | [Databases](#databases) |  |
 | Database | [Database](#database) |  |
 | Namespaces | [Namespaces](#namespaces) |  |
+| Embedders | [Embedders](#embedders) |  |
+| Embedder | [Embedder](#embedder) | An embedder model. Only `name`, `state` and `error` are present when the record of the model in the registry could<br>not be read.<br> |
 | Namespace | [Namespace](#namespace) |  |
 | Index | [Index](#index) |  |
 | JsonObjectDef | [JsonObjectDef](#jsonobjectdef) |  |
@@ -321,6 +333,7 @@ Reindexer is compact, fast and it does not have heavy dependencies.
 | ReplicationStats | [ReplicationStats](#replicationstats) | State of namespace replication |
 | DatabasePerfStats | [DatabasePerfStats](#databaseperfstats) |  |
 | NamespacePerfStats | [NamespacePerfStats](#namespaceperfstats) |  |
+| FlushPerfStats | [FlushPerfStats](#flushperfstats) | Performance of asynchronous storage flushes. A flush can write multiple batches. |
 | CommonPerfStats | [CommonPerfStats](#commonperfstats) |  |
 | UpdatePerfStats | [UpdatePerfStats](#updateperfstats) | Performance statistics for update operations |
 | SelectPerfStats | [SelectPerfStats](#selectperfstats) | Performance statistics for select operations |
@@ -375,13 +388,16 @@ Reindexer is compact, fast and it does not have heavy dependencies.
 [GET]/db
 ```
 
+- Operation id  
+describeDatabases
+
 
 This operation will return list of all available databases.  
 
 
 #### Parameters(Query)
 
-```ts
+```typescript
 sort_order?: enum[asc, desc]
 ```
 
@@ -391,7 +407,7 @@ sort_order?: enum[asc, desc]
 
 `application/json`
 
-```ts
+```typescript
 {
   // Total count of databases
   total_items?: integer
@@ -404,7 +420,7 @@ sort_order?: enum[asc, desc]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -418,7 +434,7 @@ sort_order?: enum[asc, desc]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -432,7 +448,7 @@ sort_order?: enum[asc, desc]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -446,7 +462,7 @@ sort_order?: enum[asc, desc]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -460,7 +476,7 @@ sort_order?: enum[asc, desc]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -478,6 +494,9 @@ sort_order?: enum[asc, desc]
 [POST]/db
 ```
 
+- Operation id  
+createDatabase
+
 
 This operation will create new database. If database already exists, then error will be returned.  
 
@@ -486,7 +505,7 @@ This operation will create new database. If database already exists, then error 
 
 - */*
 
-```ts
+```typescript
 {
   // Name of database
   name?: string
@@ -499,7 +518,7 @@ This operation will create new database. If database already exists, then error 
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -513,7 +532,7 @@ This operation will create new database. If database already exists, then error 
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -527,7 +546,7 @@ This operation will create new database. If database already exists, then error 
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -541,7 +560,7 @@ This operation will create new database. If database already exists, then error 
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -555,7 +574,7 @@ This operation will create new database. If database already exists, then error 
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -569,7 +588,7 @@ This operation will create new database. If database already exists, then error 
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -587,6 +606,9 @@ This operation will create new database. If database already exists, then error 
 [DELETE]/db/{database}
 ```
 
+- Operation id  
+dropDatabase
+
 
 This operation will remove entire database from memory and disk. All data, including namespaces, their documents and indexes will be erased. Can not be undone. USE WITH CAUTION.
 
@@ -596,7 +618,7 @@ This operation will remove entire database from memory and disk. All data, inclu
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -610,7 +632,7 @@ This operation will remove entire database from memory and disk. All data, inclu
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -624,7 +646,7 @@ This operation will remove entire database from memory and disk. All data, inclu
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -638,7 +660,7 @@ This operation will remove entire database from memory and disk. All data, inclu
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -652,7 +674,7 @@ This operation will remove entire database from memory and disk. All data, inclu
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -666,7 +688,7 @@ This operation will remove entire database from memory and disk. All data, inclu
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -684,6 +706,9 @@ This operation will remove entire database from memory and disk. All data, inclu
 [GET]/db/{database}/namespaces
 ```
 
+- Operation id  
+describeNamespaces
+
 
 This operation will list all available namespaces in specified database.  
 If database does not exist, then error will be returned.  
@@ -691,7 +716,7 @@ If database does not exist, then error will be returned.
 
 #### Parameters(Query)
 
-```ts
+```typescript
 sort_order?: enum[asc, desc]
 ```
 
@@ -701,7 +726,7 @@ sort_order?: enum[asc, desc]
 
 `application/json`
 
-```ts
+```typescript
 {
   items: {
     // Name of namespace
@@ -716,7 +741,7 @@ sort_order?: enum[asc, desc]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -730,7 +755,7 @@ sort_order?: enum[asc, desc]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -744,7 +769,7 @@ sort_order?: enum[asc, desc]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -758,7 +783,7 @@ sort_order?: enum[asc, desc]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -772,7 +797,7 @@ sort_order?: enum[asc, desc]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -790,6 +815,9 @@ sort_order?: enum[asc, desc]
 [POST]/db/{database}/namespaces
 ```
 
+- Operation id  
+openNamespace
+
 
 Creates a new namespace in the specified database.  
 Returns HTTP 400 if a namespace with the same name is already open  
@@ -800,7 +828,7 @@ or has existing storage on disk, including after it was closed.
 
 - */*
 
-```ts
+```typescript
 {
   // Name of namespace
   name?: string
@@ -858,7 +886,7 @@ or has existing storage on disk, including after it was closed.
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -872,7 +900,7 @@ or has existing storage on disk, including after it was closed.
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -886,7 +914,7 @@ or has existing storage on disk, including after it was closed.
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -900,7 +928,7 @@ or has existing storage on disk, including after it was closed.
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -914,7 +942,7 @@ or has existing storage on disk, including after it was closed.
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -928,7 +956,7 @@ or has existing storage on disk, including after it was closed.
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -946,6 +974,9 @@ or has existing storage on disk, including after it was closed.
 [GET]/db/{database}/namespaces/{name}
 ```
 
+- Operation id  
+describeCurrNamespace
+
 
 This operation will return specified namespace description, including options of namespace, and available indexes  
 
@@ -956,7 +987,7 @@ This operation will return specified namespace description, including options of
 
 `application/json`
 
-```ts
+```typescript
 {
   // Name of namespace
   name?: string
@@ -1012,7 +1043,7 @@ This operation will return specified namespace description, including options of
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -1026,7 +1057,7 @@ This operation will return specified namespace description, including options of
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -1040,7 +1071,7 @@ This operation will return specified namespace description, including options of
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -1054,7 +1085,7 @@ This operation will return specified namespace description, including options of
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -1068,7 +1099,7 @@ This operation will return specified namespace description, including options of
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -1086,6 +1117,9 @@ This operation will return specified namespace description, including options of
 [DELETE]/db/{database}/namespaces/{name}
 ```
 
+- Operation id  
+dropNamespace
+
 
 This operation will delete namespace completely from memory and disk.  
 All documents, indexes and metadata from namespace will be removed.  
@@ -1098,7 +1132,7 @@ Can not be undone. USE WITH CAUTION.
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -1112,7 +1146,7 @@ Can not be undone. USE WITH CAUTION.
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -1126,7 +1160,7 @@ Can not be undone. USE WITH CAUTION.
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -1140,7 +1174,7 @@ Can not be undone. USE WITH CAUTION.
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -1154,7 +1188,7 @@ Can not be undone. USE WITH CAUTION.
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -1168,7 +1202,7 @@ Can not be undone. USE WITH CAUTION.
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -1186,6 +1220,9 @@ Can not be undone. USE WITH CAUTION.
 [DELETE]/db/{database}/namespaces/{name}/truncate
 ```
 
+- Operation id  
+truncateNamespace
+
 
 This operation will delete all items from namespace.  
 
@@ -1196,7 +1233,7 @@ This operation will delete all items from namespace.
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -1210,7 +1247,7 @@ This operation will delete all items from namespace.
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -1224,7 +1261,7 @@ This operation will delete all items from namespace.
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -1238,7 +1275,7 @@ This operation will delete all items from namespace.
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -1252,7 +1289,7 @@ This operation will delete all items from namespace.
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -1266,7 +1303,7 @@ This operation will delete all items from namespace.
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -1284,6 +1321,9 @@ This operation will delete all items from namespace.
 [GET]/db/{database}/namespaces/{name}/rename/{newname}
 ```
 
+- Operation id  
+renameNamespace
+
 
 This operation will rename namespace.  
 
@@ -1294,7 +1334,7 @@ This operation will rename namespace.
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -1308,7 +1348,7 @@ This operation will rename namespace.
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -1322,7 +1362,7 @@ This operation will rename namespace.
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -1336,7 +1376,7 @@ This operation will rename namespace.
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -1350,7 +1390,7 @@ This operation will rename namespace.
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -1364,7 +1404,7 @@ This operation will rename namespace.
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -1382,25 +1422,28 @@ This operation will rename namespace.
 [GET]/db/{database}/namespaces/{name}/metalist
 ```
 
+- Operation id  
+getNamespaceMetalist
+
 
 Lists the namespace's metadata keys. In system namespaces, keys starting with `_CONFIG_SOURCE_` are reserved and unavailable through the public metadata API.  
 
 
 #### Parameters(Query)
 
-```ts
+```typescript
 sort_order?: enum[asc, desc]
 ```
 
-```ts
+```typescript
 with_values?: boolean
 ```
 
-```ts
+```typescript
 offset?: integer
 ```
 
-```ts
+```typescript
 limit?: integer
 ```
 
@@ -1410,7 +1453,7 @@ limit?: integer
 
 `application/json`
 
-```ts
+```typescript
 // List of meta info of the specified namespace
 {
   // Total count of meta info in the namespace
@@ -1427,7 +1470,7 @@ limit?: integer
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -1441,7 +1484,7 @@ limit?: integer
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -1455,7 +1498,7 @@ limit?: integer
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -1469,7 +1512,7 @@ limit?: integer
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -1483,7 +1526,7 @@ limit?: integer
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -1501,6 +1544,9 @@ limit?: integer
 [GET]/db/{database}/namespaces/{name}/metabykey/{key}
 ```
 
+- Operation id  
+getNamespaceMetaByKey
+
 
 This operation will return value of namespace's meta with specified key  
 
@@ -1511,7 +1557,7 @@ This operation will return value of namespace's meta with specified key
 
 `application/json`
 
-```ts
+```typescript
 // Meta info of the specified namespace
 {
   key: string
@@ -1523,7 +1569,7 @@ This operation will return value of namespace's meta with specified key
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -1537,7 +1583,7 @@ This operation will return value of namespace's meta with specified key
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -1551,7 +1597,7 @@ This operation will return value of namespace's meta with specified key
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -1565,7 +1611,7 @@ This operation will return value of namespace's meta with specified key
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -1579,7 +1625,7 @@ This operation will return value of namespace's meta with specified key
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -1597,6 +1643,9 @@ This operation will return value of namespace's meta with specified key
 [DELETE]/db/{database}/namespaces/{name}/metabykey/{key}
 ```
 
+- Operation id  
+deleteNamespaceMetaByKey
+
 
 This operation will remove meta with specified key from namespace  
 
@@ -1607,7 +1656,7 @@ This operation will remove meta with specified key from namespace
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -1621,7 +1670,7 @@ This operation will remove meta with specified key from namespace
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -1635,7 +1684,7 @@ This operation will remove meta with specified key from namespace
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -1649,7 +1698,7 @@ This operation will remove meta with specified key from namespace
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -1663,7 +1712,7 @@ This operation will remove meta with specified key from namespace
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -1677,7 +1726,7 @@ This operation will remove meta with specified key from namespace
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -1695,6 +1744,9 @@ This operation will remove meta with specified key from namespace
 [PUT]/db/{database}/namespaces/{name}/metabykey
 ```
 
+- Operation id  
+putNamespaceMetaByKey
+
 
 This operation will set namespace's meta with specified key and value  
 
@@ -1703,7 +1755,7 @@ This operation will set namespace's meta with specified key and value
 
 - */*
 
-```ts
+```typescript
 // Meta info to be set
 {
   key: string
@@ -1717,7 +1769,7 @@ This operation will set namespace's meta with specified key and value
 
 `application/json`
 
-```ts
+```typescript
 {
   // Count of updated items
   updated?: integer
@@ -1728,7 +1780,7 @@ This operation will set namespace's meta with specified key and value
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -1742,7 +1794,7 @@ This operation will set namespace's meta with specified key and value
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -1756,7 +1808,7 @@ This operation will set namespace's meta with specified key and value
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -1770,7 +1822,7 @@ This operation will set namespace's meta with specified key and value
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -1784,7 +1836,7 @@ This operation will set namespace's meta with specified key and value
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -1802,57 +1854,60 @@ This operation will set namespace's meta with specified key and value
 [GET]/db/{database}/namespaces/{name}/items
 ```
 
+- Operation id  
+getItems
+
 
 This operation will select documents from namespace with specified filters, and sort them by specified sort order. Paging with limit and offset are supported.  
 
 
 #### Parameters(Query)
 
-```ts
+```typescript
 limit?: integer
 ```
 
-```ts
+```typescript
 offset?: integer
 ```
 
-```ts
+```typescript
 sort_field?: string
 ```
 
-```ts
+```typescript
 sort_order?: enum[asc, desc]
 ```
 
-```ts
+```typescript
 filter?: string
 ```
 
-```ts
+```typescript
 fields?: string
 ```
 
-```ts
+```typescript
 format?: enum[json, msgpack, protobuf, csv-file]
 ```
 
-```ts
+```typescript
 sharding?: enum[true, false]
 ```
 
-```ts
+```typescript
 with_shard_ids?: enum[true, false]
 ```
 
-```ts
+```typescript
 with_vectors?: enum[true, false]
 ```
 
-```ts
+```typescript
 with_columns?: enum[true, false]
 ```
 
-```ts
+```typescript
 width?: integer
 ```
 
@@ -1862,7 +1917,7 @@ width?: integer
 
 `application/json`
 
-```ts
+```typescript
 {
   // Total count of documents, matched specified filters
   total_items?: integer
@@ -1875,7 +1930,7 @@ width?: integer
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -1889,7 +1944,7 @@ width?: integer
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -1903,7 +1958,7 @@ width?: integer
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -1917,7 +1972,7 @@ width?: integer
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -1931,7 +1986,7 @@ width?: integer
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -1949,6 +2004,9 @@ width?: integer
 [PUT]/db/{database}/namespaces/{name}/items
 ```
 
+- Operation id  
+putItems
+
 
 This operation will UPDATE documents in namespace, by their primary keys.  
 Each document should be in request body as separate JSON object, e.g.  
@@ -1961,11 +2019,11 @@ Each document should be in request body as separate JSON object, e.g.
 
 #### Parameters(Query)
 
-```ts
+```typescript
 precepts?: string[]
 ```
 
-```ts
+```typescript
 format?: enum[json, msgpack, protobuf]
 ```
 
@@ -1973,7 +2031,7 @@ format?: enum[json, msgpack, protobuf]
 
 - */*
 
-```ts
+```typescript
 {
 }
 ```
@@ -1984,7 +2042,7 @@ format?: enum[json, msgpack, protobuf]
 
 `application/json`
 
-```ts
+```typescript
 {
   // Count of updated items
   updated?: integer
@@ -1997,7 +2055,7 @@ format?: enum[json, msgpack, protobuf]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -2011,7 +2069,7 @@ format?: enum[json, msgpack, protobuf]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -2025,7 +2083,7 @@ format?: enum[json, msgpack, protobuf]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -2039,7 +2097,7 @@ format?: enum[json, msgpack, protobuf]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -2053,7 +2111,7 @@ format?: enum[json, msgpack, protobuf]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -2071,6 +2129,9 @@ format?: enum[json, msgpack, protobuf]
 [POST]/db/{database}/namespaces/{name}/items
 ```
 
+- Operation id  
+postItems
+
 
 This operation will INSERT documents to namespace, by their primary keys.  
 Each document should be in request body as separate JSON object, e.g.  
@@ -2083,11 +2144,11 @@ Each document should be in request body as separate JSON object, e.g.
 
 #### Parameters(Query)
 
-```ts
+```typescript
 precepts?: string[]
 ```
 
-```ts
+```typescript
 format?: enum[json, msgpack, protobuf]
 ```
 
@@ -2095,7 +2156,7 @@ format?: enum[json, msgpack, protobuf]
 
 - */*
 
-```ts
+```typescript
 {
 }
 ```
@@ -2106,7 +2167,7 @@ format?: enum[json, msgpack, protobuf]
 
 `application/json`
 
-```ts
+```typescript
 {
   // Count of updated items
   updated?: integer
@@ -2119,7 +2180,7 @@ format?: enum[json, msgpack, protobuf]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -2133,7 +2194,7 @@ format?: enum[json, msgpack, protobuf]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -2147,7 +2208,7 @@ format?: enum[json, msgpack, protobuf]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -2161,7 +2222,7 @@ format?: enum[json, msgpack, protobuf]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -2175,7 +2236,7 @@ format?: enum[json, msgpack, protobuf]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -2193,6 +2254,9 @@ format?: enum[json, msgpack, protobuf]
 [DELETE]/db/{database}/namespaces/{name}/items
 ```
 
+- Operation id  
+deleteItems
+
 
 This operation will DELETE documents from namespace, by their primary keys.  
 Each document should be in request body as separate JSON object, e.g.  
@@ -2205,7 +2269,7 @@ Each document should be in request body as separate JSON object, e.g.
 
 #### Parameters(Query)
 
-```ts
+```typescript
 precepts?: string[]
 ```
 
@@ -2213,7 +2277,7 @@ precepts?: string[]
 
 - */*
 
-```ts
+```typescript
 {
 }
 ```
@@ -2224,7 +2288,7 @@ precepts?: string[]
 
 `application/json`
 
-```ts
+```typescript
 {
   // Count of updated items
   updated?: integer
@@ -2237,7 +2301,7 @@ precepts?: string[]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -2251,7 +2315,7 @@ precepts?: string[]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -2265,7 +2329,7 @@ precepts?: string[]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -2279,7 +2343,7 @@ precepts?: string[]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -2293,7 +2357,7 @@ precepts?: string[]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -2311,6 +2375,9 @@ precepts?: string[]
 [PATCH]/db/{database}/namespaces/{name}/items
 ```
 
+- Operation id  
+patchItems
+
 
 This operation will UPSERT documents in namespace, by their primary keys.  
 Each document should be in request body as separate JSON object, e.g.  
@@ -2323,11 +2390,11 @@ Each document should be in request body as separate JSON object, e.g.
 
 #### Parameters(Query)
 
-```ts
+```typescript
 precepts?: string[]
 ```
 
-```ts
+```typescript
 format?: enum[json, msgpack, protobuf]
 ```
 
@@ -2335,7 +2402,7 @@ format?: enum[json, msgpack, protobuf]
 
 - */*
 
-```ts
+```typescript
 {
 }
 ```
@@ -2346,7 +2413,7 @@ format?: enum[json, msgpack, protobuf]
 
 `application/json`
 
-```ts
+```typescript
 {
   // Count of updated items
   updated?: integer
@@ -2359,7 +2426,7 @@ format?: enum[json, msgpack, protobuf]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -2373,7 +2440,7 @@ format?: enum[json, msgpack, protobuf]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -2387,7 +2454,7 @@ format?: enum[json, msgpack, protobuf]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -2401,7 +2468,7 @@ format?: enum[json, msgpack, protobuf]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -2415,7 +2482,7 @@ format?: enum[json, msgpack, protobuf]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -2433,6 +2500,9 @@ format?: enum[json, msgpack, protobuf]
 [GET]/db/{database}/namespaces/{name}/indexes
 ```
 
+- Operation id  
+describeIndexes
+
 
 This operation will return list of available indexes, from specified database and namespace.  
 
@@ -2443,7 +2513,7 @@ This operation will return list of available indexes, from specified database an
 
 `application/json`
 
-```ts
+```typescript
 {
   items: {
     // Name of index, can contains letters, digits and underscores
@@ -2495,7 +2565,7 @@ This operation will return list of available indexes, from specified database an
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -2509,7 +2579,7 @@ This operation will return list of available indexes, from specified database an
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -2523,7 +2593,7 @@ This operation will return list of available indexes, from specified database an
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -2537,7 +2607,7 @@ This operation will return list of available indexes, from specified database an
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -2551,7 +2621,7 @@ This operation will return list of available indexes, from specified database an
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -2569,6 +2639,9 @@ This operation will return list of available indexes, from specified database an
 [PUT]/db/{database}/namespaces/{name}/indexes
 ```
 
+- Operation id  
+putIndex
+
 
 This operation will update index parameters. E.g. type of field or type of index.  
 Operation synchronous, so it can take long time, if namespace contains bunch of documents  
@@ -2578,7 +2651,7 @@ Operation synchronous, so it can take long time, if namespace contains bunch of 
 
 - */*
 
-```ts
+```typescript
 {
   // Name of index, can contains letters, digits and underscores
   name: string //default: id
@@ -2628,7 +2701,7 @@ Operation synchronous, so it can take long time, if namespace contains bunch of 
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -2642,7 +2715,7 @@ Operation synchronous, so it can take long time, if namespace contains bunch of 
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -2656,7 +2729,7 @@ Operation synchronous, so it can take long time, if namespace contains bunch of 
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -2670,7 +2743,7 @@ Operation synchronous, so it can take long time, if namespace contains bunch of 
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -2684,7 +2757,7 @@ Operation synchronous, so it can take long time, if namespace contains bunch of 
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -2698,7 +2771,7 @@ Operation synchronous, so it can take long time, if namespace contains bunch of 
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -2716,6 +2789,9 @@ Operation synchronous, so it can take long time, if namespace contains bunch of 
 [POST]/db/{database}/namespaces/{name}/indexes
 ```
 
+- Operation id  
+postIndex
+
 
 This operation will create new index. If index already exists with different parameters, then error will be returned.  
 Operation synchronous, so it can take long time, if namespace contains bunch of documents.  
@@ -2725,7 +2801,7 @@ Operation synchronous, so it can take long time, if namespace contains bunch of 
 
 - */*
 
-```ts
+```typescript
 {
   // Name of index, can contains letters, digits and underscores
   name: string //default: id
@@ -2775,7 +2851,7 @@ Operation synchronous, so it can take long time, if namespace contains bunch of 
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -2789,7 +2865,7 @@ Operation synchronous, so it can take long time, if namespace contains bunch of 
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -2803,7 +2879,7 @@ Operation synchronous, so it can take long time, if namespace contains bunch of 
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -2817,7 +2893,7 @@ Operation synchronous, so it can take long time, if namespace contains bunch of 
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -2831,7 +2907,7 @@ Operation synchronous, so it can take long time, if namespace contains bunch of 
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -2845,7 +2921,7 @@ Operation synchronous, so it can take long time, if namespace contains bunch of 
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -2863,6 +2939,9 @@ Operation synchronous, so it can take long time, if namespace contains bunch of 
 [DELETE]/db/{database}/namespaces/{name}/indexes/{indexname}
 ```
 
+- Operation id  
+deleteIndex
+
 
 This operation will remove index from namespace. No data will be erased.  
 Operation synchronous, so it can take long time, if namespace contains bunch of documents.  
@@ -2874,7 +2953,7 @@ Operation synchronous, so it can take long time, if namespace contains bunch of 
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -2888,7 +2967,7 @@ Operation synchronous, so it can take long time, if namespace contains bunch of 
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -2902,7 +2981,7 @@ Operation synchronous, so it can take long time, if namespace contains bunch of 
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -2916,7 +2995,7 @@ Operation synchronous, so it can take long time, if namespace contains bunch of 
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -2930,7 +3009,7 @@ Operation synchronous, so it can take long time, if namespace contains bunch of 
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -2944,7 +3023,7 @@ Operation synchronous, so it can take long time, if namespace contains bunch of 
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -2962,6 +3041,9 @@ Operation synchronous, so it can take long time, if namespace contains bunch of 
 [GET]/db/{database}/namespaces/{name}/schema
 ```
 
+- Operation id  
+getSchema
+
 
 This operation will return current schema from specified database and namespace
 
@@ -2971,9 +3053,18 @@ This operation will return current schema from specified database and namespace
 
 `application/json`
 
-```ts
+```typescript
 {
-  "$ref": "JsonObjectDef"
+  required?: string[]
+  properties: {
+    field1:JsonObjectDef
+    field2:JsonObjectDef
+  }
+  items:JsonObjectDef
+  // Allow additional fields in this schema level. Allowed for objects only
+  additionalProperties?: boolean
+  // Entity type
+  type?: enum[object, string, number, array]
 }
 ```
 
@@ -2981,7 +3072,7 @@ This operation will return current schema from specified database and namespace
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -2995,7 +3086,7 @@ This operation will return current schema from specified database and namespace
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -3009,7 +3100,7 @@ This operation will return current schema from specified database and namespace
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -3023,7 +3114,7 @@ This operation will return current schema from specified database and namespace
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -3037,7 +3128,7 @@ This operation will return current schema from specified database and namespace
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -3055,6 +3146,9 @@ This operation will return current schema from specified database and namespace
 [PUT]/db/{database}/namespaces/{name}/schema
 ```
 
+- Operation id  
+putSchema
+
 
 This operation will set namespace schema (information about available fields and field types)  
 
@@ -3063,9 +3157,18 @@ This operation will set namespace schema (information about available fields and
 
 - */*
 
-```ts
+```typescript
 {
-  "$ref": "JsonObjectDef"
+  required?: string[]
+  properties: {
+    field1:JsonObjectDef
+    field2:JsonObjectDef
+  }
+  items:JsonObjectDef
+  // Allow additional fields in this schema level. Allowed for objects only
+  additionalProperties?: boolean
+  // Entity type
+  type?: enum[object, string, number, array]
 }
 ```
 
@@ -3075,7 +3178,7 @@ This operation will set namespace schema (information about available fields and
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -3089,7 +3192,7 @@ This operation will set namespace schema (information about available fields and
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -3103,7 +3206,7 @@ This operation will set namespace schema (information about available fields and
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -3117,7 +3220,7 @@ This operation will set namespace schema (information about available fields and
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -3131,7 +3234,7 @@ This operation will set namespace schema (information about available fields and
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -3145,7 +3248,404 @@ This operation will set namespace schema (information about available fields and
 
 `application/json`
 
-```ts
+```typescript
+{
+  success?: boolean
+  // Duplicates HTTP response code
+  response_code?: integer
+  // Text description of error details
+  description?: string
+}
+```
+
+***
+
+### List embedder models
+
+```
+[GET]/db/{database}/embedders
+```
+
+- Operation id  
+getEmbedders
+
+
+This operation will return the embedder models of the database in name order, with their states and metadata.  
+Embedder models are stored on this node only: replication and sharding do not copy them to other nodes.  
+Requires the data_read role or higher.  
+
+
+#### Responses
+
+- 200 Successful operation
+
+`application/json`
+
+```typescript
+{
+  // An embedder model. Only `name`, `state` and `error` are present when the record of the model in the registry could
+  // not be read.
+  // 
+  items: {
+    // Embedder name, in lower case
+    name: string
+    // `loaded` - the model is ready for inference; `error` - the model could not be loaded, and `error` tells why
+    // 
+    state: enum[loaded, error]
+    // The reason of the `error` state. Present only in this state
+    error?: string
+    // Name of the source model, `model.name` of the container metadata
+    model_name?: string
+    // Origin of the source model, `model.source` of the container metadata. Empty when the metadata has none
+    model_source?: string
+    // Number of the upload of this model. A replacement gets a larger number
+    generation?: integer
+    // MD5 of the container without its 64-byte prefix, 32 lower case hex digits
+    checksum?: string
+    // Dimension of the vectors that the model produces
+    dimension?: integer
+    // Pooling of the token vectors
+    pooling?: enum[mean, cls, last_token, none]
+    // Whether the vectors are normalized
+    normalize?: boolean
+    // The largest number of tokens of one text
+    max_length?: integer
+    // Prefix of query texts when the request does not set one
+    default_query_prefix?: string
+    // Prefix of document texts when the request does not set one
+    default_passage_prefix?: string
+    // Size of the uploaded container, in bytes
+    container_size?: integer
+    // Size of the model files on disk, in bytes
+    unpacked_size?: integer
+    // Bytes of the private memory arena of the inference session, as the module reports them. This is not the whole memory
+    // of the model. Absent when the model is not loaded or the module did not report the size for this request
+    // 
+    memory_usage_bytes?: integer
+    // Time of the upload, milliseconds since the Unix epoch
+    created_at?: integer
+  }[]
+  // Total count of embedder models
+  total_items?: integer
+}
+```
+
+- 403 Forbidden
+
+`application/json`
+
+```typescript
+{
+  success?: boolean
+  // Duplicates HTTP response code
+  response_code?: integer
+  // Text description of error details
+  description?: string
+}
+```
+
+- 404 Database not found
+
+`application/json`
+
+```typescript
+{
+  success?: boolean
+  // Duplicates HTTP response code
+  response_code?: integer
+  // Text description of error details
+  description?: string
+}
+```
+
+- 500 The registry of embedder models of the database is not available, or an unexpected internal error
+
+`application/json`
+
+```typescript
+{
+  success?: boolean
+  // Duplicates HTTP response code
+  response_code?: integer
+  // Text description of error details
+  description?: string
+}
+```
+
+***
+
+### Upload an embedder model
+
+```
+[PUT]/db/{database}/embedders/{name}
+```
+
+- Operation id  
+putEmbedder
+
+
+This operation will upload a model container and make it the embedder model with the given name. A model that  
+already has this name is replaced only after the new one has been loaded; until then the old model keeps working.  
+  
+The body is streamed to disk: the 'Content-Length' header is required, chunked transfer encoding is not supported.  
+The role, the name, the size, the disk space and the embedding library are checked before the body is read, so  
+with 'Expect: 100-continue' a refused request does not send its body. If no part of the body comes during 60  
+seconds, the upload ends with 408.  
+  
+Embedder models are stored on this node only: replication and sharding do not copy them to other nodes.  
+Requires the owner role.  
+
+
+#### Headers
+
+```typescript
+Request-Timeout?: integer
+```
+
+#### RequestBody
+
+- application/octet-stream
+
+```typescript
+string
+```
+
+#### Responses
+
+- 200 Successful operation
+
+`application/json`
+
+```typescript
+{
+  success?: boolean
+  // Duplicates HTTP response code
+  response_code?: integer
+  // Text description of error details
+  description?: string
+}
+```
+
+- 400 Invalid name, invalid or ambiguous 'Content-Length' or 'Transfer-Encoding' headers, a container larger than 10 GiB, a broken or unsupported container, a dimension mismatch, a model that the module refuses, or a database without disk storage
+
+`application/json`
+
+```typescript
+{
+  success?: boolean
+  // Duplicates HTTP response code
+  response_code?: integer
+  // Text description of error details
+  description?: string
+}
+```
+
+- 403 Forbidden
+
+`application/json`
+
+```typescript
+{
+  success?: boolean
+  // Duplicates HTTP response code
+  response_code?: integer
+  // Text description of error details
+  description?: string
+}
+```
+
+- 404 Database not found
+
+`application/json`
+
+```typescript
+{
+  success?: boolean
+  // Duplicates HTTP response code
+  response_code?: integer
+  // Text description of error details
+  description?: string
+}
+```
+
+- 408 No part of the body came during the idle timeout, or the body did not come within 'Request-Timeout'
+
+`application/json`
+
+```typescript
+{
+  success?: boolean
+  // Duplicates HTTP response code
+  response_code?: integer
+  // Text description of error details
+  description?: string
+}
+```
+
+- 409 Another upload or deletion of this embedder is in progress. Repeat the request later
+
+`application/json`
+
+```typescript
+{
+  success?: boolean
+  // Duplicates HTTP response code
+  response_code?: integer
+  // Text description of error details
+  description?: string
+}
+```
+
+- 411 The 'Content-Length' header is missing
+
+`application/json`
+
+```typescript
+{
+  success?: boolean
+  // Duplicates HTTP response code
+  response_code?: integer
+  // Text description of error details
+  description?: string
+}
+```
+
+- 413 The 'Content-Length' value does not fit in 64 bits
+
+`application/json`
+
+```typescript
+{
+  success?: boolean
+  // Duplicates HTTP response code
+  response_code?: integer
+  // Text description of error details
+  description?: string
+}
+```
+
+- 500 A chunked body (not supported), not enough free disk space or memory for the model, a failure of the filesystem, the module or the registry of embedder models, or the database was dropped during the upload
+
+`application/json`
+
+```typescript
+{
+  success?: boolean
+  // Duplicates HTTP response code
+  response_code?: integer
+  // Text description of error details
+  description?: string
+}
+```
+
+- 501 The embedding library is not available
+
+`application/json`
+
+```typescript
+{
+  success?: boolean
+  // Duplicates HTTP response code
+  response_code?: integer
+  // Text description of error details
+  description?: string
+}
+```
+
+***
+
+### Delete an embedder model
+
+```
+[DELETE]/db/{database}/embedders/{name}
+```
+
+- Operation id  
+deleteEmbedder
+
+
+This operation will delete the embedder model and its files. Inferences that are running already finish on it.  
+Embedder models are stored on this node only: replication and sharding do not delete them on other nodes.  
+Requires the owner role.  
+
+
+#### Responses
+
+- 200 Successful operation
+
+`application/json`
+
+```typescript
+{
+  success?: boolean
+  // Duplicates HTTP response code
+  response_code?: integer
+  // Text description of error details
+  description?: string
+}
+```
+
+- 400 Invalid name
+
+`application/json`
+
+```typescript
+{
+  success?: boolean
+  // Duplicates HTTP response code
+  response_code?: integer
+  // Text description of error details
+  description?: string
+}
+```
+
+- 403 Forbidden
+
+`application/json`
+
+```typescript
+{
+  success?: boolean
+  // Duplicates HTTP response code
+  response_code?: integer
+  // Text description of error details
+  description?: string
+}
+```
+
+- 404 Embedder or database not found
+
+`application/json`
+
+```typescript
+{
+  success?: boolean
+  // Duplicates HTTP response code
+  response_code?: integer
+  // Text description of error details
+  description?: string
+}
+```
+
+- 409 Another upload or deletion of this embedder is in progress. Repeat the request later
+
+`application/json`
+
+```typescript
+{
+  success?: boolean
+  // Duplicates HTTP response code
+  response_code?: integer
+  // Text description of error details
+  description?: string
+}
+```
+
+- 500 The registry of embedder models of the database is not available, or an unexpected internal error
+
+`application/json`
+
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -3163,13 +3663,16 @@ This operation will set namespace schema (information about available fields and
 [GET]/db/{database}/protobuf_schema
 ```
 
+- Operation id  
+getNsParamsSchema
+
 
 This operation allows to get client/server communication parameters as google protobuf schema (content of .proto file)  
 
 
 #### Parameters(Query)
 
-```ts
+```typescript
 ns?: string[]
 ```
 
@@ -3181,7 +3684,7 @@ ns?: string[]
 
 `text/plain`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -3195,7 +3698,7 @@ ns?: string[]
 
 `text/plain`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -3209,7 +3712,7 @@ ns?: string[]
 
 `text/plain`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -3223,7 +3726,7 @@ ns?: string[]
 
 `text/plain`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -3237,7 +3740,7 @@ ns?: string[]
 
 `text/plain`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -3255,12 +3758,15 @@ ns?: string[]
 [POST]/query/convert/sql
 ```
 
+- Operation id  
+convertSqlQuery
+
 
 Get SQL query and convert it into sql, prettified sql or dsl formats
 
 #### Parameters(Query)
 
-```ts
+```typescript
 to: enum[sql, pretty_sql, dsl]
 ```
 
@@ -3268,10 +3774,8 @@ to: enum[sql, pretty_sql, dsl]
 
 - */*
 
-```ts
-{
-  "type": "string"
-}
+```typescript
+string
 ```
 
 #### Responses
@@ -3280,7 +3784,7 @@ to: enum[sql, pretty_sql, dsl]
 
 `application/json`
 
-```ts
+```typescript
 {
   format?: enum[sql, pretty_sql, dsl]
   query?: Query | string
@@ -3291,7 +3795,7 @@ to: enum[sql, pretty_sql, dsl]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -3305,7 +3809,7 @@ to: enum[sql, pretty_sql, dsl]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -3319,7 +3823,7 @@ to: enum[sql, pretty_sql, dsl]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -3333,7 +3837,7 @@ to: enum[sql, pretty_sql, dsl]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -3347,7 +3851,7 @@ to: enum[sql, pretty_sql, dsl]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -3365,12 +3869,15 @@ to: enum[sql, pretty_sql, dsl]
 [POST]/query/convert/dsl
 ```
 
+- Operation id  
+convertDslQuery
+
 
 Get DSL query and convert it into sql, prettified sql or dsl formats
 
 #### Parameters(Query)
 
-```ts
+```typescript
 to: enum[sql, pretty_sql, dsl]
 ```
 
@@ -3378,7 +3885,7 @@ to: enum[sql, pretty_sql, dsl]
 
 - */*
 
-```ts
+```typescript
 {
   // Namespace name
   namespace: string
@@ -3404,7 +3911,7 @@ to: enum[sql, pretty_sql, dsl]
     }
     // Condition operator
     cond?: enum[EQ, GT, GE, LE, LT, SET, ALLSET, EMPTY, RANGE, LIKE, DWITHIN, KNN]
-    // Logic operator
+    // Logical operator for this filter. Defaults to AND. OR has higher precedence than AND, so A AND B OR C means A AND (B OR C). Use nested 'filters' arrays to group conditions explicitly.
     op?: enum[AND, OR, NOT]
     filters:FilterDef[]
     join_query: {
@@ -3553,7 +4060,7 @@ to: enum[sql, pretty_sql, dsl]
 
 `application/json`
 
-```ts
+```typescript
 {
   format?: enum[sql, pretty_sql, dsl]
   query?: Query | string
@@ -3564,7 +4071,7 @@ to: enum[sql, pretty_sql, dsl]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -3578,7 +4085,7 @@ to: enum[sql, pretty_sql, dsl]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -3592,7 +4099,7 @@ to: enum[sql, pretty_sql, dsl]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -3606,7 +4113,7 @@ to: enum[sql, pretty_sql, dsl]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -3620,7 +4127,7 @@ to: enum[sql, pretty_sql, dsl]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -3638,36 +4145,39 @@ to: enum[sql, pretty_sql, dsl]
 [GET]/db/{database}/query
 ```
 
+- Operation id  
+getQuery
+
 
 This operation queries documents from namespace by SQL query. Query can be preceded by `EXPLAIN` statement, then query execution plan will be returned with query results. Two level paging is supported. At first, applied normal SQL `LIMIT` and `OFFSET`, then `limit` and `offset` from http request.
 
 #### Parameters(Query)
 
-```ts
+```typescript
 q: string
 ```
 
-```ts
+```typescript
 limit?: integer
 ```
 
-```ts
+```typescript
 offset?: integer
 ```
 
-```ts
+```typescript
 with_columns?: boolean
 ```
 
-```ts
+```typescript
 width?: integer
 ```
 
-```ts
+```typescript
 format?: enum[json, msgpack, protobuf, csv-file]
 ```
 
-```ts
+```typescript
 sharding?: enum[true, false]
 ```
 
@@ -3677,7 +4187,7 @@ sharding?: enum[true, false]
 
 `application/json`
 
-```ts
+```typescript
 {
   items: {
   }[]
@@ -3719,7 +4229,7 @@ sharding?: enum[true, false]
 
 `application/json`
 
-```ts
+```typescript
 {
   success: boolean
   // Duplicates HTTP response code
@@ -3744,7 +4254,7 @@ sharding?: enum[true, false]
 
 `application/json`
 
-```ts
+```typescript
 {
   success: boolean
   // Duplicates HTTP response code
@@ -3769,7 +4279,7 @@ sharding?: enum[true, false]
 
 `application/json`
 
-```ts
+```typescript
 {
   success: boolean
   // Duplicates HTTP response code
@@ -3794,7 +4304,7 @@ sharding?: enum[true, false]
 
 `application/json`
 
-```ts
+```typescript
 {
   success: boolean
   // Duplicates HTTP response code
@@ -3819,7 +4329,7 @@ sharding?: enum[true, false]
 
 `application/json`
 
-```ts
+```typescript
 {
   success: boolean
   // Duplicates HTTP response code
@@ -3848,6 +4358,9 @@ sharding?: enum[true, false]
 [PUT]/db/{database}/query
 ```
 
+- Operation id  
+updateQuery
+
 
 This operation updates documents in namespace by DSL query.  
 
@@ -3856,7 +4369,7 @@ This operation updates documents in namespace by DSL query.
 
 - */*
 
-```ts
+```typescript
 {
   // Namespace name
   namespace: string
@@ -3882,7 +4395,7 @@ This operation updates documents in namespace by DSL query.
     }
     // Condition operator
     cond?: enum[EQ, GT, GE, LE, LT, SET, ALLSET, EMPTY, RANGE, LIKE, DWITHIN, KNN]
-    // Logic operator
+    // Logical operator for this filter. Defaults to AND. OR has higher precedence than AND, so A AND B OR C means A AND (B OR C). Use nested 'filters' arrays to group conditions explicitly.
     op?: enum[AND, OR, NOT]
     filters:FilterDef[]
     join_query: {
@@ -4031,7 +4544,7 @@ This operation updates documents in namespace by DSL query.
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -4045,7 +4558,7 @@ This operation updates documents in namespace by DSL query.
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -4059,7 +4572,7 @@ This operation updates documents in namespace by DSL query.
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -4073,7 +4586,7 @@ This operation updates documents in namespace by DSL query.
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -4087,7 +4600,7 @@ This operation updates documents in namespace by DSL query.
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -4101,7 +4614,7 @@ This operation updates documents in namespace by DSL query.
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -4119,21 +4632,24 @@ This operation updates documents in namespace by DSL query.
 [POST]/db/{database}/query
 ```
 
+- Operation id  
+postQuery
+
 
 This operation queries documents from namespace by DSL query.  
 
 
 #### Parameters(Query)
 
-```ts
+```typescript
 with_columns?: boolean
 ```
 
-```ts
+```typescript
 width?: integer
 ```
 
-```ts
+```typescript
 format?: enum[json, msgpack, protobuf, csv-file]
 ```
 
@@ -4141,7 +4657,7 @@ format?: enum[json, msgpack, protobuf, csv-file]
 
 - */*
 
-```ts
+```typescript
 {
   // Namespace name
   namespace: string
@@ -4167,7 +4683,7 @@ format?: enum[json, msgpack, protobuf, csv-file]
     }
     // Condition operator
     cond?: enum[EQ, GT, GE, LE, LT, SET, ALLSET, EMPTY, RANGE, LIKE, DWITHIN, KNN]
-    // Logic operator
+    // Logical operator for this filter. Defaults to AND. OR has higher precedence than AND, so A AND B OR C means A AND (B OR C). Use nested 'filters' arrays to group conditions explicitly.
     op?: enum[AND, OR, NOT]
     filters:FilterDef[]
     join_query: {
@@ -4316,7 +4832,7 @@ format?: enum[json, msgpack, protobuf, csv-file]
 
 `application/json`
 
-```ts
+```typescript
 {
   items: {
   }[]
@@ -4358,7 +4874,7 @@ format?: enum[json, msgpack, protobuf, csv-file]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -4372,7 +4888,7 @@ format?: enum[json, msgpack, protobuf, csv-file]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -4386,7 +4902,7 @@ format?: enum[json, msgpack, protobuf, csv-file]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -4400,7 +4916,7 @@ format?: enum[json, msgpack, protobuf, csv-file]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -4414,7 +4930,7 @@ format?: enum[json, msgpack, protobuf, csv-file]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -4432,6 +4948,9 @@ format?: enum[json, msgpack, protobuf, csv-file]
 [DELETE]/db/{database}/query
 ```
 
+- Operation id  
+deleteQuery
+
 
 This operation removes documents from namespace by DSL query.  
 
@@ -4440,7 +4959,7 @@ This operation removes documents from namespace by DSL query.
 
 - */*
 
-```ts
+```typescript
 {
   // Namespace name
   namespace: string
@@ -4466,7 +4985,7 @@ This operation removes documents from namespace by DSL query.
     }
     // Condition operator
     cond?: enum[EQ, GT, GE, LE, LT, SET, ALLSET, EMPTY, RANGE, LIKE, DWITHIN, KNN]
-    // Logic operator
+    // Logical operator for this filter. Defaults to AND. OR has higher precedence than AND, so A AND B OR C means A AND (B OR C). Use nested 'filters' arrays to group conditions explicitly.
     op?: enum[AND, OR, NOT]
     filters:FilterDef[]
     join_query: {
@@ -4615,7 +5134,7 @@ This operation removes documents from namespace by DSL query.
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -4629,7 +5148,7 @@ This operation removes documents from namespace by DSL query.
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -4643,7 +5162,7 @@ This operation removes documents from namespace by DSL query.
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -4657,7 +5176,7 @@ This operation removes documents from namespace by DSL query.
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -4671,7 +5190,7 @@ This operation removes documents from namespace by DSL query.
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -4685,7 +5204,7 @@ This operation removes documents from namespace by DSL query.
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -4703,9 +5222,12 @@ This operation removes documents from namespace by DSL query.
 [POST]/db/{database}/namespaces/{name}/transactions/begin
 ```
 
+- Operation id  
+beginTx
+
 #### Parameters(Query)
 
-```ts
+```typescript
 format?: enum[json, msgpack, protobuf]
 ```
 
@@ -4715,7 +5237,7 @@ format?: enum[json, msgpack, protobuf]
 
 `application/json`
 
-```ts
+```typescript
 {
   // Unique transaction id
   tx_id?: string
@@ -4726,7 +5248,7 @@ format?: enum[json, msgpack, protobuf]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -4740,7 +5262,7 @@ format?: enum[json, msgpack, protobuf]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -4754,7 +5276,7 @@ format?: enum[json, msgpack, protobuf]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -4768,7 +5290,7 @@ format?: enum[json, msgpack, protobuf]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -4782,7 +5304,7 @@ format?: enum[json, msgpack, protobuf]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -4800,13 +5322,16 @@ format?: enum[json, msgpack, protobuf]
 [POST]/db/{database}/transactions/{tx_id}/commit
 ```
 
+- Operation id  
+commitTx
+
 #### Responses
 
 - 200 Successful operation
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -4820,7 +5345,7 @@ format?: enum[json, msgpack, protobuf]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -4834,7 +5359,7 @@ format?: enum[json, msgpack, protobuf]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -4848,7 +5373,7 @@ format?: enum[json, msgpack, protobuf]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -4862,7 +5387,7 @@ format?: enum[json, msgpack, protobuf]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -4876,7 +5401,7 @@ format?: enum[json, msgpack, protobuf]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -4894,13 +5419,16 @@ format?: enum[json, msgpack, protobuf]
 [POST]/db/{database}/transactions/{tx_id}/rollback
 ```
 
+- Operation id  
+rollbackTx
+
 #### Responses
 
 - 200 Successful operation
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -4914,7 +5442,7 @@ format?: enum[json, msgpack, protobuf]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -4928,7 +5456,7 @@ format?: enum[json, msgpack, protobuf]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -4942,7 +5470,7 @@ format?: enum[json, msgpack, protobuf]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -4956,7 +5484,7 @@ format?: enum[json, msgpack, protobuf]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -4970,7 +5498,7 @@ format?: enum[json, msgpack, protobuf]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -4988,6 +5516,9 @@ format?: enum[json, msgpack, protobuf]
 [PUT]/db/{database}/transactions/{tx_id}/items
 ```
 
+- Operation id  
+putItemsTx
+
 
 This will add UPDATE operation into transaction.  
 It UPDATEs documents in namespace, by their primary keys.  
@@ -5001,11 +5532,11 @@ Each document should be in request body as separate JSON object, e.g.
 
 #### Parameters(Query)
 
-```ts
+```typescript
 precepts?: string[]
 ```
 
-```ts
+```typescript
 format?: enum[json, msgpack, protobuf]
 ```
 
@@ -5013,7 +5544,7 @@ format?: enum[json, msgpack, protobuf]
 
 - */*
 
-```ts
+```typescript
 {
 }
 ```
@@ -5024,7 +5555,7 @@ format?: enum[json, msgpack, protobuf]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -5038,7 +5569,7 @@ format?: enum[json, msgpack, protobuf]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -5052,7 +5583,7 @@ format?: enum[json, msgpack, protobuf]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -5066,7 +5597,7 @@ format?: enum[json, msgpack, protobuf]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -5080,7 +5611,7 @@ format?: enum[json, msgpack, protobuf]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -5094,7 +5625,7 @@ format?: enum[json, msgpack, protobuf]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -5112,6 +5643,9 @@ format?: enum[json, msgpack, protobuf]
 [POST]/db/{database}/transactions/{tx_id}/items
 ```
 
+- Operation id  
+postItemsTx
+
 
 This will add INSERT operation into transaction.  
 It INSERTs documents to namespace, by their primary keys.  
@@ -5125,11 +5659,11 @@ Each document should be in request body as separate JSON object, e.g.
 
 #### Parameters(Query)
 
-```ts
+```typescript
 precepts?: string[]
 ```
 
-```ts
+```typescript
 format?: enum[json, msgpack, protobuf]
 ```
 
@@ -5137,7 +5671,7 @@ format?: enum[json, msgpack, protobuf]
 
 - */*
 
-```ts
+```typescript
 {
 }
 ```
@@ -5148,7 +5682,7 @@ format?: enum[json, msgpack, protobuf]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -5162,7 +5696,7 @@ format?: enum[json, msgpack, protobuf]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -5176,7 +5710,7 @@ format?: enum[json, msgpack, protobuf]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -5190,7 +5724,7 @@ format?: enum[json, msgpack, protobuf]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -5204,7 +5738,7 @@ format?: enum[json, msgpack, protobuf]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -5218,7 +5752,7 @@ format?: enum[json, msgpack, protobuf]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -5236,6 +5770,9 @@ format?: enum[json, msgpack, protobuf]
 [DELETE]/db/{database}/transactions/{tx_id}/items
 ```
 
+- Operation id  
+deleteItemsTx
+
 
 This will add DELETE operation into transaction.  
 It DELETEs documents from namespace, by their primary keys.  
@@ -5249,7 +5786,7 @@ Each document should be in request body as separate JSON object, e.g.
 
 #### Parameters(Query)
 
-```ts
+```typescript
 precepts?: string[]
 ```
 
@@ -5257,7 +5794,7 @@ precepts?: string[]
 
 - */*
 
-```ts
+```typescript
 {
 }
 ```
@@ -5268,7 +5805,7 @@ precepts?: string[]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -5282,7 +5819,7 @@ precepts?: string[]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -5296,7 +5833,7 @@ precepts?: string[]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -5310,7 +5847,7 @@ precepts?: string[]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -5324,7 +5861,7 @@ precepts?: string[]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -5338,7 +5875,7 @@ precepts?: string[]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -5356,6 +5893,9 @@ precepts?: string[]
 [PATCH]/db/{database}/transactions/{tx_id}/items
 ```
 
+- Operation id  
+patchItemsTx
+
 
 This will add UPSERT operation into transaction.  
 It UPDATEs documents in namespace, by their primary keys.  
@@ -5369,11 +5909,11 @@ Each document should be in request body as separate JSON object, e.g.
 
 #### Parameters(Query)
 
-```ts
+```typescript
 precepts?: string[]
 ```
 
-```ts
+```typescript
 format?: enum[json, msgpack, protobuf]
 ```
 
@@ -5381,7 +5921,7 @@ format?: enum[json, msgpack, protobuf]
 
 - */*
 
-```ts
+```typescript
 {
 }
 ```
@@ -5392,7 +5932,7 @@ format?: enum[json, msgpack, protobuf]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -5406,7 +5946,7 @@ format?: enum[json, msgpack, protobuf]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -5420,7 +5960,7 @@ format?: enum[json, msgpack, protobuf]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -5434,7 +5974,7 @@ format?: enum[json, msgpack, protobuf]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -5448,7 +5988,7 @@ format?: enum[json, msgpack, protobuf]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -5462,7 +6002,7 @@ format?: enum[json, msgpack, protobuf]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -5480,6 +6020,9 @@ format?: enum[json, msgpack, protobuf]
 [GET]/db/{database}/transactions/{tx_id}/query
 ```
 
+- Operation id  
+getQueryTx
+
 
 This will add DELETE/UPDATE SQL query into transaction.  
 This query UPDATEs/DELETEs documents from namespace  
@@ -5487,15 +6030,15 @@ This query UPDATEs/DELETEs documents from namespace
 
 #### Parameters(Query)
 
-```ts
+```typescript
 q: string
 ```
 
-```ts
+```typescript
 width?: integer
 ```
 
-```ts
+```typescript
 format?: enum[json, msgpack, protobuf]
 ```
 
@@ -5505,7 +6048,7 @@ format?: enum[json, msgpack, protobuf]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -5519,7 +6062,7 @@ format?: enum[json, msgpack, protobuf]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -5533,7 +6076,7 @@ format?: enum[json, msgpack, protobuf]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -5547,7 +6090,7 @@ format?: enum[json, msgpack, protobuf]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -5561,7 +6104,7 @@ format?: enum[json, msgpack, protobuf]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -5575,7 +6118,7 @@ format?: enum[json, msgpack, protobuf]
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -5593,6 +6136,9 @@ format?: enum[json, msgpack, protobuf]
 [DELETE]/db/{database}/transactions/{tx_id}/query
 ```
 
+- Operation id  
+deleteQueryTx
+
 
 This will add DELETE query into transaction.  
 DELETE query removes documents from namespace by DSL query.  
@@ -5600,7 +6146,7 @@ DELETE query removes documents from namespace by DSL query.
 
 #### Parameters(Query)
 
-```ts
+```typescript
 tx_id?: string
 ```
 
@@ -5608,7 +6154,7 @@ tx_id?: string
 
 - */*
 
-```ts
+```typescript
 {
   // Namespace name
   namespace: string
@@ -5634,7 +6180,7 @@ tx_id?: string
     }
     // Condition operator
     cond?: enum[EQ, GT, GE, LE, LT, SET, ALLSET, EMPTY, RANGE, LIKE, DWITHIN, KNN]
-    // Logic operator
+    // Logical operator for this filter. Defaults to AND. OR has higher precedence than AND, so A AND B OR C means A AND (B OR C). Use nested 'filters' arrays to group conditions explicitly.
     op?: enum[AND, OR, NOT]
     filters:FilterDef[]
     join_query: {
@@ -5783,7 +6329,7 @@ tx_id?: string
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -5797,7 +6343,7 @@ tx_id?: string
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -5811,7 +6357,7 @@ tx_id?: string
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -5825,7 +6371,7 @@ tx_id?: string
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -5839,7 +6385,7 @@ tx_id?: string
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -5853,7 +6399,7 @@ tx_id?: string
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -5871,21 +6417,24 @@ tx_id?: string
 [GET]/db/{database}/suggest
 ```
 
+- Operation id  
+getSuggest
+
 
 This operation pareses SQL query, and suggests autocompletion variants  
 
 
 #### Parameters(Query)
 
-```ts
+```typescript
 q: string
 ```
 
-```ts
+```typescript
 pos: integer
 ```
 
-```ts
+```typescript
 line: integer
 ```
 
@@ -5895,7 +6444,7 @@ line: integer
 
 `application/json`
 
-```ts
+```typescript
 {
   suggests?: string[]
   // Error message
@@ -5918,7 +6467,7 @@ line: integer
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -5932,7 +6481,7 @@ line: integer
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -5946,7 +6495,7 @@ line: integer
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -5960,7 +6509,7 @@ line: integer
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -5974,7 +6523,7 @@ line: integer
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -5992,21 +6541,24 @@ line: integer
 [POST]/db/{database}/sqlquery
 ```
 
+- Operation id  
+postSQLQuery
+
 
 This operation queries documents from namespace by SQL query. Query can be preceded by `EXPLAIN` statement, then query execution plan will be returned with query results.  
 
 
 #### Parameters(Query)
 
-```ts
+```typescript
 with_columns?: boolean
 ```
 
-```ts
+```typescript
 width?: integer
 ```
 
-```ts
+```typescript
 format?: enum[json, msgpack, protobuf, csv-file]
 ```
 
@@ -6014,10 +6566,8 @@ format?: enum[json, msgpack, protobuf, csv-file]
 
 - */*
 
-```ts
-{
-  "type": "string"
-}
+```typescript
+string
 ```
 
 #### Responses
@@ -6026,7 +6576,7 @@ format?: enum[json, msgpack, protobuf, csv-file]
 
 `application/json`
 
-```ts
+```typescript
 {
   items: {
   }[]
@@ -6068,7 +6618,7 @@ format?: enum[json, msgpack, protobuf, csv-file]
 
 `application/json`
 
-```ts
+```typescript
 {
   success: boolean
   // Duplicates HTTP response code
@@ -6093,7 +6643,7 @@ format?: enum[json, msgpack, protobuf, csv-file]
 
 `application/json`
 
-```ts
+```typescript
 {
   success: boolean
   // Duplicates HTTP response code
@@ -6118,7 +6668,7 @@ format?: enum[json, msgpack, protobuf, csv-file]
 
 `application/json`
 
-```ts
+```typescript
 {
   success: boolean
   // Duplicates HTTP response code
@@ -6143,7 +6693,7 @@ format?: enum[json, msgpack, protobuf, csv-file]
 
 `application/json`
 
-```ts
+```typescript
 {
   success: boolean
   // Duplicates HTTP response code
@@ -6168,7 +6718,7 @@ format?: enum[json, msgpack, protobuf, csv-file]
 
 `application/json`
 
-```ts
+```typescript
 {
   success: boolean
   // Duplicates HTTP response code
@@ -6197,6 +6747,9 @@ format?: enum[json, msgpack, protobuf, csv-file]
 [GET]/logging/{component}/config
 ```
 
+- Operation id  
+getLoggingConfig
+
 
 This operation will return logging configuration for the selected component.  
 The response contains logger configuration in the following format:  
@@ -6209,7 +6762,7 @@ The response contains logger configuration in the following format:
 
 `application/json`
 
-```ts
+```typescript
 {
   // Logger level
   level: enum[none, error, warning, info, trace]
@@ -6222,7 +6775,7 @@ The response contains logger configuration in the following format:
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -6236,7 +6789,7 @@ The response contains logger configuration in the following format:
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -6250,7 +6803,7 @@ The response contains logger configuration in the following format:
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -6264,7 +6817,7 @@ The response contains logger configuration in the following format:
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -6282,6 +6835,9 @@ The response contains logger configuration in the following format:
 [PUT]/logging/{component}/config
 ```
 
+- Operation id  
+putLoggingConfig
+
 
 This operation will update the logging level for the selected component.  
 The request body contains logger configuration in the following format: `{"level":"info"}`.  
@@ -6295,7 +6851,7 @@ Logging configuration is kept until server restart. After restart loggers are in
 
 - application/json
 
-```ts
+```typescript
 {
   // Logger level
   level: enum[none, error, warning, info, trace]
@@ -6308,7 +6864,7 @@ Logging configuration is kept until server restart. After restart loggers are in
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -6322,7 +6878,7 @@ Logging configuration is kept until server restart. After restart loggers are in
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -6336,7 +6892,7 @@ Logging configuration is kept until server restart. After restart loggers are in
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -6350,7 +6906,7 @@ Logging configuration is kept until server restart. After restart loggers are in
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -6364,7 +6920,7 @@ Logging configuration is kept until server restart. After restart loggers are in
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -6382,6 +6938,9 @@ Logging configuration is kept until server restart. After restart loggers are in
 [GET]/check
 ```
 
+- Operation id  
+getSysInfo
+
 
 This operation will return system information about server version, uptime, and resources consumption
 
@@ -6391,7 +6950,7 @@ This operation will return system information about server version, uptime, and 
 
 `application/json`
 
-```ts
+```typescript
 {
   // Server version
   version?: string
@@ -6442,7 +7001,7 @@ This operation will return system information about server version, uptime, and 
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -6456,7 +7015,7 @@ This operation will return system information about server version, uptime, and 
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -6470,7 +7029,7 @@ This operation will return system information about server version, uptime, and 
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -6484,7 +7043,7 @@ This operation will return system information about server version, uptime, and 
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -6498,7 +7057,7 @@ This operation will return system information about server version, uptime, and 
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -6516,6 +7075,9 @@ This operation will return system information about server version, uptime, and 
 [POST]/allocator/drop_cache
 ```
 
+- Operation id  
+postAllocatorDropCache
+
 
 Try to release free memory back to the operating system for reuse. Only for tcmalloc allocator.
 
@@ -6525,7 +7087,7 @@ Try to release free memory back to the operating system for reuse. Only for tcma
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -6539,7 +7101,7 @@ Try to release free memory back to the operating system for reuse. Only for tcma
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -6557,6 +7119,9 @@ Try to release free memory back to the operating system for reuse. Only for tcma
 [GET]/allocator/info
 ```
 
+- Operation id  
+getAllocatorInfo
+
 
 This operation will return memory usage information from tcmalloc allocator.
 
@@ -6568,7 +7133,7 @@ This operation will return memory usage information from tcmalloc allocator.
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -6582,7 +7147,7 @@ This operation will return memory usage information from tcmalloc allocator.
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -6596,7 +7161,7 @@ This operation will return memory usage information from tcmalloc allocator.
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -6610,7 +7175,7 @@ This operation will return memory usage information from tcmalloc allocator.
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -6624,7 +7189,7 @@ This operation will return memory usage information from tcmalloc allocator.
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -6642,6 +7207,9 @@ This operation will return memory usage information from tcmalloc allocator.
 [GET]/user/role
 ```
 
+- Operation id  
+getUserRole
+
 
 Get the role of the currently authorized user in the Reindexer. If authorization is disabled, the owner's role is returned
 
@@ -6651,7 +7219,7 @@ Get the role of the currently authorized user in the Reindexer. If authorization
 
 `application/json`
 
-```ts
+```typescript
 {
   // User role
   user_role?: enum[owner, db_admin, data_write, data_read, none, unauthorized]
@@ -6662,7 +7230,7 @@ Get the role of the currently authorized user in the Reindexer. If authorization
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -6680,6 +7248,9 @@ Get the role of the currently authorized user in the Reindexer. If authorization
 [GET]/db/{database}/namespaces/%23activitystats/items
 ```
 
+- Operation id  
+getActivityStats
+
 
 This operation will return detailed information about current activity of all connected to the database clients
 
@@ -6689,7 +7260,7 @@ This operation will return detailed information about current activity of all co
 
 `application/json`
 
-```ts
+```typescript
 {
   // Total count of documents, matched specified filters
   total_items?: integer
@@ -6715,7 +7286,7 @@ This operation will return detailed information about current activity of all co
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -6729,7 +7300,7 @@ This operation will return detailed information about current activity of all co
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -6743,7 +7314,7 @@ This operation will return detailed information about current activity of all co
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -6757,7 +7328,7 @@ This operation will return detailed information about current activity of all co
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -6771,7 +7342,7 @@ This operation will return detailed information about current activity of all co
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -6789,6 +7360,9 @@ This operation will return detailed information about current activity of all co
 [GET]/db/{database}/namespaces/%23clientsstats/items
 ```
 
+- Operation id  
+getClientsStats
+
 
 This operation will return detailed information about all connections on the server
 
@@ -6798,7 +7372,7 @@ This operation will return detailed information about all connections on the ser
 
 `application/json`
 
-```ts
+```typescript
 {
   // Count of connected clients
   total_items?: integer
@@ -6845,7 +7419,7 @@ This operation will return detailed information about all connections on the ser
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -6859,7 +7433,7 @@ This operation will return detailed information about all connections on the ser
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -6873,7 +7447,7 @@ This operation will return detailed information about all connections on the ser
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -6887,7 +7461,7 @@ This operation will return detailed information about all connections on the ser
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -6901,7 +7475,7 @@ This operation will return detailed information about all connections on the ser
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -6919,12 +7493,15 @@ This operation will return detailed information about all connections on the ser
 [GET]/db/{database}/namespaces/%23replicationstats/items
 ```
 
+- Operation id  
+getGlobalReplicationStats
+
 
 Returns statistics for this node's outgoing asynchronous replication targets or for its synchronous RAFT cluster.
 
 #### Parameters(Query)
 
-```ts
+```typescript
 filter: string
 ```
 
@@ -6934,7 +7511,7 @@ filter: string
 
 `application/json`
 
-```ts
+```typescript
 {
   // Total replication stat items count
   total_items?: integer
@@ -7007,7 +7584,7 @@ filter: string
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -7021,7 +7598,7 @@ filter: string
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -7035,7 +7612,7 @@ filter: string
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -7049,7 +7626,7 @@ filter: string
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -7067,6 +7644,9 @@ filter: string
 [GET]/db/{database}/namespaces/%23memstats/items
 ```
 
+- Operation id  
+getMemStats
+
 
 This operation will return detailed information about database memory consumption
 
@@ -7076,7 +7656,7 @@ This operation will return detailed information about database memory consumptio
 
 `application/json`
 
-```ts
+```typescript
 {
   // Total count of documents, matched specified filters
   total_items?: integer
@@ -7111,13 +7691,17 @@ This operation will return detailed information about database memory consumptio
       cache_size?: integer
       // Total memory size, occupation by index optimizer (in bytes)
       index_optimizer_memory?: integer
-      // Total memory size, occupied by the AsyncStorage (in bytes)
+      // Sum of storage.proxy_size and storage.async_batches_size in bytes
       inmemory_storage_size?: integer
     }
     // Summary of total async storage memory consumption
     storage: {
       // Total memory size, occupied by synchronous proxy map of the AsyncStorage (in bytes)
       proxy_size?: integer
+      // Estimated serialized size in bytes of queued batches, excluding the batch being written
+      async_batches_size?: integer
+      // Number of queued put and delete operations, excluding the batch being written
+      async_updates_count?: integer
     }
     // Join cache stats. Stores results of selects to right table by ON condition
     join_cache?: CacheMemStats
@@ -7149,6 +7733,8 @@ This operation will return detailed information about database memory consumptio
         role: enum[none, cluster_replica, simple_replica]
         // False on a RAFT member when an external async source owns this namespace. Such namespaces are read-only for clients, including on the secondary leader. Ownership is tracked separately for each namespace.
         is_primary: boolean
+        // Server ID of the external node replicating this namespace to the RAFT cluster. Omitted when the namespace is primary or the source is unknown.
+        source_server_id?: integer
       }
       // Checksum of all records in namespace
       checksum?: integer
@@ -7300,7 +7886,7 @@ This operation will return detailed information about database memory consumptio
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -7314,7 +7900,7 @@ This operation will return detailed information about database memory consumptio
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -7328,7 +7914,7 @@ This operation will return detailed information about database memory consumptio
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -7342,7 +7928,7 @@ This operation will return detailed information about database memory consumptio
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -7356,7 +7942,7 @@ This operation will return detailed information about database memory consumptio
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -7374,6 +7960,9 @@ This operation will return detailed information about database memory consumptio
 [GET]/db/{database}/namespaces/%23perfstats/items
 ```
 
+- Operation id  
+getPerfStats
+
 
 This operation will return detailed information about database performance timings. By default performance stats is turned off.
 
@@ -7383,7 +7972,7 @@ This operation will return detailed information about database performance timin
 
 `application/json`
 
-```ts
+```typescript
 {
   // Total count of documents, matched specified filters
   total_items?: integer
@@ -7424,6 +8013,29 @@ This operation will return detailed information about database performance timin
       min_copy_time_us?: integer
       // Minimum namespace copy time usec
       max_copy_time_us?: integer
+    }
+    // Performance of asynchronous storage flushes. A flush can write multiple batches.
+    flushes: {
+      // Number of flushes that wrote at least one batch
+      total_count?: integer
+      // Number of flushes in the last completed second
+      last_sec_count?: integer
+      // Average flush latency in microseconds
+      total_avg_latency_us?: integer
+      // Average flush latency in microseconds in the last completed second
+      last_sec_avg_latency_us?: integer
+      // Minimum flush latency in microseconds
+      min_latency_us?: integer
+      // Maximum flush latency in microseconds
+      max_latency_us?: integer
+      // Latency of the most recent flush in microseconds
+      last_flush_latency_us?: integer
+      // Total number of updates written to storage
+      total_flushed_updates_count?: integer
+      // Number of updates written in the last completed second
+      last_sec_flushed_updates_count?: integer
+      // Number of updates written by the most recent flush
+      last_flushed_updates_count?: integer
     }
     // Performance statistics for specific LRU-cache instance
     join_cache: {
@@ -7532,7 +8144,7 @@ This operation will return detailed information about database performance timin
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -7546,7 +8158,7 @@ This operation will return detailed information about database performance timin
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -7560,7 +8172,7 @@ This operation will return detailed information about database performance timin
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -7574,7 +8186,7 @@ This operation will return detailed information about database performance timin
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -7588,7 +8200,7 @@ This operation will return detailed information about database performance timin
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -7606,6 +8218,9 @@ This operation will return detailed information about database performance timin
 [GET]/db/{database}/namespaces/%23queriesperfstats/items
 ```
 
+- Operation id  
+getQueriesPerfStats
+
 
 This operation will return detailed information about database memory consumption. By default quires performance stat is turned off.
 
@@ -7615,7 +8230,7 @@ This operation will return detailed information about database memory consumptio
 
 `application/json`
 
-```ts
+```typescript
 {
   // Total count of documents, matched specified filters
   total_items?: integer
@@ -7633,7 +8248,7 @@ This operation will return detailed information about database memory consumptio
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -7647,7 +8262,7 @@ This operation will return detailed information about database memory consumptio
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -7661,7 +8276,7 @@ This operation will return detailed information about database memory consumptio
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -7675,7 +8290,7 @@ This operation will return detailed information about database memory consumptio
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -7689,7 +8304,7 @@ This operation will return detailed information about database memory consumptio
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -7707,6 +8322,9 @@ This operation will return detailed information about database memory consumptio
 [GET]/db/{database}/namespaces/%23config/items
 ```
 
+- Operation id  
+getSystemConfigs
+
 
 This operation will return system configs
 
@@ -7716,7 +8334,7 @@ This operation will return system configs
 
 `application/json`
 
-```ts
+```typescript
 {
   items: {
     type: enum[profiling, namespaces, replication, async_replication, embedders, action] //default: profiling
@@ -7788,6 +8406,8 @@ This operation will return system configs
       index_updates_counting_mode?: boolean
       // Enables synchronous storage flush inside write-calls, if async updates count is more than sync_storage_flush_limit. 0 - disables synchronous storage flush, in this case storage will be flushed in background thread only
       sync_storage_flush_limit?: integer //default: 20000
+      // Maximum estimated size of an async storage chunk in bytes. A larger operation gets its own chunk. Zero keeps only the 11000-operation limit. This setting takes effect on the next operation and does not trigger a synchronous flush or change buffer recycling.
+      storage_flush_chunk_size_bytes?: integer
       // Delay between last and namespace update background ANN-indexes storage cache creation. Storage cache is required for ANN-indexes for faster startup. 0 - disables background cache creation (cache will still be created on the database shutdown)
       ann_storage_cache_build_timeout_ms?: integer //default: 5000
       // Strict mode for queries. Adds additional check for fields('names')/indexes('indexes') existence in sorting and filtering conditions
@@ -7879,7 +8499,7 @@ This operation will return system configs
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -7893,7 +8513,7 @@ This operation will return system configs
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -7907,7 +8527,7 @@ This operation will return system configs
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -7921,7 +8541,7 @@ This operation will return system configs
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -7935,7 +8555,7 @@ This operation will return system configs
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -7953,6 +8573,9 @@ This operation will return system configs
 [PUT]/db/{database}/namespaces/%23config/items
 ```
 
+- Operation id  
+putSystemConfig
+
 
 Updates an existing `#config` item identified by `type`. To create or update an item, use  
 `PATCH` on the same path.  
@@ -7962,7 +8585,7 @@ Updates an existing `#config` item identified by `type`. To create or update an 
 
 - */*
 
-```ts
+```typescript
 {
   type: enum[profiling, namespaces, replication, async_replication, embedders, action] //default: profiling
   profiling: {
@@ -8033,6 +8656,8 @@ Updates an existing `#config` item identified by `type`. To create or update an 
     index_updates_counting_mode?: boolean
     // Enables synchronous storage flush inside write-calls, if async updates count is more than sync_storage_flush_limit. 0 - disables synchronous storage flush, in this case storage will be flushed in background thread only
     sync_storage_flush_limit?: integer //default: 20000
+    // Maximum estimated size of an async storage chunk in bytes. A larger operation gets its own chunk. Zero keeps only the 11000-operation limit. This setting takes effect on the next operation and does not trigger a synchronous flush or change buffer recycling.
+    storage_flush_chunk_size_bytes?: integer
     // Delay between last and namespace update background ANN-indexes storage cache creation. Storage cache is required for ANN-indexes for faster startup. 0 - disables background cache creation (cache will still be created on the database shutdown)
     ann_storage_cache_build_timeout_ms?: integer //default: 5000
     // Strict mode for queries. Adds additional check for fields('names')/indexes('indexes') existence in sorting and filtering conditions
@@ -8125,7 +8750,7 @@ Updates an existing `#config` item identified by `type`. To create or update an 
 
 `application/json`
 
-```ts
+```typescript
 {
   // Count of updated items
   updated?: integer
@@ -8136,7 +8761,7 @@ Updates an existing `#config` item identified by `type`. To create or update an 
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -8150,7 +8775,7 @@ Updates an existing `#config` item identified by `type`. To create or update an 
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -8164,7 +8789,7 @@ Updates an existing `#config` item identified by `type`. To create or update an 
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -8178,7 +8803,7 @@ Updates an existing `#config` item identified by `type`. To create or update an 
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -8192,7 +8817,7 @@ Updates an existing `#config` item identified by `type`. To create or update an 
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -8210,12 +8835,15 @@ Updates an existing `#config` item identified by `type`. To create or update an 
 [GET]/db/default_configs
 ```
 
+- Operation id  
+getDefaultSystemConfigs
+
 
 This operation will return default system configs.
 
 #### Parameters(Query)
 
-```ts
+```typescript
 type: enum[namespaces, replication, async_replication, profiling, embedders] //default: namespaces
 ```
 
@@ -8225,7 +8853,7 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
 
 `application/json`
 
-```ts
+```typescript
 {
   type: enum[profiling, namespaces, replication, async_replication, embedders, action] //default: profiling
   profiling: {
@@ -8296,6 +8924,8 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
     index_updates_counting_mode?: boolean
     // Enables synchronous storage flush inside write-calls, if async updates count is more than sync_storage_flush_limit. 0 - disables synchronous storage flush, in this case storage will be flushed in background thread only
     sync_storage_flush_limit?: integer //default: 20000
+    // Maximum estimated size of an async storage chunk in bytes. A larger operation gets its own chunk. Zero keeps only the 11000-operation limit. This setting takes effect on the next operation and does not trigger a synchronous flush or change buffer recycling.
+    storage_flush_chunk_size_bytes?: integer
     // Delay between last and namespace update background ANN-indexes storage cache creation. Storage cache is required for ANN-indexes for faster startup. 0 - disables background cache creation (cache will still be created on the database shutdown)
     ann_storage_cache_build_timeout_ms?: integer //default: 5000
     // Strict mode for queries. Adds additional check for fields('names')/indexes('indexes') existence in sorting and filtering conditions
@@ -8386,7 +9016,7 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -8400,7 +9030,7 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -8414,7 +9044,7 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -8428,7 +9058,7 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
 
 `application/json`
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -8442,7 +9072,7 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
 
 ### LoggerConfig
 
-```ts
+```typescript
 {
   // Logger level
   level: enum[none, error, warning, info, trace]
@@ -8453,7 +9083,7 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
 
 ### LoggerLevelConfig
 
-```ts
+```typescript
 {
   // Logger level
   level: enum[none, error, warning, info, trace]
@@ -8462,7 +9092,7 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
 
 ### SysInfo
 
-```ts
+```typescript
 {
   // Server version
   version?: string
@@ -8511,7 +9141,7 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
 
 ### ActivityStats
 
-```ts
+```typescript
 {
   // Total count of documents, matched specified filters
   total_items?: integer
@@ -8535,7 +9165,7 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
 
 ### ClientsStats
 
-```ts
+```typescript
 {
   // Count of connected clients
   total_items?: integer
@@ -8580,7 +9210,7 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
 
 ### ReplicationSyncStat
 
-```ts
+```typescript
 {
   // Syncs count
   count: integer
@@ -8593,7 +9223,7 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
 
 ### ReplicationError
 
-```ts
+```typescript
 {
   // A value of 0 means no error is recorded.
   code: integer
@@ -8604,7 +9234,7 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
 
 ### GlobalReplicationStats
 
-```ts
+```typescript
 {
   // Total replication stat items count
   total_items?: integer
@@ -8675,7 +9305,7 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
 
 ### Databases
 
-```ts
+```typescript
 {
   // Total count of databases
   total_items?: integer
@@ -8686,7 +9316,7 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
 
 ### Database
 
-```ts
+```typescript
 {
   // Name of database
   name?: string
@@ -8695,7 +9325,7 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
 
 ### Namespaces
 
-```ts
+```typescript
 {
   items: {
     // Name of namespace
@@ -8706,9 +9336,107 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
 }
 ```
 
+### Embedders
+
+```typescript
+{
+  // An embedder model. Only `name`, `state` and `error` are present when the record of the model in the registry could
+  // not be read.
+  // 
+  items: {
+    // Embedder name, in lower case
+    name: string
+    // `loaded` - the model is ready for inference; `error` - the model could not be loaded, and `error` tells why
+    // 
+    state: enum[loaded, error]
+    // The reason of the `error` state. Present only in this state
+    error?: string
+    // Name of the source model, `model.name` of the container metadata
+    model_name?: string
+    // Origin of the source model, `model.source` of the container metadata. Empty when the metadata has none
+    model_source?: string
+    // Number of the upload of this model. A replacement gets a larger number
+    generation?: integer
+    // MD5 of the container without its 64-byte prefix, 32 lower case hex digits
+    checksum?: string
+    // Dimension of the vectors that the model produces
+    dimension?: integer
+    // Pooling of the token vectors
+    pooling?: enum[mean, cls, last_token, none]
+    // Whether the vectors are normalized
+    normalize?: boolean
+    // The largest number of tokens of one text
+    max_length?: integer
+    // Prefix of query texts when the request does not set one
+    default_query_prefix?: string
+    // Prefix of document texts when the request does not set one
+    default_passage_prefix?: string
+    // Size of the uploaded container, in bytes
+    container_size?: integer
+    // Size of the model files on disk, in bytes
+    unpacked_size?: integer
+    // Bytes of the private memory arena of the inference session, as the module reports them. This is not the whole memory
+    // of the model. Absent when the model is not loaded or the module did not report the size for this request
+    // 
+    memory_usage_bytes?: integer
+    // Time of the upload, milliseconds since the Unix epoch
+    created_at?: integer
+  }[]
+  // Total count of embedder models
+  total_items?: integer
+}
+```
+
+### Embedder
+
+```typescript
+// An embedder model. Only `name`, `state` and `error` are present when the record of the model in the registry could
+// not be read.
+// 
+{
+  // Embedder name, in lower case
+  name: string
+  // `loaded` - the model is ready for inference; `error` - the model could not be loaded, and `error` tells why
+  // 
+  state: enum[loaded, error]
+  // The reason of the `error` state. Present only in this state
+  error?: string
+  // Name of the source model, `model.name` of the container metadata
+  model_name?: string
+  // Origin of the source model, `model.source` of the container metadata. Empty when the metadata has none
+  model_source?: string
+  // Number of the upload of this model. A replacement gets a larger number
+  generation?: integer
+  // MD5 of the container without its 64-byte prefix, 32 lower case hex digits
+  checksum?: string
+  // Dimension of the vectors that the model produces
+  dimension?: integer
+  // Pooling of the token vectors
+  pooling?: enum[mean, cls, last_token, none]
+  // Whether the vectors are normalized
+  normalize?: boolean
+  // The largest number of tokens of one text
+  max_length?: integer
+  // Prefix of query texts when the request does not set one
+  default_query_prefix?: string
+  // Prefix of document texts when the request does not set one
+  default_passage_prefix?: string
+  // Size of the uploaded container, in bytes
+  container_size?: integer
+  // Size of the model files on disk, in bytes
+  unpacked_size?: integer
+  // Bytes of the private memory arena of the inference session, as the module reports them. This is not the whole memory
+  // of the model. Absent when the model is not loaded or the module did not report the size for this request
+  // 
+  memory_usage_bytes?: integer
+  // Time of the upload, milliseconds since the Unix epoch
+  created_at?: integer
+}
+```
+
 ### Namespace
 
-```ts
+```typescript
 {
   // Name of namespace
   name?: string
@@ -8762,7 +9490,7 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
 
 ### Index
 
-```ts
+```typescript
 {
   // Name of index, can contains letters, digits and underscores
   name: string //default: id
@@ -8808,7 +9536,7 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
 
 ### JsonObjectDef
 
-```ts
+```typescript
 {
   required?: string[]
   properties: {
@@ -8836,7 +9564,7 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
 
 ### SchemaDef
 
-```ts
+```typescript
 {
   required?: string[]
   properties: {
@@ -8864,7 +9592,7 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
 
 ### UpdateField
 
-```ts
+```typescript
 {
   // field name
   name: string
@@ -8879,7 +9607,7 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
 
 ### Query
 
-```ts
+```typescript
 {
   // Namespace name
   namespace: string
@@ -8905,7 +9633,7 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
     }
     // Condition operator
     cond?: enum[EQ, GT, GE, LE, LT, SET, ALLSET, EMPTY, RANGE, LIKE, DWITHIN, KNN]
-    // Logic operator
+    // Logical operator for this filter. Defaults to AND. OR has higher precedence than AND, so A AND B OR C means A AND (B OR C). Use nested 'filters' arrays to group conditions explicitly.
     op?: enum[AND, OR, NOT]
     filters:FilterDef[]
     join_query: {
@@ -9050,7 +9778,7 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
 
 ### SubQuery
 
-```ts
+```typescript
 // Subquery object. It must contain either 'select_filters' for the single field, single aggregation or must be matched against 'is null'/'is not null conditions'
 {
   // Namespace name
@@ -9075,7 +9803,7 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
     }
     // Condition operator
     cond?: enum[EQ, GT, GE, LE, LT, SET, ALLSET, EMPTY, RANGE, LIKE, DWITHIN, KNN]
-    // Logic operator
+    // Logical operator for this filter. Defaults to AND. OR has higher precedence than AND, so A AND B OR C means A AND (B OR C). Use nested 'filters' arrays to group conditions explicitly.
     op?: enum[AND, OR, NOT]
     filters:FilterDef[]
     join_query: {
@@ -9161,7 +9889,7 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
 
 ### EqualPositionDef
 
-```ts
+```typescript
 // Array fields to be searched with equal array indexes
 {
   positions?: string[]
@@ -9170,7 +9898,7 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
 
 ### FilterDef
 
-```ts
+```typescript
 // If contains 'filters' then cannot contain 'cond', 'field' and 'value'. If not contains 'filters' then 'field' and 'cond' are required
 {
   // Expression on the left side of the condition. It may be a field, a computed expression or values. A computed expression may be compared with a field, values, another computed expression or a subquery. Values may be compared with a field, values, a computed expression or a subquery. If the filter contains 'subquery', the subquery is compared on the right side of the condition
@@ -9185,7 +9913,7 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
   }
   // Condition operator
   cond?: enum[EQ, GT, GE, LE, LT, SET, ALLSET, EMPTY, RANGE, LIKE, DWITHIN, KNN]
-  // Logic operator
+  // Logical operator for this filter. Defaults to AND. OR has higher precedence than AND, so A AND B OR C means A AND (B OR C). Use nested 'filters' arrays to group conditions explicitly.
   op?: enum[AND, OR, NOT]
   // If contains 'filters' then cannot contain 'cond', 'field' and 'value'. If not contains 'filters' then 'field' and 'cond' are required
   filters: {
@@ -9201,7 +9929,7 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
     }
     // Condition operator
     cond?: enum[EQ, GT, GE, LE, LT, SET, ALLSET, EMPTY, RANGE, LIKE, DWITHIN, KNN]
-    // Logic operator
+    // Logical operator for this filter. Defaults to AND. OR has higher precedence than AND, so A AND B OR C means A AND (B OR C). Use nested 'filters' arrays to group conditions explicitly.
     op?: enum[AND, OR, NOT]
     filters:FilterDef[]
     join_query: {
@@ -9297,7 +10025,7 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
 
 ### KnnSearchParamsDef
 
-```ts
+```typescript
 // Parameters for KNN search. Bruteforce and IVF require k and/or radius. HNSW streaming omits both and uses query limit/offset instead
 {
   // Maximum number of vector candidates from the index. Required for bruteforce and IVF. Optional for HNSW; omit together with radius for streaming KNN (see float_vector.md)
@@ -9313,7 +10041,7 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
 
 ### SortDef
 
-```ts
+```typescript
 // Specifies results sorting order
 {
   // Field or index name for sorting
@@ -9327,7 +10055,7 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
 
 ### JoinedDef
 
-```ts
+```typescript
 {
   // Namespace name
   namespace: string
@@ -9347,7 +10075,7 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
     }
     // Condition operator
     cond?: enum[EQ, GT, GE, LE, LT, SET, ALLSET, EMPTY, RANGE, LIKE, DWITHIN, KNN]
-    // Logic operator
+    // Logical operator for this filter. Defaults to AND. OR has higher precedence than AND, so A AND B OR C means A AND (B OR C). Use nested 'filters' arrays to group conditions explicitly.
     op?: enum[AND, OR, NOT]
     filters:FilterDef[]
     join_query: {
@@ -9437,7 +10165,7 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
 
 ### OnDef
 
-```ts
+```typescript
 {
   // Field from left namespace (main query namespace)
   left_field: string
@@ -9452,7 +10180,7 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
 
 ### AggregationsDef
 
-```ts
+```typescript
 {
   fields?: string[]
   // Aggregation function
@@ -9473,7 +10201,7 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
 
 ### SubQueryAggregationsDef
 
-```ts
+```typescript
 {
   fields?: string[]
   // Aggregation function
@@ -9483,7 +10211,7 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
 
 ### AggregationsSortDef
 
-```ts
+```typescript
 // Specifies facet aggregations results sorting order
 {
   // Field or index name for sorting
@@ -9495,7 +10223,7 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
 
 ### FtStopWordObject
 
-```ts
+```typescript
 {
   // Stop word
   word?: string
@@ -9506,7 +10234,7 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
 
 ### FloatVectorConfig
 
-```ts
+```typescript
 // Float Vector Index configuration
 {
   // Dimension of vectors in index
@@ -9623,7 +10351,7 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
 
 ### FulltextConfig
 
-```ts
+```typescript
 // Fulltext Index configuration
 {
   // Enable search of concatenated adjacent terms. e.g. terms 'di caprio' will match word 'dicaprio'
@@ -9712,10 +10440,10 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
   deleted_docs_optimization_threshold?: number //default: 0.2
   // Enable to execute others queries before the ft query
   enable_preselect_before_ft?: boolean
-  // Max number of highlighted areas for each field in each document (for snippet() and highlight()). '-1' means unlimited
-  max_areas_in_doc?: number
-  // Max total number of highlighted areas in ft result, when result still remains cacheable. '-1' means unlimited
-  max_total_areas_to_cache?: number
+  // Maximum number of areas per field per document for snippet() and highlight(). -1 means unlimited.
+  max_areas_in_doc?: integer //default: 5
+  // Maximum total number of areas in fulltext result, when result still remains cacheable. -1 means unlimited
+  max_total_areas_to_cache?: number //default: -1
   // Config for document ranking function
   bm25_config: {
     // Coefficient k1 in the formula for calculating bm25. Coefficient that sets the saturation threshold for the frequency of the term. The higher the coefficient, the higher the threshold and the lower the saturation rate.
@@ -9776,7 +10504,7 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
 
 ### FulltextFieldConfig
 
-```ts
+```typescript
 // Configuration for certain field if it differ from whole index configuration
 {
   // Field name
@@ -9798,7 +10526,7 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
 
 ### FulltextSynonym
 
-```ts
+```typescript
 // Fulltext synonym definition
 {
   tokens?: string[]
@@ -9808,7 +10536,7 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
 
 ### FulltextTermsBoost
 
-```ts
+```typescript
 // Fulltext terms boost definition
 {
   terms?: string[]
@@ -9819,7 +10547,7 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
 
 ### MetaInfo
 
-```ts
+```typescript
 // Meta info to be set
 {
   key: string
@@ -9829,7 +10557,7 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
 
 ### MetaListResponse
 
-```ts
+```typescript
 // List of meta info of the specified namespace
 {
   // Total count of meta info in the namespace
@@ -9844,7 +10572,7 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
 
 ### MetaByKeyResponse
 
-```ts
+```typescript
 // Meta info of the specified namespace
 {
   key: string
@@ -9854,7 +10582,7 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
 
 ### Items
 
-```ts
+```typescript
 {
   // Total count of documents, matched specified filters
   total_items?: integer
@@ -9865,7 +10593,7 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
 
 ### SuggestItems
 
-```ts
+```typescript
 {
   suggests?: string[]
   // Error message
@@ -9886,7 +10614,7 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
 
 ### QueryConversionResponse
 
-```ts
+```typescript
 {
   format?: enum[sql, pretty_sql, dsl]
   query?: Query | string
@@ -9895,7 +10623,7 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
 
 ### QueryItems
 
-```ts
+```typescript
 {
   items: {
   }[]
@@ -9935,7 +10663,7 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
 
 ### Indexes
 
-```ts
+```typescript
 {
   items: {
     // Name of index, can contains letters, digits and underscores
@@ -9985,22 +10713,13 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
 
 ### ExplainDef
 
-```ts
-{
-  "oneOf": [
-    {
-      "$ref": "SingleQueryExplainDef"
-    },
-    {
-      "$ref": "MergedQueryExplainDef"
-    }
-  ]
-}
+```typescript
+undefined?: SingleQueryExplainDef | MergedQueryExplainDef
 ```
 
 ### SingleQueryExplainDef
 
-```ts
+```typescript
 // Explanations of query execution
 {
   // Namespace name
@@ -10186,7 +10905,7 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
 
 ### MergedQueryExplainDef
 
-```ts
+```typescript
 {
   // Namespace name
   namespace?: string
@@ -10302,7 +11021,7 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
 
 ### AggregationResDef
 
-```ts
+```typescript
 {
   fields?: string[]
   // Aggregation function
@@ -10320,21 +11039,19 @@ type: enum[namespaces, replication, async_replication, profiling, embedders] //d
 
 ### DistincOneItemDef
 
-```ts
-{
-  "type": "string"
-}
+```typescript
+string
 ```
 
 ### DistinctMultiItemDef
 
-```ts
+```typescript
 string[]
 ```
 
 ### QueryColumnDef
 
-```ts
+```typescript
 // Query columns for table outputs
 {
   // Column name
@@ -10350,7 +11067,7 @@ string[]
 
 ### StatusResponse
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -10362,7 +11079,7 @@ string[]
 
 ### SqlStatusResponse
 
-```ts
+```typescript
 {
   success: boolean
   // Duplicates HTTP response code
@@ -10385,7 +11102,7 @@ string[]
 
 ### ItemsUpdateResponse
 
-```ts
+```typescript
 {
   // Count of updated items
   updated?: integer
@@ -10396,7 +11113,7 @@ string[]
 
 ### UpdateResponse
 
-```ts
+```typescript
 {
   // Count of updated items
   updated?: integer
@@ -10405,7 +11122,7 @@ string[]
 
 ### DatabaseMemStats
 
-```ts
+```typescript
 {
   // Total count of documents, matched specified filters
   total_items?: integer
@@ -10440,13 +11157,17 @@ string[]
       cache_size?: integer
       // Total memory size, occupation by index optimizer (in bytes)
       index_optimizer_memory?: integer
-      // Total memory size, occupied by the AsyncStorage (in bytes)
+      // Sum of storage.proxy_size and storage.async_batches_size in bytes
       inmemory_storage_size?: integer
     }
     // Summary of total async storage memory consumption
     storage: {
       // Total memory size, occupied by synchronous proxy map of the AsyncStorage (in bytes)
       proxy_size?: integer
+      // Estimated serialized size in bytes of queued batches, excluding the batch being written
+      async_batches_size?: integer
+      // Number of queued put and delete operations, excluding the batch being written
+      async_updates_count?: integer
     }
     // Join cache stats. Stores results of selects to right table by ON condition
     join_cache?: CacheMemStats
@@ -10478,6 +11199,8 @@ string[]
         role: enum[none, cluster_replica, simple_replica]
         // False on a RAFT member when an external async source owns this namespace. Such namespaces are read-only for clients, including on the secondary leader. Ownership is tracked separately for each namespace.
         is_primary: boolean
+        // Server ID of the external node replicating this namespace to the RAFT cluster. Omitted when the namespace is primary or the source is unknown.
+        source_server_id?: integer
       }
       // Checksum of all records in namespace
       checksum?: integer
@@ -10627,7 +11350,7 @@ string[]
 
 ### NamespaceMemStats
 
-```ts
+```typescript
 {
   // Name of namespace
   name?: string
@@ -10659,13 +11382,17 @@ string[]
     cache_size?: integer
     // Total memory size, occupation by index optimizer (in bytes)
     index_optimizer_memory?: integer
-    // Total memory size, occupied by the AsyncStorage (in bytes)
+    // Sum of storage.proxy_size and storage.async_batches_size in bytes
     inmemory_storage_size?: integer
   }
   // Summary of total async storage memory consumption
   storage: {
     // Total memory size, occupied by synchronous proxy map of the AsyncStorage (in bytes)
     proxy_size?: integer
+    // Estimated serialized size in bytes of queued batches, excluding the batch being written
+    async_batches_size?: integer
+    // Number of queued put and delete operations, excluding the batch being written
+    async_updates_count?: integer
   }
   // Join cache stats. Stores results of selects to right table by ON condition
   join_cache?: CacheMemStats
@@ -10697,6 +11424,8 @@ string[]
       role: enum[none, cluster_replica, simple_replica]
       // False on a RAFT member when an external async source owns this namespace. Such namespaces are read-only for clients, including on the secondary leader. Ownership is tracked separately for each namespace.
       is_primary: boolean
+      // Server ID of the external node replicating this namespace to the RAFT cluster. Omitted when the namespace is primary or the source is unknown.
+      source_server_id?: integer
     }
     // Checksum of all records in namespace
     checksum?: integer
@@ -10845,7 +11574,7 @@ string[]
 
 ### IndexMemStat
 
-```ts
+```typescript
 {
   // Name of index. There are special index with name `-tuple`. It's stores original document's json structure with non indexed fields
   name?: string
@@ -10942,7 +11671,7 @@ string[]
 
 ### TextIndexStats
 
-```ts
+```typescript
 {
   // Number of items represented in the fulltext index, counting identical texts separately
   indexed_items_count?: integer
@@ -10963,7 +11692,7 @@ string[]
 
 ### TextIndexMemoryStats
 
-```ts
+```typescript
 // Memory estimates in bytes. All fields except postings_capacity_size and packed_data_size add up to indexing_struct_size. Source strings and query cache are reported separately. Allocator overhead and old posting lists temporarily retained by concurrent readers are excluded
 {
   // UTF-16 word storage, including metadata and reserved capacity
@@ -11001,7 +11730,7 @@ string[]
 
 ### EmbedderStatus
 
-```ts
+```typescript
 {
   // Last request execution status
   last_request_result?: enum[OK, ERROR]
@@ -11016,7 +11745,7 @@ string[]
 
 ### EmbedderLastError
 
-```ts
+```typescript
 {
   // Error code. 0 - no error.
   code?: integer
@@ -11027,7 +11756,7 @@ string[]
 
 ### EmbeddersCacheMemStat
 
-```ts
+```typescript
 {
   // Tag of cache from configuration
   cache_tag?: string
@@ -11056,46 +11785,28 @@ string[]
 
 ### JoinCacheMemStats
 
-```ts
-{
-  "description": "Join cache stats. Stores results of selects to right table by ON condition",
-  "allOf": [
-    {
-      "$ref": "CacheMemStats"
-    }
-  ]
-}
+```typescript
+// Join cache stats. Stores results of selects to right table by ON condition
+undefined?: CacheMemStats
 ```
 
 ### QueryCacheMemStats
 
-```ts
-{
-  "description": "Query cache stats. Stores results of SELECT COUNT(*) by Where conditions",
-  "allOf": [
-    {
-      "$ref": "CacheMemStats"
-    }
-  ]
-}
+```typescript
+// Query cache stats. Stores results of SELECT COUNT(*) by Where conditions
+undefined?: CacheMemStats
 ```
 
 ### IndexCacheMemStats
 
-```ts
-{
-  "description": "Idset cache stats. Stores merged reverse index results of SELECT field IN(...) by IN(...) keys",
-  "allOf": [
-    {
-      "$ref": "CacheMemStats"
-    }
-  ]
-}
+```typescript
+// Idset cache stats. Stores merged reverse index results of SELECT field IN(...) by IN(...) keys
+undefined?: CacheMemStats
 ```
 
 ### CacheMemStats
 
-```ts
+```typescript
 {
   // Total memory consumption by this cache
   total_size?: integer
@@ -11110,7 +11821,7 @@ string[]
 
 ### ReplicationStats
 
-```ts
+```typescript
 // State of namespace replication
 {
   // Last Log Sequence Number (LSN) of applied namespace modification represented as single integer
@@ -11137,6 +11848,8 @@ string[]
     role: enum[none, cluster_replica, simple_replica]
     // False on a RAFT member when an external async source owns this namespace. Such namespaces are read-only for clients, including on the secondary leader. Ownership is tracked separately for each namespace.
     is_primary: boolean
+    // Server ID of the external node replicating this namespace to the RAFT cluster. Omitted when the namespace is primary or the source is unknown.
+    source_server_id?: integer
   }
   // Checksum of all records in namespace
   checksum?: integer
@@ -11157,7 +11870,7 @@ string[]
 
 ### DatabasePerfStats
 
-```ts
+```typescript
 {
   // Total count of documents, matched specified filters
   total_items?: integer
@@ -11198,6 +11911,29 @@ string[]
       min_copy_time_us?: integer
       // Minimum namespace copy time usec
       max_copy_time_us?: integer
+    }
+    // Performance of asynchronous storage flushes. A flush can write multiple batches.
+    flushes: {
+      // Number of flushes that wrote at least one batch
+      total_count?: integer
+      // Number of flushes in the last completed second
+      last_sec_count?: integer
+      // Average flush latency in microseconds
+      total_avg_latency_us?: integer
+      // Average flush latency in microseconds in the last completed second
+      last_sec_avg_latency_us?: integer
+      // Minimum flush latency in microseconds
+      min_latency_us?: integer
+      // Maximum flush latency in microseconds
+      max_latency_us?: integer
+      // Latency of the most recent flush in microseconds
+      last_flush_latency_us?: integer
+      // Total number of updates written to storage
+      total_flushed_updates_count?: integer
+      // Number of updates written in the last completed second
+      last_sec_flushed_updates_count?: integer
+      // Number of updates written by the most recent flush
+      last_flushed_updates_count?: integer
     }
     // Performance statistics for specific LRU-cache instance
     join_cache: {
@@ -11304,7 +12040,7 @@ string[]
 
 ### NamespacePerfStats
 
-```ts
+```typescript
 {
   // Name of namespace
   name?: string
@@ -11342,6 +12078,29 @@ string[]
     min_copy_time_us?: integer
     // Minimum namespace copy time usec
     max_copy_time_us?: integer
+  }
+  // Performance of asynchronous storage flushes. A flush can write multiple batches.
+  flushes: {
+    // Number of flushes that wrote at least one batch
+    total_count?: integer
+    // Number of flushes in the last completed second
+    last_sec_count?: integer
+    // Average flush latency in microseconds
+    total_avg_latency_us?: integer
+    // Average flush latency in microseconds in the last completed second
+    last_sec_avg_latency_us?: integer
+    // Minimum flush latency in microseconds
+    min_latency_us?: integer
+    // Maximum flush latency in microseconds
+    max_latency_us?: integer
+    // Latency of the most recent flush in microseconds
+    last_flush_latency_us?: integer
+    // Total number of updates written to storage
+    total_flushed_updates_count?: integer
+    // Number of updates written in the last completed second
+    last_sec_flushed_updates_count?: integer
+    // Number of updates written by the most recent flush
+    last_flushed_updates_count?: integer
   }
   // Performance statistics for specific LRU-cache instance
   join_cache: {
@@ -11445,9 +12204,37 @@ string[]
 }
 ```
 
+### FlushPerfStats
+
+```typescript
+// Performance of asynchronous storage flushes. A flush can write multiple batches.
+{
+  // Number of flushes that wrote at least one batch
+  total_count?: integer
+  // Number of flushes in the last completed second
+  last_sec_count?: integer
+  // Average flush latency in microseconds
+  total_avg_latency_us?: integer
+  // Average flush latency in microseconds in the last completed second
+  last_sec_avg_latency_us?: integer
+  // Minimum flush latency in microseconds
+  min_latency_us?: integer
+  // Maximum flush latency in microseconds
+  max_latency_us?: integer
+  // Latency of the most recent flush in microseconds
+  last_flush_latency_us?: integer
+  // Total number of updates written to storage
+  total_flushed_updates_count?: integer
+  // Number of updates written in the last completed second
+  last_sec_flushed_updates_count?: integer
+  // Number of updates written by the most recent flush
+  last_flushed_updates_count?: integer
+}
+```
+
 ### CommonPerfStats
 
-```ts
+```typescript
 {
   // Total count of queries to this object
   total_queries_count?: integer
@@ -11472,33 +12259,21 @@ string[]
 
 ### UpdatePerfStats
 
-```ts
-{
-  "description": "Performance statistics for update operations",
-  "allOf": [
-    {
-      "$ref": "CommonPerfStats"
-    }
-  ]
-}
+```typescript
+// Performance statistics for update operations
+undefined?: CommonPerfStats
 ```
 
 ### SelectPerfStats
 
-```ts
-{
-  "description": "Performance statistics for select operations",
-  "allOf": [
-    {
-      "$ref": "CommonPerfStats"
-    }
-  ]
-}
+```typescript
+// Performance statistics for select operations
+undefined?: CommonPerfStats
 ```
 
 ### TransactionsPerfStats
 
-```ts
+```typescript
 // Performance statistics for transactions
 {
   // Total transactions count for this namespace
@@ -11534,7 +12309,7 @@ string[]
 
 ### QueriesPerfStats
 
-```ts
+```typescript
 {
   // Total count of documents, matched specified filters
   total_items?: integer
@@ -11550,33 +12325,19 @@ string[]
 
 ### QueryPerfStats
 
-```ts
-{
-  "description": "Performance statistics per each query",
-  "allOf": [
-    {
-      "$ref": "CommonPerfStats"
-    },
-    {
-      "type": "object",
-      "properties": {
-        "query": {
-          "type": "string",
-          "description": "normalized SQL representation of query"
-        },
-        "longest_query": {
-          "type": "string",
-          "description": "not normalized SQL representation of longest query"
-        }
-      }
-    }
-  ]
-}
+```typescript
+// Performance statistics per each query
+undefined?: CommonPerfStats & {
+   // normalized SQL representation of query
+   query?: string
+   // not normalized SQL representation of longest query
+   longest_query?: string
+ }
 ```
 
 ### LRUCachePerfStats
 
-```ts
+```typescript
 // Performance statistics for specific LRU-cache instance
 {
   // Queries total count
@@ -11590,7 +12351,7 @@ string[]
 
 ### EmbedderCachePerfStat
 
-```ts
+```typescript
 // Performance statistics for specific Embedder LRU-cache instance
 {
   // Name. Identifier for linking settings
@@ -11606,7 +12367,7 @@ string[]
 
 ### EmbedderPerfStat
 
-```ts
+```typescript
 {
   // Total number of calls to a specific embedder
   total_queries_count?: integer
@@ -11672,7 +12433,7 @@ string[]
 
 ### SystemConfigItems
 
-```ts
+```typescript
 {
   items: {
     type: enum[profiling, namespaces, replication, async_replication, embedders, action] //default: profiling
@@ -11744,6 +12505,8 @@ string[]
       index_updates_counting_mode?: boolean
       // Enables synchronous storage flush inside write-calls, if async updates count is more than sync_storage_flush_limit. 0 - disables synchronous storage flush, in this case storage will be flushed in background thread only
       sync_storage_flush_limit?: integer //default: 20000
+      // Maximum estimated size of an async storage chunk in bytes. A larger operation gets its own chunk. Zero keeps only the 11000-operation limit. This setting takes effect on the next operation and does not trigger a synchronous flush or change buffer recycling.
+      storage_flush_chunk_size_bytes?: integer
       // Delay between last and namespace update background ANN-indexes storage cache creation. Storage cache is required for ANN-indexes for faster startup. 0 - disables background cache creation (cache will still be created on the database shutdown)
       ann_storage_cache_build_timeout_ms?: integer //default: 5000
       // Strict mode for queries. Adds additional check for fields('names')/indexes('indexes') existence in sorting and filtering conditions
@@ -11833,7 +12596,7 @@ string[]
 
 ### SystemConfigItem
 
-```ts
+```typescript
 {
   type: enum[profiling, namespaces, replication, async_replication, embedders, action] //default: profiling
   profiling: {
@@ -11904,6 +12667,8 @@ string[]
     index_updates_counting_mode?: boolean
     // Enables synchronous storage flush inside write-calls, if async updates count is more than sync_storage_flush_limit. 0 - disables synchronous storage flush, in this case storage will be flushed in background thread only
     sync_storage_flush_limit?: integer //default: 20000
+    // Maximum estimated size of an async storage chunk in bytes. A larger operation gets its own chunk. Zero keeps only the 11000-operation limit. This setting takes effect on the next operation and does not trigger a synchronous flush or change buffer recycling.
+    storage_flush_chunk_size_bytes?: integer
     // Delay between last and namespace update background ANN-indexes storage cache creation. Storage cache is required for ANN-indexes for faster startup. 0 - disables background cache creation (cache will still be created on the database shutdown)
     ann_storage_cache_build_timeout_ms?: integer //default: 5000
     // Strict mode for queries. Adds additional check for fields('names')/indexes('indexes') existence in sorting and filtering conditions
@@ -11992,7 +12757,7 @@ string[]
 
 ### ProfilingConfig
 
-```ts
+```typescript
 {
   // Enables tracking activity statistics
   activitystats?: boolean
@@ -12030,7 +12795,7 @@ string[]
 
 ### LongQueriesLogging
 
-```ts
+```typescript
 // Parameters for logging long queries and transactions
 {
   select: {
@@ -12056,7 +12821,7 @@ string[]
 
 ### SelectLogging
 
-```ts
+```typescript
 {
   // Threshold value for logging SELECT queries, if -1 logging is disabled
   threshold_us?: integer
@@ -12067,7 +12832,7 @@ string[]
 
 ### UpdateDeleteLogging
 
-```ts
+```typescript
 {
   // Threshold value for logging UPDATE and DELETE queries, if -1 logging is disabled
   threshold_us?: integer
@@ -12078,7 +12843,7 @@ string[]
 
 ### TransactionLogging
 
-```ts
+```typescript
 {
   // Threshold value for total transaction commit time, if -1 logging is disabled
   threshold_us?: integer
@@ -12089,7 +12854,7 @@ string[]
 
 ### NamespacesConfig
 
-```ts
+```typescript
 {
   // Name of namespace, or `*` for setting to all namespaces
   namespace?: string
@@ -12125,6 +12890,8 @@ string[]
   index_updates_counting_mode?: boolean
   // Enables synchronous storage flush inside write-calls, if async updates count is more than sync_storage_flush_limit. 0 - disables synchronous storage flush, in this case storage will be flushed in background thread only
   sync_storage_flush_limit?: integer //default: 20000
+  // Maximum estimated size of an async storage chunk in bytes. A larger operation gets its own chunk. Zero keeps only the 11000-operation limit. This setting takes effect on the next operation and does not trigger a synchronous flush or change buffer recycling.
+  storage_flush_chunk_size_bytes?: integer
   // Delay between last and namespace update background ANN-indexes storage cache creation. Storage cache is required for ANN-indexes for faster startup. 0 - disables background cache creation (cache will still be created on the database shutdown)
   ann_storage_cache_build_timeout_ms?: integer //default: 5000
   // Strict mode for queries. Adds additional check for fields('names')/indexes('indexes') existence in sorting and filtering conditions
@@ -12152,7 +12919,7 @@ string[]
 
 ### ReplicationConfig
 
-```ts
+```typescript
 {
   // Node ID used in replication. Prefer a distinct ID for every node in the replication setup. IDs must be unique within each RAFT cluster.
   server_id?: integer
@@ -12167,7 +12934,7 @@ string[]
 
 ### AsyncReplicationConfig
 
-```ts
+```typescript
 // Outgoing async replication settings. In a multi-node RAFT cluster the elected leader distributes all settings except the local `role`.
 {
   // Local role for asynchronous replication. When the replicator starts, `leader` clears the replica role of local namespaces outside the RAFT configuration. With `follower` or `none`, local namespaces keep their roles. A standalone node or the elected RAFT leader can send updates with any of these settings. To stop outgoing replication, set `nodes` to `[]`.
@@ -12212,7 +12979,7 @@ string[]
 
 ### EmbeddersConfig
 
-```ts
+```typescript
 {
   // Name. Identifier for linking settings. Special value '*' is supported (applies to all)
   cache_tag?: string
@@ -12225,66 +12992,14 @@ string[]
 
 ### ActionCommand
 
-```ts
-{
-  "description": "To run a command, upsert a `#config` item with `type` set to `action`. Put the command name and its parameters in the `action` object.",
-  "oneOf": [
-    {
-      "$ref": "RestartReplicationAction"
-    },
-    {
-      "$ref": "ResetReplicationRoleAction"
-    },
-    {
-      "$ref": "SynchronizeReplicationRolesAction"
-    },
-    {
-      "$ref": "ApplyAsyncReplicationConfigAction"
-    },
-    {
-      "$ref": "SetLeaderNodeAction"
-    },
-    {
-      "$ref": "SetLogLevelAction"
-    },
-    {
-      "$ref": "ApplyShardingConfigAction"
-    },
-    {
-      "$ref": "DropAnnStorageCacheAction"
-    },
-    {
-      "$ref": "RebuildIvfIndexAction"
-    },
-    {
-      "$ref": "CreateEmbeddingsAction"
-    },
-    {
-      "$ref": "ClearEmbeddersCacheAction"
-    }
-  ],
-  "discriminator": {
-    "propertyName": "command",
-    "mapping": {
-      "restart_replication": "RestartReplicationAction",
-      "reset_replication_role": "ResetReplicationRoleAction",
-      "synchronize_replication_roles": "SynchronizeReplicationRolesAction",
-      "apply_async_replication_config": "ApplyAsyncReplicationConfigAction",
-      "set_leader_node": "SetLeaderNodeAction",
-      "set_log_level": "SetLogLevelAction",
-      "apply_sharding_config": "ApplyShardingConfigAction",
-      "drop_ann_storage_cache": "DropAnnStorageCacheAction",
-      "rebuild_ivf_index": "RebuildIvfIndexAction",
-      "create_embeddings": "CreateEmbeddingsAction",
-      "clear_embedders_cache": "ClearEmbeddersCacheAction"
-    }
-  }
-}
+```typescript
+// To run a command, upsert a `#config` item with `type` set to `action`. Put the command name and its parameters in the `action` object.
+undefined?: RestartReplicationAction | ResetReplicationRoleAction | SynchronizeReplicationRolesAction | ApplyAsyncReplicationConfigAction | SetLeaderNodeAction | SetLogLevelAction | ApplyShardingConfigAction | DropAnnStorageCacheAction | RebuildIvfIndexAction | CreateEmbeddingsAction | ClearEmbeddersCacheAction
 ```
 
 ### RestartReplicationAction
 
-```ts
+```typescript
 // Restarts outgoing asynchronous replication on this node using its current settings.
 {
   command: enum[restart_replication]
@@ -12293,7 +13008,7 @@ string[]
 
 ### ResetReplicationRoleAction
 
-```ts
+```typescript
 // Clears the follower role of asynchronously replicated namespaces so clients can write to them again.
 {
   command: enum[reset_replication_role]
@@ -12304,7 +13019,7 @@ string[]
 
 ### SynchronizeReplicationRolesAction
 
-```ts
+```typescript
 // Run this command on the async replication leader. It clears the `simple_replica` role on a configured follower when the namespace still belongs to this leader but is outside that follower's replication list. To release namespaces replicated into a secondary RAFT cluster, run `reset_replication_role` on its leader.
 {
   command: enum[synchronize_replication_roles]
@@ -12313,7 +13028,7 @@ string[]
 
 ### ApplyAsyncReplicationConfigAction
 
-```ts
+```typescript
 // Replaces the shared async replication settings. Omitted settings revert to their defaults. Each node keeps its own `role`. A standalone node applies the change locally. In a RAFT cluster, followers forward the request to the leader. The request succeeds when a majority of members, including the member you contacted, have applied the change. Offline members receive the settings when they reconnect.
 {
   command: enum[apply_async_replication_config]
@@ -12362,7 +13077,7 @@ string[]
 
 ### SetLeaderNodeAction
 
-```ts
+```typescript
 // Requests that the specified cluster member become the next RAFT leader.
 {
   command: enum[set_leader_node]
@@ -12373,7 +13088,7 @@ string[]
 
 ### SetLogLevelAction
 
-```ts
+```typescript
 // Changes the replication log level on this node at runtime.
 {
   command: enum[set_log_level]
@@ -12386,7 +13101,7 @@ string[]
 
 ### ApplyShardingConfigAction
 
-```ts
+```typescript
 // Applies the sharding configuration across the shards by default. To disable sharding on this node only, set `locally` to `true` and omit `config`.
 {
   command: enum[apply_sharding_config]
@@ -12436,7 +13151,7 @@ string[]
 
 ### DropAnnStorageCacheAction
 
-```ts
+```typescript
 // Removes the on-disk cache used to load approximate nearest neighbor indexes at startup.
 {
   command: enum[drop_ann_storage_cache]
@@ -12449,7 +13164,7 @@ string[]
 
 ### RebuildIvfIndexAction
 
-```ts
+```typescript
 // Retrains the centroids of the selected IVF vector indexes using their current vectors.
 {
   command: enum[rebuild_ivf_index]
@@ -12464,11 +13179,11 @@ string[]
 
 ### CreateEmbeddingsAction
 
-```ts
+```typescript
 // Creates or updates embeddings in existing documents on this node. Each field's upsert embedder and embedding strategy determine which vectors are updated.
 {
   command: enum[create_embeddings]
-  // Omit this field or use `*` to include all namespaces with an upsert embedder.
+  // Omit this field or use `*` to include all namespaces with an upsert embedder. On a RAFT follower, both forms skip cluster namespaces and log a warning for each one.
   namespace?: string //default: *
   // Maximum number of documents to update per transaction. Omit it or pass 0 to use 100.
   batch_size?: integer //default: 100
@@ -12477,7 +13192,7 @@ string[]
 
 ### ClearEmbeddersCacheAction
 
-```ts
+```typescript
 // Clears cached embeddings for the specified cache tag.
 {
   command: enum[clear_embedders_cache]
@@ -12488,7 +13203,7 @@ string[]
 
 ### ShardingConfig
 
-```ts
+```typescript
 // Defines the shards and how documents are routed between them.
 {
   version: enum[1]
@@ -12530,7 +13245,7 @@ string[]
 
 ### ShardingNamespaceConfig
 
-```ts
+```typescript
 // Routes a namespace's documents by the value of its sharding index.
 {
   namespace: string
@@ -12550,26 +13265,14 @@ string[]
 
 ### ShardingKeyValue
 
-```ts
-{
-  "description": "A single sharding key value used on its own or as the endpoint of an inclusive range.",
-  "oneOf": [
-    {
-      "type": "string"
-    },
-    {
-      "type": "number"
-    },
-    {
-      "type": "boolean"
-    }
-  ]
-}
+```typescript
+// A single sharding key value used on its own or as the endpoint of an inclusive range.
+undefined?: string | number | boolean
 ```
 
 ### BeginTransactionResponse
 
-```ts
+```typescript
 {
   // Unique transaction id
   tx_id?: string
@@ -12578,7 +13281,7 @@ string[]
 
 ### UserRoleResponse
 
-```ts
+```typescript
 {
   // User role
   user_role?: enum[owner, db_admin, data_write, data_read, none, unauthorized]
@@ -12589,7 +13292,7 @@ string[]
 
 - application/json
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -12603,7 +13306,7 @@ string[]
 
 - application/json
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -12617,7 +13320,7 @@ string[]
 
 - application/json
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -12631,7 +13334,7 @@ string[]
 
 - application/json
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -12645,7 +13348,7 @@ string[]
 
 - application/json
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code
@@ -12659,7 +13362,7 @@ string[]
 
 - application/json
 
-```ts
+```typescript
 {
   success?: boolean
   // Duplicates HTTP response code

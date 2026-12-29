@@ -63,7 +63,7 @@ else()
   option(LINK_RESOURCES "Link web resources as binary data" ON)
 endif()
 
-set (REINDEXER_VERSION_DEFAULT "5.19.0")
+set (REINDEXER_VERSION_DEFAULT "5.20.0")
 
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE "RelWithDebInfo")
@@ -127,12 +127,11 @@ else()
   set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wall -Wextra -Wfloat-equal -Werror -Wswitch-enum")
   set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -std=c++20 -Wall -Wextra -Wfloat-equal -Werror -Wswitch-enum -Wold-style-cast -fexceptions")
   if(CLANG)
-    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wthread-safety -Wthread-safety-beta")
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wthread-safety -Wthread-safety-beta")
     if(CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL "21.0.0")
-      set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wthread-safety-pointer")
-      set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wthread-safety-pointer")
+      set(THREAD_SAFETY_FLAGS "-Wthread-safety -Wthread-safety-beta -Wthread-safety-pointer")
     endif()
+    string(APPEND CMAKE_C_FLAGS " ${THREAD_SAFETY_FLAGS}")
+    string(APPEND CMAKE_CXX_FLAGS " ${THREAD_SAFETY_FLAGS}")
   endif()
   if(${COMPILER_TARGET_ARCH} STREQUAL "e2k")
     set(CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG} -gline -fverbose-asm")
@@ -419,7 +418,8 @@ list(APPEND REINDEXER_LIBRARIES reindexer)
 add_library(${TARGET}_obj OBJECT ${SRCS})
 
 add_definitions(-DREINDEX_CORE_BUILD=1)
-add_definitions(-DFMT_HEADER_ONLY=1)
+# Keep the bundled fmt symbols separate from an application's own fmt library.
+add_compile_definitions("FMT_BEGIN_NAMESPACE=namespace fmt { inline namespace rx_v12 {" "FMT_END_NAMESPACE=} }")
 add_definitions(-DSPDLOG_FMT_EXTERNAL=1)
 add_definitions(-DFMT_USE_FULL_CACHE_DRAGONBOX=1)
 add_definitions(-DBS_THREAD_POOL_NATIVE_EXTENSIONS)
@@ -474,6 +474,11 @@ else()
   else()
     message(STATUS "Snappy not found. Will download it")
   endif()
+  set(SNAPPY_PLATFORM_CMAKE_ARGS)
+  if(WIN32)
+    # MSVC can compile _bzhi_u32 even when the target CPU does not support BMI2.
+    list(APPEND SNAPPY_PLATFORM_CMAKE_ARGS -DSNAPPY_HAVE_BMI2:BOOL=OFF)
+  endif()
   ExternalProject_Add(
     snappy_lib
     GIT_REPOSITORY "https://github.com/google/snappy.git"
@@ -481,6 +486,7 @@ else()
     CMAKE_ARGS -DSNAPPY_BUILD_TESTS=OFF -DSNAPPY_BUILD_BENCHMARKS=OFF -DCMAKE_INSTALL_PREFIX=${CMAKE_CURRENT_BINARY_DIR}
     -DCMAKE_INSTALL_LIBDIR=${CMAKE_CURRENT_BINARY_DIR}
     -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+    ${SNAPPY_PLATFORM_CMAKE_ARGS}
     )
   include_directories(${CMAKE_CURRENT_BINARY_DIR}/include)
   link_directories(${CMAKE_CURRENT_BINARY_DIR})
@@ -589,9 +595,11 @@ if(NOT LevelDB_LIBRARY OR NOT LevelDB_INCLUDE_DIR OR RX_EMBED_LEVELDB)
   endif()
   ExternalProject_Add(
     leveldb_lib
-    GIT_REPOSITORY "https://github.com/restream/leveldb.git"
-    GIT_TAG "master"
+    GIT_REPOSITORY "https://github.com/google/leveldb.git"
+    GIT_TAG "1.23"
+    GIT_SUBMODULES ""
     CMAKE_ARGS -DLEVELDB_BUILD_TESTS=OFF -DLEVELDB_BUILD_BENCHMARKS=OFF
+    -DCMAKE_BUILD_TYPE:STRING=${CMAKE_BUILD_TYPE}
     -DCMAKE_INSTALL_PREFIX=${CMAKE_CURRENT_BINARY_DIR}
     "-DCMAKE_CXX_FLAGS=-I${CMAKE_CURRENT_BINARY_DIR}/include"
     -DCMAKE_EXE_LINKER_FLAGS=-L${CMAKE_CURRENT_BINARY_DIR}
@@ -689,6 +697,9 @@ endif()
 if(ENABLE_LIBUNWIND)
   find_library(LIBUNWIND unwind)
   if(LIBUNWIND)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND "gcc_s" IN_LIST CMAKE_CXX_IMPLICIT_LINK_LIBRARIES)
+      list(APPEND REINDEXER_LIBRARIES gcc_s)
+    endif()
     list(APPEND REINDEXER_LIBRARIES ${LIBUNWIND} )
     find_path(LIBUNWIND_INCLUDE_PATH libunwind.h)
     if(LIBUNWIND_INCLUDE_PATH)

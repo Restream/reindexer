@@ -52,11 +52,13 @@ void manual_connection::close_conn(int err) {
 	}
 	buffered_data_.clear();
 	shrink_read_buf_if_needed();
+	const auto conn_id = conn_id_;
 	if (hadRData) {
 		on_async_op_done(r_data_, err);
 	}
 
-	if (hadWData) {
+	// The read callback may reconnect synchronously and start a new write.
+	if (hadWData && conn_id == conn_id_) {
 		on_async_op_done(w_data_, err);
 	}
 	if (stats_) {

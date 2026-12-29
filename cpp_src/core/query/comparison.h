@@ -1,6 +1,5 @@
 #pragma once
 
-#include <cstdint>
 #include <optional>
 #include <string>
 #include <variant>
@@ -20,7 +19,6 @@ struct [[nodiscard]] Field {
 };
 struct [[nodiscard]] Literal {
 	Variant value;
-	std::optional<expressions::ArithmeticExpression> expression{};
 };
 struct [[nodiscard]] Values {
 	VariantArray values;
@@ -55,14 +53,15 @@ struct [[nodiscard]] SubQuery {
 ///   non-invertible condition keeps them on the left: QueryArithmeticEntry next
 ///   to a Field, Function or Expression, SubQueryEntry next to a SubQuery. RANGE
 ///   keeps them on the left only next to a SubQuery and is an error otherwise.
-///   ALLSET next to a flat_array_len() Function is an error too. The entries
-///   reject the conditions they do not support.
-/// - Two value operands produce QueryArithmeticEntry. A Literal in such a pair
-///   must be numeric: `5 = (1, 5)` is valid, `'a' = 5` and `5 = 'a'` are errors.
-/// - A supported function produces QueryFunctionEntry or SubQueryFunctionEntry
-///   when its side and the other operand allow it. Otherwise it is compared as
-///   an arithmetic expression. An unsupported function is always rejected: by
-///   the side check on a function-entry path, otherwise by the expression parser.
+///   The entries reject the conditions they do not support.
+/// - Two value operands produce QueryArithmeticEntry: `5 = (1, 5)`, `'a' = 'b'`.
+/// - flat_array_len() is always compared as an Expression: Classify() keeps it
+///   arithmetic, and a flat_array_len() Function from the API or a binary query
+///   becomes an Expression.
+/// - now() produces QueryFunctionEntry or SubQueryFunctionEntry when its side and
+///   the other operand allow it. Otherwise it is compared as an arithmetic
+///   expression. An unsupported function is always rejected: by the side check
+///   on a function-entry path, otherwise by the expression parser.
 /// - An Expression that remains arithmetic produces QueryArithmeticEntry or
 ///   SubQueryArithmeticEntry.
 /// - One SubQuery produces the corresponding SubQuery*Entry when the condition
@@ -75,14 +74,7 @@ Operand Classify(expressions::ArithmeticExpression&&);
 
 class [[nodiscard]] OperandError : public Error {
 public:
-	enum class [[nodiscard]] Site : uint8_t { Left, Condition, Right };
-
-	OperandError(Site site, Error&& err) noexcept : Error(std::move(err)), site_{site} {}
-
-	Site GetSite() const noexcept { return site_; }
-
-private:
-	Site site_;
+	explicit OperandError(Error&& err) noexcept : Error(std::move(err)) {}
 };
 
 }  // namespace comparison

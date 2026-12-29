@@ -1,5 +1,6 @@
 #pragma once
 
+#include <gtest/gtest.h>
 #include "core/ft/config/ftconfig.h"
 #include "core/queryresults/queryresults.h"
 #include "reindexertestapi.h"

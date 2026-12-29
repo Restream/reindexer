@@ -3,7 +3,7 @@
 #include "core/item.h"
 #include "core/itemimpl.h"
 #include "core/payload/payloadtype.h"
-#include "core/query/query_impl.h"
+#include "core/query/query.h"
 #include "transaction.h"
 
 namespace reindexer {
@@ -34,7 +34,8 @@ public:
 	enum class [[nodiscard]] Type : uint8_t { Nop, ModifyItem, Query, PutMeta, SetTM };
 
 	TransactionStep(Item&& item, ItemModifyMode modifyMode, lsn_t lsn)
-		: data_(TransactionItemStep{modifyMode, item.IsTagsUpdated(), std::move(*item.impl_)}), type_(Type::ModifyItem), lsn_(lsn) {
+		: data_(TransactionItemStep{modifyMode, item.IsTagsUpdated(), std::move(item.getImpl())}), type_(Type::ModifyItem), lsn_(lsn) {
+		item.resetEditor();
 		delete item.impl_;
 		item.impl_ = nullptr;
 	}
@@ -79,14 +80,14 @@ public:
 	}
 	void Insert(Item&& item, lsn_t lsn) {
 		for (auto& idx : expectedFVInsertionsCount_) {
-			idx.AddCount(item.impl_->GetPayload().GetFieldLen(idx.IndexNo()));
+			idx.AddCount(item.getImpl().GetPayload().GetFieldLen(idx.IndexNo()));
 		}
 		steps.emplace_back(std::move(item), ModeInsert, lsn);
 	}
 	void Update(Item&& item, lsn_t lsn) { steps.emplace_back(std::move(item), ModeUpdate, lsn); }
 	void Upsert(Item&& item, lsn_t lsn) {
 		for (auto& idx : expectedFVInsertionsCount_) {
-			idx.AddCount(item.impl_->GetPayload().GetFieldLen(idx.IndexNo()));
+			idx.AddCount(item.getImpl().GetPayload().GetFieldLen(idx.IndexNo()));
 		}
 		steps.emplace_back(std::move(item), ModeUpsert, lsn);
 	}

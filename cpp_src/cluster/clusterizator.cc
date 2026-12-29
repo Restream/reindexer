@@ -2,6 +2,7 @@
 #include <algorithm>
 #include "cluster/logger.h"
 #include "cluster/replication/ns_sync_scheduler.h"
+#include "cluster/replication/rolesyncstatus.h"
 #include "core/reindexer_impl/reindexerimpl.h"
 
 namespace reindexer {

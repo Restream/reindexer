@@ -354,6 +354,6 @@ protected:
 	const std::string kStoragePath = reindexer::fs::JoinPath(reindexer::fs::GetTempDir(), "reindex_grpc_test");
 };
 
-#endif
-
 }  // namespace reindexer_tests
+
+#endif	// WITH_GRPC

@@ -30,18 +30,15 @@ public:
 		ConstPayload pl(plt_, doc);
 
 		uint32_t fieldPos = 0;
-		size_t tagsPathIdx = 0;
 
 		h_vector<std::pair<std::string_view, uint32_t>, 8> ret;
 
-		for (auto field : fields_) {
+		for (const auto field : fields_) {
 			krefs.clear<false>();
-			bool fieldFromCjson = (field == IndexValueType::SetByJsonPath);
-			if (fieldFromCjson) {
-				assertrx(tagsPathIdx < fields_.getTagsPathsLength());
-				pl.GetByJsonPath(fields_.getTagsPath(tagsPathIdx++), krefs, type_);
+			if (const auto* index = field.TryIndex()) {
+				pl.Get(*index, krefs);
 			} else {
-				pl.Get(field, krefs);
+				pl.GetByJsonPath(field.GetPath(), krefs, type_);
 			}
 			for (const Variant& kref : krefs) {
 				if (!kref.Type().Is<KeyValueType::String>()) {

@@ -1,5 +1,7 @@
 #include "servercontrol.h"
+#include <gtest/gtest.h>
 #include <fstream>
+#include "auth_tools.h"
 #include "core/cjson/jsonbuilder.h"
 #include "core/dbconfig.h"
 #include "core/formatters/lsn_fmt.h"
@@ -324,7 +326,13 @@ void ServerControl::Interface::WriteUsersYAMLFile(const std::string& usersYml) {
 void ServerControl::Interface::SetWALSize(int64_t size, std::string_view nsName) { setNamespaceConfigItem(nsName, "wal_size", size); }
 
 void ServerControl::Interface::SetTxAlwaysCopySize(int64_t size, std::string_view nsName) {
-	setNamespaceConfigItem(nsName, "tx_size_to_always_copy", size);
+	ASSERT_NO_FATAL_FAILURE(setNamespaceConfigItem(nsName, "tx_size_to_always_copy", size));
+	const auto config = Query(kConfigNamespace)
+							.Where("type", CondEq, "namespaces")
+							.Where("namespaces.namespace", CondEq, nsName)
+							.Where("namespaces.tx_size_to_always_copy", CondEq, size)
+							.EqualPositions("namespaces.namespace", "namespaces.tx_size_to_always_copy");
+	ASSERT_EQ(api.Select(config).Count(), 1) << nsName << ": tx_size_to_always_copy = " << size;
 }
 
 void ServerControl::Interface::SetOptmizationSortWorkers(size_t cnt, std::string_view nsName) {

@@ -5,6 +5,7 @@
 #include "core/rdxcontext.h"
 #include "tools/errors.h"
 #include "tools/logger.h"
+#include "tools/scope_guard.h"
 
 namespace reindexer {
 namespace {
@@ -112,6 +113,7 @@ Variant IndexOrdered<T>::Upsert(const Variant& key, IdType id, bool& clearCache)
 		} else {
 			this->delMemStat(keyIt);
 		}
+		const auto memStatGuard = MakeScopeGuard([this, &keyIt]() noexcept { this->addMemStat(keyIt); });
 
 		if (keyIt->second.Unsorted().Add(id, this->sortedIdxCount_)) {
 			this->isBuilt_ = false;
@@ -119,7 +121,6 @@ Variant IndexOrdered<T>::Upsert(const Variant& key, IdType id, bool& clearCache)
 			clearCache = true;
 		}
 		this->tracker_.markUpdated(this->idx_map, keyIt);
-		this->addMemStat(keyIt);
 
 		if constexpr (std::is_same_v<StoreIndexKeyType<T>, key_string>) {
 			return (IndexStore<StoreIndexKeyType<T>>::shouldHoldOriginalValueInStrMap() && refKey != keyIt->first)

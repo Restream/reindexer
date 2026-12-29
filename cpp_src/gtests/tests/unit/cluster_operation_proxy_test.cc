@@ -1,4 +1,5 @@
 #include "cluster_operation_proxy.h"
+#include "auth_tools.h"
 #include "client/cororeindexer.h"
 #include "client/queryresults.h"
 #include "cluster/consts.h"
@@ -8,6 +9,7 @@
 #include "gtests/tests/gtest_cout.h"
 #include "gtests/tools.h"
 #include "vendor/gason/gason.h"
+
 // NOLINTBEGIN(rx-perf-lambda-to-std-function-allocation)
 
 namespace reindexer_tests {
@@ -1308,8 +1310,9 @@ TEST_F(ClusterOperationProxyApi, ChangeLeaderAndWrite) {
 					} else {
 						ASSERT_TRUE(err.ok()) << err.what();
 					}
-					cluster.FillItem(api, item, counter++, Cluster::DataParam{.emptyVector = true});
-					ItemTracker::ItemInfo info(counter, txNum, tx.GetTransactionId(), nodeId, txStart, threadName);
+					const int id = counter++;
+					cluster.FillItem(api, item, id, Cluster::DataParam{.emptyVector = true});
+					ItemTracker::ItemInfo info(id, txNum, tx.GetTransactionId(), nodeId, txStart, threadName);
 					items.emplace_back(item.GetJSON(), info);
 					err = tx.Upsert(std::move(item));
 					if (err.code() == errTxInvalidLeader || err.code() == errWrongReplicationData || err.code() == errAlreadyProxied) {
@@ -1367,12 +1370,11 @@ TEST_F(ClusterOperationProxyApi, ChangeLeaderAndWrite) {
 			t.join();
 		}
 		cluster.WaitSync(kNsName);
-		{
-			leaderId = cluster.AwaitLeader(kMaxElectionsTime);
-			auto leaderClient = cluster.GetNode(leaderId)->api.reindexer;
-			client::QueryResults qr;
-			auto err = leaderClient->ExecSQL("select *, vectors() from ns1 order by id", qr);
-			ASSERT_TRUE(err.ok()) << err.what();
+		leaderId = cluster.AwaitLeader(kMaxElectionsTime);
+		ASSERT_NE(leaderId, -1);
+		for (size_t node = 0; node < kClusterSize; ++node) {
+			SCOPED_TRACE(node);
+			auto qr = cluster.GetNode(node)->api.ExecSQL("select *, vectors() from ns1 order by id");
 			itemTracker.Validate(qr);
 		}
 	}));

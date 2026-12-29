@@ -74,6 +74,9 @@ public:
 	}
 	Error SetTagsMatcher(std::string_view nsName, TagsMatcher&& tm, const RdxContext& ctx);
 	Error DumpIndex(std::ostream& os, std::string_view nsName, std::string_view index, const RdxContext& ctx);
+	embedding::PutSession BeginPutEmbedder(std::string_view name, uint64_t contentLength, const RdxContext& ctx) noexcept;
+	Error DeleteEmbedder(std::string_view name, const RdxContext& ctx) noexcept;
+	Error GetEmbedders(std::vector<embedding::ModelStatus>& models) noexcept;
 	void ShutdownCluster();
 
 	intrusive_ptr<const intrusive_atomic_rc_wrapper<cluster::ShardingConfig>> GetShardingConfig() const noexcept {

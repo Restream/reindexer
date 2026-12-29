@@ -835,7 +835,7 @@ The 'strict' strategy does not make sense at this stage. If documents contain em
 it makes sense to use the 'empty_only' strategy. If you need to replace all values in a field with configured auto-embed,
 then you should use the 'always' strategy. The strategy is an embedder setting and can be set individually ("config": {
 "embedding": { "upsert_embedder": { "embedding_strategy": ...). This action is only applied locally.
-- `namespace` - the target namespace (`*` - applies the command to all namespaces);
+- `namespace` - the target namespace. Omit this field or use `*` to include all namespaces with an upsert embedder. On a RAFT follower, both forms skip cluster namespaces and log a warning for each one.
 - `batch_size` - number, how many documents to update in the namespace at a time (batch size in transaction). Optional parameter.
 
 ### Removing disk cache for embedders

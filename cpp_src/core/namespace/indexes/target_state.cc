@@ -1,8 +1,10 @@
 #include "target_state.h"
 
+#include "core/cjson/sparse_index_data.h"
 #include "core/enums.h"
 #include "core/index/index.h"
 #include "core/payload/payloadfieldtype.h"
+#include "index_names.h"
 
 namespace reindexer::ns_indexes {
 
@@ -90,16 +92,13 @@ void TargetState::renumberFieldsRefs(int erasedPos) {
 		}
 		const auto& cur = FieldsAt(i);
 		FieldsSet renumbered;
-		int jsonPathIdx = 0;
 		bool changed = false;
-		for (int field : cur) {
-			if (field == IndexValueType::SetByJsonPath) {
-				renumbered.push_back(cur.getJsonPath(jsonPathIdx));
-				renumbered.push_back(cur.getTagsPath(jsonPathIdx));
-				++jsonPathIdx;
+		for (const auto field : cur) {
+			if (const auto* index = field.TryIndex()) {
+				renumbered.PushBack(*index < erasedPos ? *index : *index - 1);
+				changed = changed || *index >= erasedPos;
 			} else {
-				renumbered.push_back(field < erasedPos ? field : field - 1);
-				changed = changed || field >= erasedPos;
+				renumbered.PushBack(field.GetPath());
 			}
 		}
 		if (!changed) {

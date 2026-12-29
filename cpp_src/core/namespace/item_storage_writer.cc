@@ -10,10 +10,11 @@
 
 namespace reindexer {
 
-std::string_view ItemStorageWriter::EncodeKey(const ConstPayload& payload, const FieldsSet& pk, WrSerializer& buffer) {
+std::string_view ItemStorageWriter::EncodeKey(const ConstPayload& payload, const FieldsSet& pk, const TagsMatcher& tm,
+											  WrSerializer& buffer) {
 	buffer.Reset();
 	buffer << kRxStorageItemPrefix;
-	payload.SerializeFields(buffer, pk);
+	payload.SerializeFields(buffer, pk, tm);
 	return buffer.Slice();
 }
 

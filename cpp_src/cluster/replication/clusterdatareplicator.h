@@ -45,7 +45,6 @@ private:
 	void clusterControlRoutine(int serverId);
 	void handleClusterCommands(int serverId, const RaftInfo& curRaftInfo);
 	DSN getManagementDsn(int id) const;
-	void onRoleChanged(RaftInfo::Role to, int leaderId);
 	void stop();
 
 	ReplicationStatsCollector statsCollector_;
@@ -106,7 +105,6 @@ private:
 	SharedSyncState& sharedSyncState_;
 	ReindexerImpl& thisNode_;
 	std::deque<ClusterReplThread> replThreads_;
-	std::function<void()> requestElectionsRestartCb_;
 	std::optional<ClusterConfigData> config_;
 	std::optional<ReplicationConfigData> baseConfig_;
 	SynchronizationList syncList_;

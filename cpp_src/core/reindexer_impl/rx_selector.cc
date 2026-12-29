@@ -1,13 +1,16 @@
 #include "rx_selector.h"
+#include <tuple>
 #include "core/nsselecter/comparator/arithmetic_comparator.h"
-#include "core/nsselecter/joins/iterators.h"
+#include "core/nsselecter/joins/query_joins_table.h"
 #include "core/nsselecter/joins/results.h"
 #include "core/nsselecter/nsselecter.h"
+#include "core/nsselecter/query_field_resolver.h"
 #include "core/nsselecter/querypreprocessor.h"
 #include "core/query/query_impl.h"
 #include "core/queryresults/context.h"
 #include "core/queryresults/queryresults.h"
 #include "core/sorting/sortexpression.h"
+#include "subquery_pushdown.h"
 #include "tools/logger.h"
 #include "tools/stringstools.h"
 
@@ -146,7 +149,8 @@ void RxSelector::DoSelect(ConstQueryImpl q, std::optional<Query>& queryCopy, Loc
 
 	joins::ItemsProcessors mainJoinItemsProcessors;
 	if (withJoins) {
-		result.Joined().SetJoinsTable(query);
+		const auto& joinsTable = result.Joined().SetJoinsTable(query);
+		joinQueryResultsContexts.reserve(joinsTable.GetJoinQueriesCount());
 		if (!query.JoinQueries().empty()) {
 			const int nsid = 0;
 			const auto preselectStartTime = Explain::Clock::now();
@@ -210,7 +214,7 @@ void RxSelector::DoSelect(ConstQueryImpl q, std::optional<Query>& queryCopy, Loc
 		}
 		const size_t rowsBefore = result.Items().Size();
 		ns->Select(result, selCtx, ctx);
-		result.AddNamespace(ns, true);
+		ns->retainForResults(result);
 		commonQueryRankType = selCtx.queryRankType;
 		if (!query.MergeQueries().empty()) {
 			mergeNs.push_back(ns.get());
@@ -277,7 +281,9 @@ void RxSelector::DoSelect(ConstQueryImpl q, std::optional<Query>& queryCopy, Loc
 				mergePreselectTimeTotal += Explain::Clock::now() - preselectStartTime;
 			}
 			if (propagateSort) {
-				copyParentSorting(*mQueryCopy, query);
+				// Root sort is copied onto every merge subquery and executed inside that namespace.
+				// The concatenated rows are not reordered by it yet.
+				Impl(*mQueryCopy).CopySortingFrom(query);
 			}
 			const JoinedQuery& mQuery{mQueryCopy ? *mQueryCopy : mq};
 			ConstQueryImpl mQueryImpl = Impl(mQuery);
@@ -317,7 +323,7 @@ void RxSelector::DoSelect(ConstQueryImpl q, std::optional<Query>& queryCopy, Loc
 			mctx.requiresCrashTracking = true;
 			const size_t rowsBefore = result.Items().Size();
 			mns->Select(result, mctx, ctx);
-			result.AddNamespace(mns, true);
+			mns->retainForResults(result);
 			mergeNs.push_back(mns.get());
 			mergeNsRows.push_back(result.Items().Size() - rowsBefore);
 			if (propagateSort) {
@@ -413,7 +419,7 @@ void RxSelector::DoPreSelectForUpdateDelete(ConstQueryImpl q, std::optional<Quer
 		const int nsid = 0;
 		const auto preselectStartTime = Explain::Clock::now();
 		std::vector<QueryResultsContext> joinQueryResultsContexts;
-		result.Joined().SetJoinsTable(query);
+		std::ignore = result.Joined().SetJoinsTable(query);
 		mainJoinItemsProcessors =
 			joins::ItemsProcessor::BuildForQuery(nsid, query, result, locks, func, joinQueryResultsContexts, IsModifyQuery_True, rdxCtx);
 		preselectTimeTotal += Explain::Clock::now() - preselectStartTime;
@@ -431,7 +437,7 @@ void RxSelector::DoPreSelectForUpdateDelete(ConstQueryImpl q, std::optional<Quer
 
 	NsSelecter selecter(ns.get());
 	selecter(result, selCtx, rdxCtx);
-	result.AddNamespace(ns, true);
+	ns->retainForResults(result);
 
 	if (q.NeedExplain()) [[unlikely]] {
 		// TODO: Add update/delete explain some day. Issue #2399
@@ -463,12 +469,21 @@ bool RxSelector::selectSubQuery(ConstQueryImpl subQuery, ConstQueryImpl mainQuer
 	return sctx.matchedAtLeastOnce;
 }
 
+struct [[nodiscard]] RxSelector::SubQueryProjection {
+	int idxNo = IndexValueType::NotSet;
+	QueryField::CompositeTypesVecT compositeTypes{};
+};
+
 template <typename LockerT, std::invocable<> MakeExplainFieldOrKeys>
-VariantArray RxSelector::selectSubQuery(ConstQueryImpl subQuery, ConstQueryImpl mainQuery, LockerT& locks, LocalQueryResults& qr,
-										FtFunctionsHolder& func, MakeExplainFieldOrKeys&& explainFieldOrKeys,
+VariantArray RxSelector::selectSubQuery(ConstQueryImpl subQuery, ConstQueryImpl mainQuery, const NamespaceImpl::Ptr& ns,
+										const SubQueryProjection& projection, SubQueryValues valuesLayout, LockerT& locks,
+										LocalQueryResults& qr, FtFunctionsHolder& func, MakeExplainFieldOrKeys&& explainFieldOrKeys,
 										std::vector<SubQueryExplain>& explainsOut, const RdxContext& rdxCtx) {
-	NamespaceImpl::Ptr ns = locks.Get(subQuery.NsName());
-	assertrx_throw(ns);
+	const auto& [idxNo, compositeTypes] = projection;
+	const auto& selectedFields = subQuery.SelectFilters().Fields();
+	if (idxNo >= 0 && ns->indexes()[idxNo]->IsFloatVector()) {
+		throw Error{errQueryExec, "Returning float vector field '{}' from a WHERE subquery is not supported", selectedFields.front()};
+	}
 
 	Explain explain;
 	MainSelectCtx sctx{subQuery, mainQuery, &qr.GetFloatVectorsHolder()};
@@ -479,49 +494,57 @@ VariantArray RxSelector::selectSubQuery(ConstQueryImpl subQuery, ConstQueryImpl 
 	sctx.explain = &explain;
 
 	ns->Select(qr, sctx, rdxCtx);
+	ns->retainForResults(qr);
 	VariantArray result, buf;
+	const auto appendItemValues = [&] {
+		switch (valuesLayout) {
+			case SubQueryValues::Flat:
+				for (Variant& v : buf) {
+					result.emplace_back(std::move(v));
+				}
+				break;
+			case SubQueryValues::PointPerItem:
+				if (buf.size() >= 2 && buf[0].Type().IsNumeric() && buf[1].Type().IsNumeric()) {
+					result.emplace_back(Point{buf[0].As<double>(), buf[1].As<double>()});
+				}
+				break;
+			case SubQueryValues::MarkEmptyItems:
+				if (QueryEntries::CheckIfSatisfyCondition(buf, CondEmpty, {})) {
+					result.emplace_back();
+				}
+				for (Variant& v : buf) {
+					if (!v.IsNullValue()) {
+						result.emplace_back(std::move(v));
+					}
+				}
+				break;
+		}
+	};
 	if (qr.GetAggregationResults().empty()) {
-		assertrx_throw(!subQuery.SelectFilters().Fields().empty());
-		const std::string_view field = subQuery.SelectFilters().Fields()[0];
+		assertrx_throw(selectedFields.size() == 1);
+		const std::string_view field = selectedFields.front();
 		result.reserve(qr.Count());
-		if (const auto idxNo = ns->tryGetIndexByNameOrJsonPath(field); idxNo && !ns->indexes()[*idxNo]->Opts().IsSparse()) {
-			if (*idxNo < ns->indexes().firstCompositePos()) {
+		if (idxNo >= 0 && !ns->indexes()[idxNo]->Opts().IsSparse()) {
+			if (idxNo < ns->indexes().firstCompositePos()) {
 				for (const auto& it : qr) {
 					if (!it.Status().ok()) {
 						throw it.Status();
 					}
-					ConstPayload{ns->payloadType(), ns->items_[it.GetItemRef().Id()]}.Get(*idxNo, buf);
-					for (Variant& v : buf) {
-						result.emplace_back(std::move(v));
-					}
+					ConstPayload{ns->payloadType(), ns->items_[it.GetItemRef().Id()]}.Get(idxNo, buf);
+					appendItemValues();
 				}
 			} else {
-				const auto& index = *ns->indexes()[*idxNo];
-				const auto& fields = index.Fields();
-				QueryField::CompositeTypesVecT fieldsTypes;
-#ifndef NDEBUG
-				const bool ftIdx = IsFullText(index.Type());
-#endif
-				for (const auto f : fields) {
-					if (f == IndexValueType::SetByJsonPath) {
-						// not indexed fields allowed only in ft composite indexes
-						assertrx_throw(ftIdx);
-						fieldsTypes.emplace_back(KeyValueType::String{});
-					} else {
-						assertrx_throw(f <= ns->indexes().firstCompositePos());
-						fieldsTypes.emplace_back(ns->indexes()[f]->SelectKeyType());
-					}
-				}
+				const auto& fields = ns->indexes()[idxNo]->Fields();
 				for (const auto& it : qr) {
 					if (!it.Status().ok()) {
 						throw it.Status();
 					}
 					result.emplace_back(
-						ConstPayload{ns->payloadType(), ns->items_[it.GetItemRef().Id()]}.GetComposite(fields, fieldsTypes));
+						ConstPayload{ns->payloadType(), ns->items_[it.GetItemRef().Id()]}.GetComposite(fields, compositeTypes));
 				}
 			}
 		} else {
-			if (!idxNo) {
+			if (idxNo == IndexValueType::SetByJsonPath) {
 				switch (mainQuery.GetStrictMode()) {
 					case StrictModeIndexes:
 						throw Error(errStrictMode,
@@ -541,15 +564,20 @@ VariantArray RxSelector::selectSubQuery(ConstQueryImpl subQuery, ConstQueryImpl 
 						break;
 				}
 			}
+			TagsPathWithSubscripts path;
+			if (idxNo >= 0) {
+				const auto paths = ns->indexes()[idxNo]->Fields().Paths();
+				assertrx_throw(paths.size() == 1);
+				path = TagsPathWithSubscripts{paths.front()};
+			} else {
+				path = ns->tagsMatcher().path2indexedtag(field);
+			}
 			for (const auto& it : qr) {
 				if (!it.Status().ok()) {
 					throw it.Status();
 				}
-				ConstPayload{ns->payloadType(), ns->items_[it.GetItemRef().Id()]}.GetByJsonPath(field, ns->tagsMatcher(), buf,
-																								KeyValueType::Undefined{});
-				for (Variant& v : buf) {
-					result.emplace_back(std::move(v));
-				}
+				ConstPayload{ns->payloadType(), ns->items_[it.GetItemRef().Id()]}.GetByJsonPath(path, buf, KeyValueType::Undefined{});
+				appendItemValues();
 			}
 		}
 	} else {
@@ -574,16 +602,84 @@ void RxSelector::preselectSubQueries(QueryImpl mainQuery, std::vector<LocalQuery
 	}
 	const auto preprocess = [&](size_t queryIndex, const auto& replaceEntry) {
 		try {
-			replaceEntry(Impl(mainQuery.SubQueries()[queryIndex]));
+			replaceEntry(Impl(mainQuery.GetSubQueriesSpan()[queryIndex]));
 		} catch (const std::exception& e) {
 			const Error err{e};
 			throw Error(err.code(), "Error during preprocessing of subquery '{}': {}", mainQuery.SubQueries()[queryIndex].GetSQL(),
 						err.what());
 		}
 	};
+	const auto resolveProjection = [](ConstQueryImpl subQuery, const NamespaceImpl::Ptr& ns) -> SubQueryProjection {
+		assertrx_throw(ns);
+		const auto& fields = subQuery.SelectFilters().Fields();
+		if (fields.empty()) {
+			return {};
+		}
+		const int idxNo = ns->tryGetIndexByNameOrJsonPath(fields.front()).value_or(IndexValueType::SetByJsonPath);
+		if (idxNo < ns->indexes().firstCompositePos()) {
+			return {.idxNo = idxNo};
+		}
+		const auto metadata = ns->metadataView();
+		return {.idxNo = idxNo, .compositeTypes = QueryFieldResolver{metadata}.GetCompositeFieldTypes(metadata.GetIndexMetadata(idxNo))};
+	};
+	const auto isNonIndexedFieldPushable = [&mainQuery](ConstQueryImpl subQuery, const NamespaceImpl& ns, int idxNo) {
+		if (idxNo != IndexValueType::SetByJsonPath || mainQuery.GetStrictMode() == StrictModeIndexes) {
+			return false;
+		}
+		const auto strictMode = subQuery.GetStrictMode() == StrictModeNotSet ? ns.config_.strictMode : subQuery.GetStrictMode();
+		return strictMode != StrictModeIndexes && !ns.tagsMatcher().path2tag(subQuery.SelectFilters().Fields().front()).empty();
+	};
 	const auto selectValues = [&](ConstQueryImpl subQuery, const auto& explainFieldOrKeys) {
 		queryResultsHolder.resize(queryResultsHolder.size() + 1);
-		return selectSubQuery(subQuery, mainQuery, locks, queryResultsHolder.back(), func, explainFieldOrKeys, explains, ctx);
+		const auto ns = locks.Get(subQuery.NsName());
+		return selectSubQuery(subQuery, mainQuery, ns, resolveProjection(subQuery, ns), SubQueryValues::Flat, locks,
+							  queryResultsHolder.back(), func, explainFieldOrKeys, explains, ctx);
+	};
+	const auto evaluateSubQuery = [&](QueryImpl subQuery, SubQueryEntry& entry) {
+		const CondType cond = entry.Condition();
+		if (cond == CondEmpty) {
+			return !selectSubQuery(subQuery, mainQuery, locks, func, explains, ctx);
+		}
+		if (cond == CondAny) {
+			return selectSubQuery(subQuery, mainQuery, locks, func, explains, ctx);
+		}
+		const auto ns = locks.Get(subQuery.NsName());
+		const auto projection = resolveProjection(subQuery, ns);
+		const auto& [idxNo, compositeTypes] = projection;
+		const Index* index = nullptr;
+		if (idxNo >= 0) {
+			QueryFieldResolver{ns->metadataView()}.VerifyFloatVectorCondition(idxNo, cond);
+			index = ns->indexes()[idxNo].get();
+		}
+		const size_t valuesCount = entry.Values().size();
+		const bool nullComparison = subquery_pushdown::ExtractComparedNulls(entry);
+		if (nullComparison && index && !index->Opts().IsSparse() && !index->Opts().IsArray()) {
+			throw Error(errParams, "The 'is NULL' condition is supported only by 'sparse' or 'array' indexes");
+		}
+		if (cond == CondDWithin && index && index->Type() != IndexRTree) {
+			throw Error(errQueryExec, "{} query on index '{}'", CondTypeToStrShort(cond), index->Name());
+		}
+		subquery_pushdown::NormalizeValuesForIndex(entry, index, compositeTypes);
+		if (subquery_pushdown::IsConditionPushable(subQuery, entry, nullComparison) &&
+			(index ? subquery_pushdown::IsIndexPushable(*index, cond) : isNonIndexedFieldPushable(subQuery, *ns, idxNo))) {
+			if (auto pushedValues = subquery_pushdown::TryTakePushedValues(entry, index, compositeTypes)) {
+				if (nullComparison) {
+					pushedValues->emplace_back();
+				}
+				subQuery.RewriteAsExistenceCheck(cond, std::move(*pushedValues));
+				return selectSubQuery(subQuery, mainQuery, locks, func, explains, ctx);
+			}
+		}
+		const CollateOpts collate = index && !IsComposite(index->Type()) ? index->Opts().collateOpts_ : CollateOpts{};
+		const SubQueryValues valuesLayout = cond == CondDWithin ? SubQueryValues::PointPerItem
+											: nullComparison	? SubQueryValues::MarkEmptyItems
+																: SubQueryValues::Flat;
+		LocalQueryResults qr;
+		const auto values =
+			selectSubQuery(subQuery, mainQuery, ns, projection, valuesLayout, locks, qr, func, [&] { return valuesCount; }, explains, ctx);
+		const IsIndexed isIndexed{idxNo != IndexValueType::SetByJsonPath};
+		return nullComparison ? subquery_pushdown::ApplyNullComparison(entry, values, collate, isIndexed)
+							  : entry.ApplySubqueryValues(values, collate, isIndexed);
 	};
 	for (size_t i = 0; i < mainQuery.Entries().Size();) {
 		[[maybe_unused]] const size_t cur = i;
@@ -592,25 +688,22 @@ void RxSelector::preselectSubQueries(QueryImpl mainQuery, std::vector<LocalQuery
 													 AlwaysFalse, KnnQueryEntry, MultiDistinctQueryEntry, QueryFunctionEntry,
 													 QueryArithmeticEntry> auto&) noexcept { ++i; },
 						  [&](const SubQueryEntry& sqe) {
-							  preprocess(sqe.QueryIndex(), [&](ConstQueryImpl subQuery) {
-								  const CondType cond = sqe.Condition();
-								  bool satisfied = false;
-								  if (cond == CondAny || cond == CondEmpty) {
-									  satisfied = selectSubQuery(subQuery, mainQuery, locks, func, explains, ctx) == (cond == CondAny);
-								  } else {
-									  LocalQueryResults qr;
-									  const auto values = selectSubQuery(
-										  subQuery, mainQuery, locks, qr, func, [&] { return sqe.Values().size(); }, explains, ctx);
-									  satisfied = sqe.ApplySubqueryValues(values);
-								  }
+							  preprocess(sqe.QueryIndex(), [&](QueryImpl subQuery) {
+								  const bool satisfied = evaluateSubQuery(subQuery, mainQuery.GetSubQueryEntry(i));
 								  i += satisfied ? mainQuery.ReplaceQueryEntry<AlwaysTrue>(i) : mainQuery.ReplaceQueryEntry<AlwaysFalse>(i);
 							  });
 						  },
 						  [&](const SubQueryFieldEntry& sqe) {
+							  const auto ns = locks.Get(mainQuery.NsName());
+							  if (const auto idxNo = ns->tryGetIndexByNameOrJsonPath(sqe.FieldName())) {
+								  QueryFieldResolver{ns->metadataView()}.VerifyFloatVectorCondition(*idxNo, sqe.Condition());
+							  }
 							  preprocess(sqe.QueryIndex(), [&](ConstQueryImpl subQuery) {
 								  auto values = selectValues(subQuery, [&] { return sqe.FieldName(); });
 								  if (sqe.GetSubqueryType() == SubQueryFieldEntry::SubQueryType::Left) {
-									  VerifyQueryEntryValues(sqe.Condition(), values);
+									  if (sqe.Condition() != CondRange) {
+										  VerifyQueryEntryValues(sqe.Condition(), values);
+									  }
 									  i += mainQuery.ReplaceQueryEntry<QueryArithmeticEntry>(i, std::move(values), sqe.Condition(),
 																							 std::string{sqe.FieldName()});
 								  } else {
@@ -632,8 +725,8 @@ void RxSelector::preselectSubQueries(QueryImpl mainQuery, std::vector<LocalQuery
 								  auto entry = sqe.ApplySubqueryValues(selectValues(subQuery, [&] { return sqe.Expression().Dump(); }));
 								  if (ArithmeticComparator::IsRowIndependent(entry)) {
 									  const auto ns = locks.Get(mainQuery.NsName());
-									  i += ArithmeticComparator::EvaluateRowIndependent(std::move(entry), *ns, ns->metadataView(),
-																						ns->tagsMatcher(), mainQuery.ExecutionNowNsec())
+									  i += ArithmeticComparator::EvaluateRowIndependent(std::move(entry), ns->metadataView(),
+																						mainQuery.ExecutionNowNsec())
 											   ? mainQuery.ReplaceQueryEntry<AlwaysTrue>(i)
 											   : mainQuery.ReplaceQueryEntry<AlwaysFalse>(i);
 									  return;

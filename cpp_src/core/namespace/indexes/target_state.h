@@ -4,7 +4,6 @@
 #include <optional>
 #include <string>
 #include <vector>
-#include "core/cjson/sparse_index_data.h"
 #include "core/enums.h"
 #include "core/payload/fieldsset.h"
 #include "registry.h"

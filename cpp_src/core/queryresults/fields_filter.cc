@@ -3,7 +3,6 @@
 #include "core/namespace/namespace_metadata_view.h"
 #include "core/payload/payloadtype.h"
 #include "core/query/fields_names_filter.h"
-#include "estl/h_vector.h"
 
 namespace reindexer {
 
@@ -54,18 +53,20 @@ FieldsFilter::FieldsFilter(std::span<const std::string> fields, const NamespaceM
 }
 
 FieldsFilter FieldsFilter::FromFieldsSet(const FieldsSet& fields, const PayloadType& pt, const NamespaceMetadataView& metadata) {
-	h_vector<std::string, 4> jsonPaths;
-	for (int f : fields) {
-		if (f >= 0 && f < pt.NumFields()) {
-			const auto& paths = pt.Field(f).JsonPaths();
-			jsonPaths.insert(jsonPaths.end(), paths.begin(), paths.end());
+	FieldsFilter result{false, false};
+	bool hasPath = !fields.Paths().empty();
+	for (const auto field : fields) {
+		if (const auto* fieldIdx = field.TryIndex(); fieldIdx && *fieldIdx < pt.NumFields()) {
+			const auto& paths = pt.Field(*fieldIdx).JsonPaths();
+			hasPath |= !paths.empty();
+			result.fill(paths, metadata);
 		}
 	}
-	for (size_t i = 0, s = fields.getJsonPathsLength(); i < s; ++i) {
-		jsonPaths.emplace_back(fields.getJsonPath(i));
+	for (const auto& path : fields.Paths()) {
+		result.regularFields_.PushBack(TagsPathWithSubscripts{path});
 	}
-	assertrx_throw(!jsonPaths.empty());
-	return FieldsFilter{jsonPaths, metadata};
+	assertrx_throw(hasPath);
+	return result;
 }
 
 template <concepts::ConvertibleToString Str>
@@ -74,33 +75,33 @@ void FieldsFilter::add(const Str& field, const NamespaceMetadataView& metadata) 
 		const int idx = *indexPos;
 		if (metadata.IsFloatVectorIndex(idx)) {
 			if (!allVectorFields_) {
-				vectorFields_.push_back(idx);
+				vectorFields_.PushBack(idx);
 				const auto& jsonPaths = metadata.GetPayloadType().Field(idx).JsonPaths();
 				assertrx(jsonPaths.size() == 1);
-				vectorFields_.push_back(metadata.GetTagsPath(jsonPaths[0]));
+				vectorFields_.PushBack(TagsPathWithSubscripts{metadata.GetTagsPath(jsonPaths[0])});
 			}
 		} else if (!allRegularFields_) {
 			if (idx < metadata.GetPayloadType().NumFields()) {
-				regularFields_.push_back(idx);
+				regularFields_.PushBack(idx);
 				for (const auto& jsonPath : metadata.GetPayloadType().Field(idx).JsonPaths()) {
-					regularFields_.push_back(metadata.GetTagsPath(jsonPath));
+					regularFields_.PushBack(TagsPathWithSubscripts{metadata.GetTagsPath(jsonPath)});
 				}
 			} else {
 				const auto& idxFields = metadata.GetIndexFields(idx);
-				for (int fldIdx : idxFields) {
-					if (fldIdx >= 0) {
-						regularFields_.push_back(fldIdx);
+				for (const auto field : idxFields) {
+					if (const auto* fieldIdx = field.TryIndex()) {
+						regularFields_.PushBack(*fieldIdx);
 					}
 				}
-				for (int i = 0, s = idxFields.getTagsPathsLength(); i < s; ++i) {
-					regularFields_.push_back(idxFields.getTagsPath(i));
+				for (const auto& path : idxFields.Paths()) {
+					regularFields_.PushBack(TagsPathWithSubscripts{path});
 				}
 			}
 		}
 	} else if (!allRegularFields_) {
 		auto tagsPath = metadata.GetTagsPath(field);
 		if (!tagsPath.empty()) {
-			regularFields_.push_back(std::move(tagsPath));
+			regularFields_.PushBack(TagsPathWithSubscripts{tagsPath});
 		}
 	}
 }

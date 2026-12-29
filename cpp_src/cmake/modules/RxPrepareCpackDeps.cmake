@@ -22,6 +22,29 @@ elseif(LINUX_ISSUE MATCHES "Ubuntu" OR LINUX_ISSUE MATCHES "Debian" OR LINUX_ISS
   set(CPACK_GENERATOR "DEB")
 endif()
 
+if (CPACK_THREADS MATCHES "^[1-9][0-9]*$" AND CPACK_THREADS GREATER 1)
+  if (CPACK_GENERATOR STREQUAL "TGZ")
+    execute_process(COMMAND "${CMAKE_COMMAND}" -E tar cf /dev/null --zstd "${CMAKE_CURRENT_LIST_FILE}"
+                    RESULT_VARIABLE _zstd_result ERROR_QUIET)
+    if (_zstd_result STREQUAL "0")
+      set(CPACK_GENERATOR "TZST")
+    endif()
+  elseif (CPACK_GENERATOR STREQUAL "RPM" AND NOT DEFINED CPACK_RPM_COMPRESSION_TYPE
+          AND NOT DEFINED CPACK_RPM_SPEC_MORE_DEFINE)
+    execute_process(COMMAND rpmbuild --version
+                    RESULT_VARIABLE _rpm_result OUTPUT_VARIABLE _rpm_version ERROR_QUIET)
+    if (_rpm_result STREQUAL "0" AND _rpm_version MATCHES "([0-9]+[.][0-9]+)" AND CMAKE_MATCH_1 VERSION_GREATER_EQUAL "4.18")
+      # CPACK_RPM_COMPRESSION_TYPE would replace the distribution's compression level.
+      execute_process(COMMAND rpmbuild --eval "%{?_binary_payload}"
+                      RESULT_VARIABLE _rpm_result OUTPUT_VARIABLE _rpm_payload OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+      if (_rpm_result STREQUAL "0" AND _rpm_payload MATCHES "^(w19[.]zstdio|w2[.]xzdio)$")
+        string(REPLACE "." "T${CPACK_THREADS}." _rpm_payload "${_rpm_payload}")
+        set(CPACK_RPM_SPEC_MORE_DEFINE "%define _binary_payload ${_rpm_payload}")
+      endif()
+    endif()
+  endif()
+endif()
+
 message("Target cpack package type was detected as '${CPACK_GENERATOR}'")
 
 SET(CPACK_PACKAGE_NAME "reindexer")

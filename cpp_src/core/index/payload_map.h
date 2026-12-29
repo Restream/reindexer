@@ -4,7 +4,6 @@
 #include "core/payload/payloadiface.h"
 #include "cpp-btree/btree_map.h"
 #include "estl/extendible_hash_map.h"
-#include "estl/sparse_hash_prefix_bits.h"
 #include "sparse-map/sparse_map.h"
 #include "sparse-map/sparse_set.h"
 #include "vendor/hopscotch/hopscotch_set.h"
@@ -385,7 +384,7 @@ class [[nodiscard]] payload_str_fields_helper {
 
 protected:
 	payload_str_fields_helper(PayloadType&& payloadType, const FieldsSet& fields)
-		: payload_type_(std::move(payloadType)), with_tuple_(fields.getTagsPathsLength() || fields.getJsonPathsLength()) {}
+		: payload_type_(std::move(payloadType)), with_tuple_(!fields.Paths().empty()) {}
 	payload_str_fields_helper(const payload_str_fields_helper&) = default;
 	payload_str_fields_helper(payload_str_fields_helper&&) = default;
 

@@ -1,4 +1,5 @@
 #include "async_repl_tools.h"
+#include "auth_tools.h"
 #include "client/cororeindexer.h"
 #include "cluster/clustercontrolrequest.h"
 #include "cluster/consts.h"

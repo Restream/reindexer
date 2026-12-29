@@ -4,14 +4,12 @@
 #include "core/id_type.h"
 #include "core/itemimpl.h"
 #include "core/keyvalue/float_vector.h"
-#include "core/namespace/float_vectors_indexes.h"
 #include "core/payload/fieldsset.h"
 
 namespace reindexer {
 class Index;
 class AsyncStorage;
 class FloatVectorIndex;
-class NamespaceImpl;
 
 class [[nodiscard]] FloatVectorExtractor {
 public:
@@ -53,18 +51,6 @@ private:
 	std::span<const h_vector<FloatVector, 1>> vectorsData_{};
 	Index* pkIndex_ = nullptr;
 	const size_t vecSizeBytes_;
-};
-
-class [[nodiscard]] FloatVectorsGetter {
-public:
-	explicit FloatVectorsGetter(const NamespaceImpl& ns, IdType rowId, const FieldsSet* oldPkFields = nullptr) noexcept
-		: ns_(ns), oldPkFields_(oldPkFields), rowId_(rowId) {}
-	FloatVectorsIndexesValues operator()(const PayloadType&, const PayloadValue&, const TagsMatcher&) const;
-
-private:
-	const NamespaceImpl& ns_;
-	const FieldsSet* oldPkFields_;
-	IdType rowId_;
 };
 
 }  // namespace reindexer

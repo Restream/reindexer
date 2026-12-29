@@ -10,6 +10,7 @@
 #include "client/reindexer.h"
 #include "client/snapshot.h"
 #include "core/cjson/jsonbuilder.h"
+#include "core/namespace/namespacestat.h"
 #include "core/system_ns_names.h"
 #include "coroutine/waitgroup.h"
 #include "gtests/tests/gtest_cout.h"
@@ -529,6 +530,56 @@ TEST_F(RPCClientTestApi, ServerRestart) {
 	upsertsTh.join();
 }
 
+enum class [[nodiscard]] AfterServerRestart { Stop, Reconnect };
+
+static void RestartServerWithPendingRequests(RPCClientTestApi& api, AfterServerRestart action) {
+	api.StartDefaultRealServer();
+	ev::dynamic_loop loop;
+	loop.spawn(exceptionWrapper([&] {
+		constexpr std::string_view kNsName = "ns1";
+		client::CoroReindexer rx;
+		const std::string dsn = "cproto://" + RPCClientTestApi::kDefaultRPCServerAddr + "/db1";
+		auto err = rx.Connect(dsn, loop, client::ConnectOpts().CreateDBIfMissing());
+		ASSERT_TRUE(err.ok()) << err.what();
+		err = rx.OpenNamespace(kNsName);
+		ASSERT_TRUE(err.ok()) << err.what();
+
+		auto getReplState = [&] {
+			ReplicationStateV2 state;
+			return rx.GetReplState(kNsName, state);
+		};
+		// Restart the server and queue requests in the same loop iteration, before the client processes the disconnect.
+		coroutine::wait_group wg;
+		loop.spawn(wg, exceptionWrapper([&api] {
+					   const auto status = api.StopServer();
+					   ASSERT_TRUE(status.ok()) << status.what();
+					   api.StartServer();
+				   }));
+		for (size_t i = 0; i < 6; ++i) {
+			loop.spawn(wg, exceptionWrapper([&getReplState] {
+						   const auto status = getReplState();
+						   EXPECT_TRUE(status.ok() || status.code() == errNetwork) << status.what();
+					   }));
+		}
+		wg.wait();
+
+		if (action == AfterServerRestart::Stop) {
+			const auto observer = rx.AddConnectionStateObserver(
+				[](const Error& status) { EXPECT_FALSE(status.ok()) << "Unexpected login during client shutdown"; });
+			ASSERT_TRUE(observer.has_value()) << observer.error().what();
+		} else {
+			err = getReplState();
+			EXPECT_TRUE(err.ok()) << err.what();
+		}
+		rx.Stop();
+	}));
+	loop.run();
+}
+
+TEST_F(RPCClientTestApi, StopWithPendingWrites) { RestartServerWithPendingRequests(*this, AfterServerRestart::Stop); }
+
+TEST_F(RPCClientTestApi, ImmediateReconnectWithPendingWrites) { RestartServerWithPendingRequests(*this, AfterServerRestart::Reconnect); }
+
 TEST_F(RPCClientTestApi, RequestAfterRefusedConnect) {
 	// Request, issued after server's startup, must not receive an error of the connect attempt, which was started before that startup
 	using namespace reindexer::client;
@@ -823,6 +874,66 @@ TEST_F(RPCClientTestApi, FetchingWithJoin) {
 			EXPECT_EQ(ser.Slice(), expected);
 			i++;
 		}
+		rx.Stop();
+	}));
+
+	loop.run();
+}
+
+TEST_F(RPCClientTestApi, CoroJsonJoinedNsIdCacheIncludesJoinedField) {
+	StartDefaultRealServer();
+	net::ev::dynamic_loop loop;
+
+	loop.spawn(exceptionWrapper([&loop] {
+		using client::CoroQueryResults;
+		using client::CoroReindexer;
+
+		const std::string leftNs = "joined_nsid_cache_left";
+		const std::string rightNs1 = "joined_nsid_cache_right_1";
+		const std::string rightNs2 = "joined_nsid_cache_right_2";
+		const std::string dsn = "cproto://" + kDefaultRPCServerAddr + "/db1";
+		CoroReindexer rx;
+		auto err = rx.Connect(dsn, loop, client::ConnectOpts().CreateDBIfMissing());
+		ASSERT_TRUE(err.ok()) << err.what();
+
+		auto createNamespace = [&rx](const std::string& ns) {
+			auto err = rx.OpenNamespace(ns);
+			ASSERT_TRUE(err.ok()) << err.what();
+			err = rx.AddIndex(ns, {"id", {"id"}, "hash", "int", IndexOpts().PK()});
+			ASSERT_TRUE(err.ok()) << err.what();
+		};
+		createNamespace(leftNs);
+		createNamespace(rightNs1);
+		createNamespace(rightNs2);
+
+		auto upsertJson = [&rx](const std::string& ns, std::string_view json) {
+			auto item = rx.NewItem(ns);
+			ASSERT_TRUE(item.Status().ok()) << item.Status().what();
+			auto err = item.FromJSON(json);
+			ASSERT_TRUE(err.ok()) << err.what();
+			err = rx.Upsert(ns, item);
+			ASSERT_TRUE(err.ok()) << err.what();
+		};
+		upsertJson(leftNs, R"json({"id":1})json");
+		upsertJson(rightNs1, R"json({"id":1,"first_value":"one"})json");
+		upsertJson(rightNs2, R"json({"id":1,"second_value":2})json");
+
+		Query query =
+			Query(leftNs).Join(InnerJoin, Query(rightNs1)).On("id", CondEq, "id").Join(InnerJoin, Query(rightNs2)).On("id", CondEq, "id");
+		CoroQueryResults qr;
+		err = rx.Select(query, qr);
+		ASSERT_TRUE(err.ok()) << err.what();
+		ASSERT_EQ(qr.Count(), 1);
+
+		auto it = qr.begin();
+		ASSERT_NE(it, qr.end());
+		WrSerializer wrser;
+		err = it.GetJSON(wrser, false);
+		ASSERT_TRUE(err.ok()) << err.what();
+		const auto expected =
+			fmt::format(R"json({{"id":1,"joined_{}":[{{"id":1,"first_value":"one"}}],"joined_{}":[{{"id":1,"second_value":2}}]}})json",
+						rightNs1, rightNs2);
+		EXPECT_EQ(wrser.Slice(), expected);
 		rx.Stop();
 	}));
 

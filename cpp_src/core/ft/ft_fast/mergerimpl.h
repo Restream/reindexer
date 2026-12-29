@@ -3,6 +3,7 @@
 #include "core/rdxcontext.h"
 #include "merger.h"
 #include "phrasemergerimpl.h"
+#include "tools/float_comparison.h"
 #include "tools/logger.h"
 
 namespace reindexer {
@@ -555,7 +556,9 @@ MergeDataType Merger<IdCont, MergeDataType, MergeOffsetT>::Merge(QueryMergeData<
 	}
 
 	const size_t maxMergedSize = std::min(size_t(cfg_->mergeLimit), queryMergeData.totalORVids);
-	init<Bm25T>(queryMergeData, maxMergedSize, docsStatsGetter);
+	if (!init<Bm25T>(queryMergeData, maxMergedSize, docsStatsGetter)) {
+		return std::move(mergeData_);
+	}
 
 	queryMergeData.SortSubterms();
 	if (queryMergeData.Simple()) {

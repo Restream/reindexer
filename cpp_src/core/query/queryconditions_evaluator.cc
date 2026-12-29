@@ -155,10 +155,10 @@ public:
 			case CondAny:
 			case CondEmpty: {
 				VariantArray values;
-				if (fields_.size() == 1) {
-					condition_comparison_detail::GetFieldValues(payload, fields_[0], fields_, 0, values);
+				if (fields_.Size() == 1) {
+					condition_comparison_detail::GetFieldValues(payload, fields_[0], values);
 				}
-				const bool isNull = fields_.size() == 1 && (values.empty() || values.IsNullValue());
+				const bool isNull = fields_.Size() == 1 && (values.empty() || values.IsNullValue());
 				return condition_ == CondEmpty ? isNull : !isNull;
 			}
 			case CondAllSet:
@@ -204,11 +204,14 @@ private:
 };
 
 QueryConditionsEvaluator QueryConditionsEvaluator::PrepareForEvaluation(const QueryEntries& entries, const PayloadType& payloadType,
-																		std::vector<CollateOpts> collateOpts) {
+																		std::vector<CollateOpts> collateOpts,
+																		std::vector<ArithmeticConditionBindings> conditionBindings) {
 	assertrx_dbg(collateOpts.empty() || collateOpts.size() == entries.Size());
+	assertrx_dbg(conditionBindings.empty() || conditionBindings.size() == entries.Size());
 	validateForEvaluation(entries);
 	QueryConditionsEvaluator evaluator;
 	evaluator.collateOpts_ = std::move(collateOpts);
+	evaluator.conditionBindings_ = std::move(conditionBindings);
 	evaluator.preparedAllSet_ = prepareAllSetData(entries, evaluator.collateOpts_);
 	for (size_t i = 0; i < entries.Size(); ++i) {
 		if (!entries.Is<QueryEntry>(i) || !entries.Get<QueryEntry>(i).FieldType().Is<KeyValueType::Composite>()) {
@@ -259,12 +262,14 @@ bool QueryConditionsEvaluator::Evaluate(const QueryEntries& entries, const Const
 	assertrx_dbg(collateOpts_.empty() || collateOpts_.size() == entries.Size());
 	assertrx_dbg(preparedAllSet_.allSetValues.empty() || preparedAllSet_.allSetValues.size() == entries.Size());
 	assertrx_dbg(compositeConditions_.empty() || compositeConditions_.size() == entries.Size());
+	assertrx_dbg(conditionBindings_.empty() || conditionBindings_.size() == entries.Size());
 	return checkIfSatisfyConditions(entries.cbegin(), entries.cend(),
 									{.payload = pl,
 									 .prepared = preparedAllSet_,
 									 .begin = entries.cbegin(),
 									 .collateOpts = collateOpts_,
-									 .compositeConditions = compositeConditions_});
+									 .compositeConditions = compositeConditions_,
+									 .conditionBindings = conditionBindings_});
 }
 
 bool QueryConditionsEvaluator::checkIfSatisfyConditions(ConstIterator begin, ConstIterator end, const EvaluationContext& ctx) {
@@ -282,8 +287,8 @@ bool QueryConditionsEvaluator::checkIfSatisfyConditions(ConstIterator begin, Con
 		const auto position = static_cast<size_t>(it.PlainIterator() - ctx.begin.PlainIterator());
 		const auto& collate = ctx.collateOpts.empty() ? kDefaultCollateOpts : ctx.collateOpts[position];
 		const bool lastResult = it->Visit(
-			[] RX_PRE_LMBD_ALWAYS_INLINE(const concepts::OneOf<SubQueryEntry, SubQueryFieldEntry, JoinQueryEntry, SubQueryFunctionEntry,
-															   SubQueryArithmeticEntry> auto&)
+			[] RX_PRE_LMBD_ALWAYS_INLINE(const concepts::OneOf<QueryFunctionEntry, SubQueryEntry, SubQueryFieldEntry, JoinQueryEntry,
+															   SubQueryFunctionEntry, SubQueryArithmeticEntry> auto&)
 				RX_POST_LMBD_ALWAYS_INLINE -> bool { throw_as_assert; },
 			[&it, &ctx] RX_PRE_LMBD_ALWAYS_INLINE(const QueryEntriesBracket&) RX_POST_LMBD_ALWAYS_INLINE {
 				return checkIfSatisfyConditions(it.cbegin(), it.cend(), ctx);
@@ -296,9 +301,12 @@ bool QueryConditionsEvaluator::checkIfSatisfyConditions(ConstIterator begin, Con
 				const auto* allSetValues = ctx.prepared.allSetValues.empty() ? nullptr : ctx.prepared.allSetValues[position].get();
 				return checkIfSatisfyCondition(qe, ctx.payload, entryCollate, allSetValues);
 			},
-			[] RX_PRE_LMBD_ALWAYS_INLINE(const QueryFunctionEntry&) -> bool { throw_as_assert; }, [] RX_PRE_LMBD_ALWAYS_INLINE(const QueryArithmeticEntry&) -> bool { throw_as_assert; },
-			[&ctx, &collate] RX_PRE_LMBD_ALWAYS_INLINE(
-						  const BetweenFieldsQueryEntry& qe)
+			[&ctx, position] RX_PRE_LMBD_ALWAYS_INLINE(const QueryArithmeticEntry& qe) RX_POST_LMBD_ALWAYS_INLINE {
+				assertrx_throw(position < ctx.conditionBindings.size());
+				VariantArray exprScratch, fieldScratch;
+				return ctx.conditionBindings[position].Evaluate(qe, ctx.payload, exprScratch, fieldScratch);
+			},
+			[&ctx, &collate] RX_PRE_LMBD_ALWAYS_INLINE(const BetweenFieldsQueryEntry& qe)
 			RX_POST_LMBD_ALWAYS_INLINE { return checkIfSatisfyCondition(qe, ctx.payload, collate); },
 			[] RX_PRE_LMBD_ALWAYS_INLINE(const AlwaysFalse&) RX_POST_LMBD_ALWAYS_INLINE noexcept { return false; },
 			[] RX_PRE_LMBD_ALWAYS_INLINE(const AlwaysTrue&) RX_POST_LMBD_ALWAYS_INLINE noexcept { return true; },
@@ -342,8 +350,13 @@ bool QueryConditionsEvaluator::checkIfSatisfyCondition(const BetweenFieldsQueryE
 }
 
 bool QueryConditionsEvaluator::CheckIfSatisfyCondition(const VariantArray& lValues, CondType condition, const VariantArray& rValues,
-													   const CollateOpts& collate) {
-	return checkIfSatisfyCondition(lValues, condition, rValues, collate, ComparisonMode::Default);
+													   const CollateOpts& collate, IsIndexed isIndexed) {
+	return checkIfSatisfyCondition(lValues, condition, rValues, collate, isIndexed ? ComparisonMode::Default : ComparisonMode::NonIndexed);
+}
+
+bool QueryConditionsEvaluator::CheckIfSatisfyRangeFromField(const VariantArray& lValues, const VariantArray& bounds,
+															const CollateOpts& collate) {
+	return checkIfSatisfyCondition(lValues, CondRange, bounds, collate, ComparisonMode::NonIndexed);
 }
 
 bool QueryConditionsEvaluator::checkIfSatisfyCondition(const VariantArray& lValues, CondType condition, const VariantArray& rValues,
@@ -446,9 +459,8 @@ bool QueryConditionsEvaluator::checkIfSatisfyCondition(const VariantArray& lValu
 			}
 			return false;
 		case CondRange:
-			if (rValues.size() < 2 || (mode == ComparisonMode::BetweenFields && (rValues[0].IsNullValue() || rValues[1].IsNullValue())))
-				[[unlikely]] {
-				throw Error(errQueryExec, "For condition range second field should be an array of 2 values");
+			if (rValues.size() != 2 || rValues[0].IsNullValue() || rValues[1].IsNullValue()) {
+				return false;
 			}
 			for (const auto& v : lValues) {
 				if ((compare(v, rValues[0]) & ComparationResult::Ge) && (compare(v, rValues[1]) & ComparationResult::Le)) {
@@ -482,7 +494,7 @@ bool QueryConditionsEvaluator::checkIfSatisfyCondition(const VariantArray& lValu
 					continue;
 				}
 				if (!v.Type().Is<KeyValueType::String>()) [[unlikely]] {
-					if (mode == ComparisonMode::NonIndexed) {
+					if (mode == ComparisonMode::NonIndexed || v.IsNullValue()) {
 						continue;
 					}
 					throw Error(errLogic, "Condition LIKE must be applied to data of string type, but {} was provided", v.Type().Name());

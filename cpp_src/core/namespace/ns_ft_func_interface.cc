@@ -5,13 +5,10 @@
 namespace reindexer {
 
 std::optional<int> NsFtFuncInterface::getIndexByName(std::string_view name) const noexcept { return registry_.TryGetIndexPos(name); }
-int NsFtFuncInterface::getIndexesCount() const noexcept { return registry_.Indexes().size(); }
 
 const std::string& NsFtFuncInterface::getIndexName(int id) const noexcept { return registry_.Indexes()[id]->Name(); }
 IndexType NsFtFuncInterface::getIndexType(int id) const noexcept { return registry_.Indexes()[id]->Type(); }
 const FieldsSet& NsFtFuncInterface::getIndexFields(int id) const noexcept { return registry_.Indexes()[id]->Fields(); }
-TagsPath NsFtFuncInterface::getTagsPathForField(std::string_view jsonPath) const noexcept {
-	return registry_.GetTagsMatcher().path2tag(jsonPath);
-}
+std::string NsFtFuncInterface::GetPathName(const TagsPath& path) const { return registry_.GetTagsMatcher().Path2Name(path); }
 
 }  // namespace reindexer

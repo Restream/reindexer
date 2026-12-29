@@ -8,7 +8,6 @@
 #include <vector>
 #include "core/enums.h"
 #include "estl/fast_hash_map.h"
-#include "index_names.h"
 #include "indexes_storage.h"
 #include "tools/stringstools.h"
 

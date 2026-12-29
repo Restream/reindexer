@@ -9,6 +9,7 @@
 #include "spdlog/sinks/sink.h"
 #include "spdlog/sinks/stdout_color_sinks.h"
 #include "tools/logger.h"
+#include "tools/stringstools.h"
 
 using namespace reindexer;
 

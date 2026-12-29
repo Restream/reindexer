@@ -1,5 +1,6 @@
 #include "cluster_operation_api.h"
 
+#include "auth_tools.h"
 #include "cluster/consts.h"
 #include "core/formatters/lsn_fmt.h"
 #include "core/system_ns_names.h"

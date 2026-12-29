@@ -178,6 +178,11 @@ public:
 			Activity(),	 originLsn_,	  nullptr,			 cmpl_, emitterServerId_, shardId_, shardingParallelExecution_, replToken_,
 			noWaitSync_, needMaskingDSN_, replicationSender_};
 	}
+	RdxContext NoCancelAndCompletion() const noexcept {
+		return RdxContext{
+			Activity(), originLsn_,	 nullptr,		  nullptr,			 emitterServerId_, shardId_, shardingParallelExecution_,
+			replToken_, noWaitSync_, needMaskingDSN_, replicationSender_};
+	}
 	RdxActivityContext* Activity() const noexcept;
 	Completion Compl() const noexcept { return cmpl_; }
 	bool NoWaitSync() const noexcept { return noWaitSync_; }

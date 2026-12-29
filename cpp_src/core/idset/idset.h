@@ -244,6 +244,8 @@ protected:
 	}
 };
 
+inline size_t IdSetHeapSize(const IdSetPlain::Ptr& ids) noexcept { return ids ? sizeof(*ids) + ids->HeapSize() : 0; }
+
 /// @brief Extended version of IdSetPlain that optimizes insertion time.
 /// @details It achieves this by switching the underlying storage between a vector and a btree depending on the data size.
 /// During background index optimization, Commit() is called (under the namespace read lock) and switches the storage to

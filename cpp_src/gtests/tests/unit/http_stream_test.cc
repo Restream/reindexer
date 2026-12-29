@@ -1,15 +1,12 @@
 // The test client uses POSIX sockets, so the tests are not built on Windows
 #ifndef _WIN32
 
-#include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
-#include <sys/time.h>
 #include <unistd.h>
 #include <algorithm>
-#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <chrono>
@@ -18,7 +15,6 @@
 #include <cstdlib>
 #include <ctime>
 #include <filesystem>
-#include <fstream>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -29,6 +25,11 @@
 #include "http_stream_server_fake.h"
 #include "net/connection.h"
 #include "tools/fsops.h"
+#include "vendor/gason/gason.h"
+
+#ifdef __linux__
+#include <fstream>
+#endif	// __linux__
 
 namespace reindexer_tests {
 
@@ -62,6 +63,8 @@ public:
 		// False if the connection was closed before the end of the response
 		bool complete = false;
 		int code = 0;
+		// The value of 'Content-Type' in lower case
+		std::string contentType;
 		std::string body;
 	};
 
@@ -140,6 +143,11 @@ public:
 		size_t length = 0;
 		if (const auto pos = head.find("\r\ncontent-length:"); pos != std::string::npos) {
 			length = std::strtoull(head.c_str() + pos + "\r\ncontent-length:"sv.size(), nullptr, 10);
+		}
+		if (const auto pos = head.find("\r\ncontent-type:"); pos != std::string::npos) {
+			const auto begin = pos + "\r\ncontent-type:"sv.size();
+			res.contentType = head.substr(begin, head.find("\r\n", begin) - begin);
+			res.contentType.erase(0, res.contentType.find_first_not_of(' '));
 		}
 		while (buf_.size() < length) {
 			if (!recvMore()) {
@@ -241,6 +249,22 @@ double CpuSecondsDuring(std::chrono::milliseconds wallTime) {
 	const auto start = std::clock();
 	std::this_thread::sleep_for(wallTime);
 	return double(std::clock() - start) / CLOCKS_PER_SEC;
+}
+
+// Checks that a refusal comes in the JSON status envelope with the given code
+// @return The description from the envelope
+std::string ExpectJsonRefusal(const RawHttpClient::Response& res, int code) {
+	EXPECT_EQ(res.contentType, "application/json; charset=utf-8");
+	try {
+		gason::JsonParser parser;
+		const auto root = parser.Parse(std::string_view(res.body));
+		EXPECT_FALSE(root["success"].As<bool>(true)) << res.body;
+		EXPECT_EQ(root["response_code"].As<int>(), code) << res.body;
+		return root["description"].As<std::string>();
+	} catch (const gason::Exception& e) {
+		ADD_FAILURE() << "The body is not JSON (" << e.what() << "): " << res.body;
+		return {};
+	}
 }
 
 }  // namespace
@@ -507,7 +531,8 @@ TEST_F(HttpStreamApi, ExactlyOneTerminalCall) {
 	}
 }
 
-// Framing errors, middleware refusals and Preflight() refusals come before the body is read, and the connection is closed
+// Framing errors, middleware refusals and Preflight() refusals come before the body is read, and the connection is closed.
+// A framing error comes in the JSON status envelope.
 TEST_F(HttpStreamApi, RefusalsBeforeBody) {
 	struct [[nodiscard]] FramingCase {
 		HeaderList headers;
@@ -542,8 +567,9 @@ TEST_F(HttpStreamApi, RefusalsBeforeBody) {
 		const auto res = client.ReadResponse();
 		ASSERT_TRUE(res.complete);
 		EXPECT_EQ(res.code, framing.code) << res.body;
+		const auto description = ExpectJsonRefusal(res, framing.code);
 		if (framing.code == http::StatusInternalServerError) {
-			EXPECT_EQ(res.body, "Sorry, chunked encoded body not implemented");
+			EXPECT_EQ(description, "Sorry, chunked encoded body not implemented");
 		}
 		EXPECT_TRUE(client.IsClosedByServer());
 	}
@@ -555,6 +581,7 @@ TEST_F(HttpStreamApi, RefusalsBeforeBody) {
 		const auto res = client.ReadResponse();
 		ASSERT_TRUE(res.complete);
 		EXPECT_EQ(res.code, http::StatusBadRequest) << res.body;
+		EXPECT_EQ(ExpectJsonRefusal(res, http::StatusBadRequest), "Obsolete line folding of the headers is not supported");
 		EXPECT_TRUE(client.IsClosedByServer());
 	}
 	{
@@ -565,6 +592,7 @@ TEST_F(HttpStreamApi, RefusalsBeforeBody) {
 		const auto res = client.ReadResponse();
 		ASSERT_TRUE(res.complete);
 		EXPECT_EQ(res.code, http::StatusInternalServerError);
+		EXPECT_EQ(res.contentType, "text/plain; charset=utf-8");
 		EXPECT_EQ(res.body, "Sorry, chunked encoded body not implemented");
 	}
 	{

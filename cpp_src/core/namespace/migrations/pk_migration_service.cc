@@ -151,7 +151,7 @@ bool PKMigrationService::removeObsoletePkRecords(const FieldsSet& pk) {
 	WrSerializer buf;
 
 	const bool fullyIterated = iterateOverStorageItems(pk, [&](const ItemImpl& item, AsyncStorage::Cursor& cursor, const StorageOpts&) {
-		const auto expectedKey = ItemStorageWriter::EncodeKey(item.GetConstPayload(), pk, buf);
+		const auto expectedKey = ItemStorageWriter::EncodeKey(item.GetConstPayload(), pk, nsImpl_.tagsMatcher(), buf);
 		if (expectedKey != cursor->Key()) {
 			candidates.emplace_back(std::string(cursor->Key()), std::string(expectedKey));
 		}

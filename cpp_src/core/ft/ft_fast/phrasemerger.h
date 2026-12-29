@@ -6,11 +6,16 @@
 #include <utility>
 #include <vector>
 #include "core/ft/areaholder.h"
+#include "core/ft/config/ftconfig.h"
+#include "core/id_type.h"
 #include "core/index/ft_preselect.h"
-#include "dataholder.h"
+#include "core/rdxcontext.h"
+#include "estl/defines.h"
 #include "estl/id_offset_hash.h"
+#include "fmt/format.h"
 #include "querymergedata.h"
 #include "tools/assertrx.h"
+#include "tools/stringstools.h"
 
 namespace reindexer {
 

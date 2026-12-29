@@ -3,8 +3,7 @@
 #include <atomic>
 #include <thread>
 #include <unordered_map>
-#include "core/definitions/namespacedef.h"
-#include "estl/fast_hash_map.h"
+#include <vector>
 #include "estl/lock.h"
 #include "estl/mutex.h"
 #include "istatswatcher.h"
@@ -40,7 +39,6 @@ private:
 	void startImpl();
 	bool isTerminating() const noexcept { return terminate_.load(std::memory_order_acquire); }
 
-	using NSMap = reindexer::fast_hash_map<std::string, std::vector<reindexer::NamespaceDef>>;
 	struct [[nodiscard]] DBCounters {
 		size_t clients{0};
 		uint64_t inputTraffic{0};

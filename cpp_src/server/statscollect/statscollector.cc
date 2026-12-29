@@ -5,6 +5,7 @@
 #include "estl/lock.h"
 #include "estl/mutex.h"
 #include "prometheus.h"
+// NOLINTNEXTLINE(misc-include-cleaner)
 #include "tools/alloc_ext/je_malloc_extension.h"
 #include "tools/alloc_ext/tc_malloc_extension.h"
 #include "tools/errors.h"
@@ -129,7 +130,6 @@ void StatsCollector::startImpl() {
 void StatsCollector::collectStats(DBManager& dbMngr) {
 	using namespace std::string_view_literals;
 	auto dbNames = dbMngr.EnumDatabases();
-	NSMap collectedDBs;
 	for (auto& dbName : dbNames) {
 		if (isTerminating()) {
 			return;
@@ -146,16 +146,6 @@ void StatsCollector::collectStats(DBManager& dbMngr) {
 		assertrx(status.ok());
 		assertrx(db);
 		(void)status;
-
-		{
-			std::vector<NamespaceDef> nsDefs;
-			status = db->EnumNamespaces(nsDefs, EnumNamespacesOpts().OnlyNames().WithClosed());
-			if (!status.ok()) {
-				collectedDBs.emplace(dbName, std::vector<NamespaceDef>());
-				continue;
-			}
-			collectedDBs.emplace(dbName, std::move(nsDefs));
-		}
 
 		static const auto kPerfstatsQuery = Query(kPerfStatsNamespace);
 		QueryResults qr;
@@ -180,6 +170,11 @@ void StatsCollector::collectStats(DBManager& dbMngr) {
 						prometheus_->RegisterQPS(dbName, nsName, kUpdateQueryType, nodeUpdates["last_sec_qps"].As<int64_t>());
 						prometheus_->RegisterLatency(dbName, nsName, kUpdateQueryType,
 													 nodeUpdates["last_sec_avg_latency_us"].As<int64_t>());
+					}
+					if (const auto& flushes = root["flushes"]; flushes.isObject()) {
+						prometheus_->RegisterStorageFlushes(dbName, nsName, flushes["last_sec_count"].As<int64_t>(),
+															flushes["last_sec_avg_latency_us"].As<int64_t>(),
+															flushes["last_sec_flushed_updates_count"].As<int64_t>());
 					}
 					auto nodeIndexes = root["indexes"];
 					if (!nodeIndexes.isEmpty() && nodeIndexes.isArray()) {
@@ -257,6 +252,8 @@ void StatsCollector::collectStats(DBManager& dbMngr) {
 				prometheus_->RegisterDataSize(dbName, nsName, item["total.data_size"].As<int64_t>());
 				prometheus_->RegisterItemsCount(dbName, nsName, item["items_count"].As<int64_t>());
 				prometheus_->RegisterStorageStatus(dbName, nsName, item["storage_ok"].As<bool>());
+				prometheus_->RegisterStorageBatches(dbName, nsName, item["storage.async_batches_size"].As<int64_t>(),
+													item["storage.async_updates_count"].As<int64_t>());
 			}
 		}
 	}

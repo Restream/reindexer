@@ -1,5 +1,4 @@
 #pragma once
-#include <array>
 #include <cassert>
 #include <cstdint>
 #include <ctime>
@@ -36,18 +35,26 @@ class NodeFactory;
 class TreeDataExtractor;
 class UpdatePathCursor;
 
-VariantArray GetDataByPath(std::string_view path, const TreeNode& root, const TagsMatcher& tm);
+VariantArray GetDataByPath(TagsPathWithSubscriptsView path, const TreeNode& root);
+VariantArray GetIndexFieldData(TreeNode& root, int field, const PayloadType& pt, const TagsMatcher& tm, const ConstPayload& oldPayload);
 class ValueNode;
 
 class [[nodiscard]] ItemsTreeContext {
 public:
+	// Metadata-only context for editing an item without tracking sparse index changes.
+	ItemsTreeContext(const TagsMatcher& tm, const PayloadType& pt, IntermediateIndexesData& indexData)
+		: tm_(tm), pt_(pt), indexData_(indexData) {}
 	ItemsTreeContext(const TagsMatcher& tm, const PayloadType& pt, std::span<const std::unique_ptr<Index>> indexes,
 					 IntermediateIndexesData& indexData, std::function<int(std::string_view)> getIndexByName)
 		: tm_(tm), pt_(pt), indexes_(indexes), indexData_(indexData), getIndexByName_(std::move(getIndexByName)) {}
+	int GetSparseIndexIdForTracking(const FieldProperties& field) const;
+
 	const TagsMatcher& tm_;
 	const PayloadType& pt_;
 	std::span<const std::unique_ptr<Index>> indexes_;
 	IntermediateIndexesData& indexData_;
+
+private:
 	std::function<int(std::string_view)> getIndexByName_;
 };
 
@@ -136,6 +143,10 @@ public:
 
 	bool IsValueSet() const noexcept { return value_.has_value(); }
 
+	Variant& Value() {
+		assertrx_throw(value_.has_value());
+		return *value_;
+	}
 	const Variant& Value() const {
 		assertrx_throw(value_.has_value());
 		return *value_;
@@ -193,6 +204,7 @@ public:
 	void Init(TreeNode* parent, int parentId, ObjectNode* obj) {
 		nodeParent_ = parent;
 		parentId_ = parentId;
+		subtreeNeedsNormalization_ = false;
 		data_.value_ = obj;
 		data_.index_ = 0;
 	}
@@ -203,6 +215,7 @@ public:
 	void Init(uint32_t count, TreeNode* parent, int parentId, ArrayNode* array) {
 		nodeParent_ = parent;
 		parentId_ = parentId;
+		subtreeNeedsNormalization_ = false;
 		array->Reserve(count);
 		data_.value_ = array;
 		data_.index_ = 0;
@@ -214,6 +227,7 @@ public:
 	void Init(Variant&& val, int index, TreeNode* parent, int parentId, ValueNode* valNode) {
 		nodeParent_ = parent;
 		parentId_ = parentId;
+		subtreeNeedsNormalization_ = false;
 		valNode->SetValue(std::move(val));
 		data_.value_ = valNode;
 		data_.index_ = index;
@@ -228,7 +242,7 @@ public:
 	/// @brief Returns the tag-only path from the root, omitting array positions.
 	TagsPath GetNodePath() const;
 	/// @brief Returns the path from the root including both object tags and array positions.
-	IndexedTagsPath GetNodeIndexedPath() const;
+	TagsPathWithSubscripts GetNodeIndexedPath() const;
 
 	/** @brief Creates an object child in an object or appends one to an array.
 	 * @param key Field tag for an object parent; must be empty for an array parent.
@@ -311,7 +325,7 @@ public:
 	/** @brief Associates this node with a regular payload field.
 	 * @param index Payload field number; 0 removes the association.
 	 */
-	void SetIndex(int index) { data_.index_ = index; }
+	void SetIndex(int index) noexcept { data_.index_ = index; }
 	/// @brief Returns the associated payload field number, or 0 when the node is not bound to a regular index.
 	int GetIndex() const noexcept { return data_.index_; }
 
@@ -320,21 +334,17 @@ public:
 
 	/// @brief Replaces all array children, converts indexed values, and schedules affected arrays for normalization.
 	void UpdateArray(VariantArray& newValues);
-	/// @brief Recursively marks every array in this subtree for representation and index-binding normalization.
+	/// @brief Marks subtree arrays and their ancestors for representation and index-binding normalization.
 	void MarkArraysForNormalization();
-	/// @brief Recursively normalizes marked arrays, processing children before their parents.
+	/// @brief Normalizes marked arrays children-first, skipping subtrees without pending normalization.
 	void NormalizeMarkedArrays();
 
-	/// @brief Returns the sparse-index number matching this node path, or 0 when the path is not sparse-indexed.
-	int IsSparseIndex() const {
-		TagsPath path = GetNodePath();
-		FieldProperties fp = data_.contextIndex_.tm_.tags2field(path);
-		if (fp.IsSparseIndex()) {
-			const auto& sparseIndexData = data_.contextIndex_.tm_.SparseIndex(fp.SparseNumber());
-			int indexId = data_.contextIndex_.getIndexByName_(sparseIndexData.name);
-			return indexId;
-		}
-		return 0;
+	/// @brief Reports whether this node path is sparse-indexed, independently of index tracking.
+	bool IsSparseIndex() const { return data_.contextIndex_.tm_.tags2field(GetNodePath()).IsSparseIndex(); }
+
+	/// @brief Returns the namespace index position, or 0 when the field is not sparse or sparse index tracking is disabled.
+	int GetSparseIndexIdForTracking() const {
+		return data_.contextIndex_.GetSparseIndexIdForTracking(data_.contextIndex_.tm_.tags2field(GetNodePath()));
 	}
 
 	/// @brief Binds an unbound node to the regular payload field matching its tag path, if one exists.
@@ -346,12 +356,13 @@ public:
 		const auto path = GetNodePath();
 		const int index = data_.contextIndex_.tm_.tags2field(path).IndexNumber();
 		if (index > 0) {
-			data_.index_ = index;
+			SetIndex(index);
 		}
 	}
 
 	/// @brief Removes all children from an object or array; value nodes are left unchanged.
 	void Clear() {
+		subtreeNeedsNormalization_ = false;
 		std::visit(overloaded{
 					   [](ObjectNode* object) { object->Clear(); },
 					   [](ArrayNode* array) { array->Clear(); },
@@ -399,7 +410,7 @@ public:
 		if (indexNum > 0) {
 			indexData.SaveOldIndexData(indexNum, plSave, root);
 		} else {
-			int index = IsSparseIndex();
+			int index = GetSparseIndexIdForTracking();
 			if (index > 0) {
 				indexData.SaveOldIndexData(index, plSave, root);
 			}
@@ -438,18 +449,20 @@ public:
 	 * @param arrayBuf Scratch storage used to collect array-index payload values.
 	 */
 	void GetCJSON(WrSerializer& wrser, Payload& pl, TagName tagName, const PayloadValue& pvSave, const IntermediateIndexesData& indexData,
-				  std::array<IndexedArrayData, kMaxIndexes>& arrayBuf) const;
+				  std::vector<IndexedArrayData>& arrayBuf) const;
+	void GetCJSON(WrSerializer& wrser, Payload& pl, TagName tagName, std::vector<IndexedArrayData>& arrayBuf,
+				  ScalarIndexesSetT& objectScalarIndexes) const;
 	/** @brief Reports whether any node matching a tag path is nested through consecutive array levels.
 	 * @param tp Tag-only path selecting nodes to inspect.
 	 */
-	bool ContainsMultidimensionalArray(const TagsPath& tp) const;
+	bool ContainsMultidimensionalArray(TagsPathView tp) const;
 	/** @brief Performs recursive CJSON serialization and records payload fields encountered in the tree.
 	 * @param tagName Tag assigned to this node by its parent.
 	 * @param arrayBuf Scratch storage for array-index payload values.
 	 * @param indexLoaded Bitmap of payload fields already written during traversal.
 	 */
-	void getCJSONInternal(WrSerializer& wrser, Payload& pl, TagName tagName, std::array<IndexedArrayData, kMaxIndexes>& arrayBuf,
-						  std::bitset<kMaxIndexes>& indexLoaded) const;
+	void getCJSONInternal(WrSerializer& wrser, Payload& pl, TagName tagName, std::vector<IndexedArrayData>& arrayBuf,
+						  std::bitset<kMaxIndexes>& indexLoaded, ScalarIndexesSetT* objectScalarIndexes) const;
 
 private:
 	/// @brief Switches to the supplied type-specific storage and invalidates normalization of parent arrays.
@@ -458,10 +471,15 @@ private:
 		if (!IsType<T>()) {
 			MarkParentArraysForNormalization();
 		}
+		subtreeNeedsNormalization_ = false;
 		data_.value_.emplace<T*>(t);
 	}
 
-	/// @brief Marks every ancestor array for representation and index-binding normalization.
+	/// @brief Marks this array and propagates pending normalization to its ancestors.
+	void MarkArrayForNormalization();
+	/// @brief Marks subtree arrays without walking back up through their parents.
+	void MarkSubtreeArraysForNormalization();
+	/// @brief Marks ancestor arrays and propagates pending normalization through ancestor objects.
 	void MarkParentArraysForNormalization();
 	/// @brief Recursively binds scalar values or flat arrays to a regular payload field.
 	void BindToIndex(int index);
@@ -470,6 +488,8 @@ private:
 
 	TreeNode* nodeParent_ = nullptr;
 	int parentId_ = -1;
+	// Only containers can have pending array normalization in their subtree.
+	bool subtreeNeedsNormalization_ = false;
 	NodeData data_;
 	NodeFactory& creator_;
 };
@@ -515,19 +535,30 @@ private:
 	ReusablePool<ValueNode> valueNodes_;
 };
 
+// Input float vectors must already be converted from query numeric arrays.
+void SetTreeNodeValue(TreeNode& node, VariantArray& values, const PayloadType& pt, const TagsMatcher& tm);
+void SetTreeNodeFloatVectors(TreeNode& node, const VariantArray& values, const PayloadFieldType& field, int index, bool asArray);
+void DropTreeNodes(std::span<TreeNode* const> nodes);
+
 class [[nodiscard]] UpdatePathCursor {
 public:
 	UpdatePathCursor(TreeNode& root, std::span<const IndexedPathNode> path, ItemsTreeContext& ci) noexcept
 		: root_{root}, path_{path}, ci_{ci} {}
-	TreeNode* Next();
+	// End also covers a wildcard applied to an empty array.
+	enum class [[nodiscard]] Status { Found, End, PathNotFound };
+	struct [[nodiscard]] Result {
+		TreeNode* node;
+		Status status;
+	};
+	Result Next();
 
 private:
-	TreeNode* findFirst(TreeNode& node, std::span<const IndexedPathNode> path);
+	Result findFirst(TreeNode& node, std::span<const IndexedPathNode> path);
 
 	TreeNode& root_;
 	std::span<const IndexedPathNode> path_;
 	ItemsTreeContext& ci_;
-	TreeNode* current_ = nullptr;
+	Result current_{nullptr, Status::End};
 	bool started_ = false;
 	bool iterable_ = false;
 };
@@ -553,7 +584,10 @@ using ConstExistingPathCursor = ExistingPathCursor<const TreeNode>;
 
 class [[nodiscard]] TagsPathCursor {
 public:
-	TagsPathCursor(const TreeNode& root, std::span<const TagName> path) noexcept : root_{root}, path_{path} {}
+	// Nodes returns the matched node itself; Values descends through terminal arrays.
+	enum class [[nodiscard]] Mode { Values, Nodes };
+	TagsPathCursor(const TreeNode& root, std::span<const TagName> path, Mode mode = Mode::Values) noexcept
+		: root_{root}, path_{path}, mode_{mode} {}
 	const TreeNode* Next();
 
 private:
@@ -565,6 +599,7 @@ private:
 	const TreeNode* current_ = nullptr;
 	bool started_ = false;
 	bool iterable_ = false;
+	Mode mode_;
 };
 
 TreeNode* GetRootVectorIndexNode(TreeNode& root, const Index& index, int indexNum, const TagsMatcher& tm);

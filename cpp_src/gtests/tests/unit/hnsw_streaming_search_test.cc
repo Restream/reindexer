@@ -1,20 +1,22 @@
 #include <gtest/gtest.h>
 
 #include "gtests/tests/fixtures/quantization_helpers.h"
-#include "gtests/tools.h"
 
 #include "core/index/float_vector/hnswlib/bruteforce.h"
 #include "core/index/float_vector/hnswlib/hnsw.h"
+
+#if !SQ8_TEST_IS_RELEASE
+#include "gtests/tools.h"
+#endif	// !SQ8_TEST_IS_RELEASE
 
 using namespace reindexer;
 
 namespace reindexer_tests {
 
 class [[nodiscard]] HnswStreamingSearchTest : public ::testing::Test {
+protected:
 	static constexpr auto synchronization = hnswlib::Synchronization::OnInsertions;
 	using pair_t = std::pair<float, hnswlib::labeltype>;
-
-protected:
 	using MinHeapQueue = hnswlib::PriorityQueue<pair_t, std::vector<pair_t>, std::greater<pair_t>>;
 
 	void setup(VectorMetric metric) {
@@ -201,5 +203,45 @@ TEST_F(HnswStreamingSearchTest, CompareRecallRatesTest_Cosine) {
 	compareRecallRates();
 }
 #endif	// !SQ8_TEST_IS_RELEASE
+
+TEST_F(HnswStreamingSearchTest, DuplicatedVectors) {
+	constexpr size_t kDistinctVectors = 4;
+	constexpr size_t kElementsCount = sq8_test::kM;
+
+	for (const auto metric : {VectorMetric::L2, VectorMetric::InnerProduct, VectorMetric::Cosine}) {
+		SCOPED_TRACE(VectorMetricToStr(metric));
+		hnswlib::HierarchicalNSW<synchronization> graph(IsArray_False, metric, sq8_test::kDimension, kElementsCount, sq8_test::kM,
+														sq8_test::kEfConstruction);
+		std::vector<std::vector<float>> vectors;
+		vectors.reserve(kDistinctVectors);
+		for (size_t i = 0; i < kDistinctVectors; ++i) {
+			vectors.emplace_back(sq8_test::MakePoint());
+		}
+		for (size_t label = 0; label < kElementsCount; ++label) {
+			graph.AddPointNoLock(ConstFloatVectorView{vectors[label % kDistinctVectors]}, FloatVectorId{IdType::FromNumber(label), 0});
+		}
+
+		for (const auto& query : {sq8_test::MakePoint(), vectors.front()}) {
+			for (const size_t batchSize : std::array<size_t, 5>{1, 2, 3, 5, kElementsCount}) {
+				SCOPED_TRACE(fmt::format("batchSize={}", batchSize));
+				auto session = graph.BeginStreamingSearch(query.data(), std::nullopt, hnswlib::StreamingSearchOptions{.ef = 1});
+				std::unordered_set<hnswlib::labeltype> labels;
+				size_t returned = 0;
+				bool exhausted = false;
+				for (size_t i = 0; i <= kElementsCount && !exhausted; ++i) {
+					auto batch = graph.ContinueStreamingSearch(session, batchSize);
+					exhausted = batch.exhausted;
+					returned += batch.results.size();
+					for (; !batch.results.empty(); batch.results.pop()) {
+						labels.insert(batch.results.top().second);
+					}
+				}
+				EXPECT_TRUE(exhausted);
+				EXPECT_EQ(returned, kElementsCount);
+				EXPECT_EQ(labels.size(), kElementsCount);
+			}
+		}
+	}
+}
 
 }  // namespace reindexer_tests

@@ -5,6 +5,7 @@
 */expression_yy.hh
 # Vendored
 *yaml.cc
+*/vendor/fmt/format.cc
 # Generated stemmer files
 */libstemmer/*
 */libstemmer/*

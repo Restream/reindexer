@@ -1,6 +1,5 @@
 #pragma once
 
-#include <core/keyvalue/variant.h>
 #include <cassert>
 #include <vector>
 #include "core/formatters/lsn_fmt.h"

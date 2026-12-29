@@ -3,7 +3,6 @@
 #include "core/ft/limits.h"
 #include "core/ft/stopwords/stop.h"
 #include "vendor/gason/gason.h"
-#include "vendor/utf8cpp/utf8/unchecked.h"
 
 namespace reindexer {
 
@@ -110,6 +109,8 @@ void FTConfig::parse(std::string_view json, const RHashMap<std::string, FtIndexF
 		gason::JsonParser parser;
 		auto root = parser.Parse(json);
 
+		const auto maxAreas = root["max_areas_in_doc"].As<int>(maxAreasInDoc);
+
 		distanceBoost = root["distance_boost"].As<>(distanceBoost, 0.0, 10.0);
 		distanceWeight = root["distance_weight"].As<>(distanceWeight, 0.0, 1.0);
 		fullMatchBoost = root["full_match_boost"].As<>(fullMatchBoost, 0.0, 10.0);
@@ -146,7 +147,7 @@ void FTConfig::parse(std::string_view json, const RHashMap<std::string, FtIndexF
 			maxExtraLetters = typos["max_extra_letters"].As<>(maxExtraLetters, -1, kMaxTyposInWord);
 		}
 
-		maxAreasInDoc = root["max_areas_in_doc"].As<int>(maxAreasInDoc);
+		maxAreasInDoc = maxAreas < 0 ? -1 : maxAreas;
 		maxTotalAreasToCache = root["max_total_areas_to_cache"].As<int>(maxTotalAreasToCache);
 
 		if (!root["bm25_config"].isEmpty()) {

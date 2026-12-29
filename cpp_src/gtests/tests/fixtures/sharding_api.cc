@@ -1,4 +1,5 @@
 #include "sharding_api.h"
+#include "auth_tools.h"
 #include "cluster_operation_api.h"
 #include "core/cjson/jsonbuilder.h"
 #include "core/system_ns_names.h"
@@ -139,7 +140,7 @@ void ShardingApi::Init(InitShardingConfig c) {
 					auto err = svc_[i][0].Get()->api.reindexer->OpenNamespace(ns.name);
 					ASSERT_TRUE(err.ok()) << err.what();
 				}
-				Fill(ns.name, i, pos, c.rowsInTableOnShard, c.insertedItemsById);
+				Fill(ns.name, i, pos, c.rowsInTableOnShard);
 				pos += c.rowsInTableOnShard;
 			}
 		}

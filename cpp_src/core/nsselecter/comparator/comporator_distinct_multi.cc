@@ -14,7 +14,7 @@ bool ComparatorDistinctMulti::Compare(const PayloadValue& item, IdType rowId) {
 	getData(item, lastData_.data, lastData_.maxIndex, rowId);
 	bool res = false;
 	for (unsigned int i = 0; i < lastData_.maxIndex; i++) {
-		const bool isNullValue = DistinctHelpers::GetMultiFieldValue(lastData_.data, i, fieldNames_.size(), rowValues_);
+		const bool isNullValue = DistinctHelpers::GetMultiFieldValue(lastData_.data, i, fieldNames_.Size(), rowValues_);
 		if (isNullValue) {
 			break;
 		}
@@ -35,8 +35,8 @@ void ComparatorDistinctMulti::ExcludeDistinctValues(const PayloadValue& item, Id
 	}
 	for (unsigned int i = 0; i < lastData_.maxIndex; i++) {
 		DistinctHelpers::FieldsValue rowValues;
-		rowValues.reserve(fieldNames_.size());
-		const bool isNullValue = DistinctHelpers::GetMultiFieldValue(lastData_.data, i, fieldNames_.size(), rowValues);
+		rowValues.reserve(fieldNames_.Size());
+		const bool isNullValue = DistinctHelpers::GetMultiFieldValue(lastData_.data, i, fieldNames_.Size(), rowValues);
 		if (isNullValue) {
 			continue;
 		}
@@ -47,7 +47,7 @@ void ComparatorDistinctMulti::ExcludeDistinctValues(const PayloadValue& item, Id
 void ComparatorDistinctMulti::getData(const PayloadValue& item, std::vector<DistinctHelpers::DataType>& data, size_t& maxArraySize,
 									  IdType rowId) {
 	data.resize(0);
-	data.reserve(fieldNames_.size());
+	data.reserve(fieldNames_.Size());
 	ConstPayload pv{payloadType_, item};
 	maxArraySize = 0;
 	for (const auto& d : dataSource_) {

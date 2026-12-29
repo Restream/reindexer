@@ -129,6 +129,7 @@ const (
 	expressionTypeValues     = bindings.ExpressionTypeValues
 	expressionTypeExpression = bindings.ExpressionTypeExpression
 	expressionTypeSubQuery   = bindings.ExpressionTypeSubQuery
+	expressionTypeArithmetic = bindings.ExpressionTypeArithmetic
 )
 
 const (
@@ -890,15 +891,10 @@ func (q *Query) WhereDouble(index string, condition int, keys ...float64) *Query
 }
 
 // WhereExpressions - Add where condition with expressions
-// Left expression possible values: field, function, subquery
-// Right expression possible values: field, function, subquery, values
-// At the moment supported combinations are:
-// - [field] condition [field|values|function|subquery]
-// - [subquery] condition [values|function]
-// - [function] condition [values|subquery]
-// Functions as left expressions: flat_array_len
-// Functions as right expressions: now
-// Check IExpression interface and list of implementations nearby for more details.
+// Each side is a Field, Values, FlatArrayLen, Now, ArithmeticExpression or SubQuery, except for SubQuery on both sides.
+// See IExpression.
+//
+//	q.WhereExpressions(reindexer.ArithmeticExpression{Expression: "price * 2"}, reindexer.GT, reindexer.Values{Values: []any{100}})
 func (q *Query) WhereExpressions(left IExpression, condition int, right IExpression) *Query {
 	q.ser.PutVarCUInt(queryExpressions)
 
@@ -929,6 +925,14 @@ func (q *Query) WhereExpressions(left IExpression, condition int, right IExpress
 		case FlatArrayLen:
 			v.Serialize(&q.ser)
 		case Now:
+			v.Serialize(&q.ser)
+		case ArithmeticExpression:
+			v.Serialize(&q.ser)
+		case *ArithmeticExpression:
+			if v == nil {
+				q.setErr(errQueryNilExpression)
+				return q
+			}
 			v.Serialize(&q.ser)
 		default:
 			expression.Serialize(&q.ser)
@@ -1061,16 +1065,20 @@ func (q *Query) SortStFieldDistance(field1 string, field2 string, desc bool) *Qu
 	return q.Sort(sb.String(), desc)
 }
 
-// AND - the next condition will be added with AND.
-// This is the default operation for the WHERE statement. It does not have to be called explicitly in user code. Used in DSL conversion.
+// And connects the next condition or group with AND, the default in WHERE clauses.
+// OR has higher precedence than AND. See [Query.Or].
 func (q *Query) And() *Query {
 	q.nextOp = opAND
 	return q
 }
 
-// OR - the next condition will be added with OR.
-// Implements short-circuiting:
-// if the previous condition is successful, the next will not be evaluated, except for Join conditions.
+// Or connects the next condition or group with OR.
+//
+// In Reindexer WHERE clauses, OR has higher precedence than AND.
+// A AND B OR C means A AND (B OR C). To get (A AND B) OR C, group A and B
+// with [Query.OpenBracket] and [Query.CloseBracket].
+//
+// OR short-circuits when the previous condition is true, except for JOIN conditions.
 func (q *Query) Or() *Query {
 	q.nextOp = opOR
 	return q
@@ -1392,9 +1400,18 @@ func (q *Query) putSetObjectBytesArray(field string, values [][]byte) *Query {
 	return q
 }
 
-// Set adds update field request for update query
+// Set adds update field request for update query.
+// An ArithmeticExpression value is set as an expression, the same as SetExpression(field, value.Expression).
 func (q *Query) Set(field string, values any) *Query {
 	switch v := values.(type) {
+	case ArithmeticExpression:
+		return q.SetExpression(field, v.Expression)
+	case *ArithmeticExpression:
+		if v == nil {
+			q.setErr(errQueryNilExpression)
+			return q
+		}
+		return q.SetExpression(field, v.Expression)
 	case int:
 		q.putSetHeader(field, queryUpdateField, false)
 		q.ser.PutVarCUInt(1).PutVarUInt(0)

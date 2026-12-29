@@ -78,6 +78,12 @@ func TestSetDefaultQueryDebug(t *testing.T) {
 		assert.True(t, found)
 	}
 
+	// The subtests change the 'namespaces' item of #config, so the tests that run later get it back as it was.
+	origCfg, _ := getCurrentNsConfig(t)
+	origNamespaces := append([]reindexer.DBNamespacesConfig(nil), *origCfg.Namespaces...)
+	origCfg.Namespaces = &origNamespaces
+	t.Cleanup(func() { setNsConfig(t, origCfg) })
+
 	t.Run("set debug level to exist ns config", func(t *testing.T) {
 		const ns = testConfigNs
 
@@ -85,14 +91,15 @@ func TestSetDefaultQueryDebug(t *testing.T) {
 			WhereString("type", reindexer.EQ, "namespaces").
 			Exec().FetchOne()
 		require.NoError(t, err)
+		// The fields are 32-bit integers in the core.
 		nsCfgExp := reindexer.DBNamespacesConfig{
 			Namespace:               ns,
 			LogLevel:                "trace",
 			JoinCacheMode:           "on",
-			CopyPolicyMultiplier:    rand.Int(),
-			TxSizeToAlwaysCopy:      rand.Int(),
-			OptimizationTimeout:     rand.Int(),
-			OptimizationSortWorkers: rand.Int(),
+			CopyPolicyMultiplier:    3,
+			TxSizeToAlwaysCopy:      7,
+			OptimizationTimeout:     11,
+			OptimizationSortWorkers: 2,
 			WALSize:                 200000 + rand.Int63n(1000000),
 		}
 		dbCfg := item.(*reindexer.DBConfigItem)

@@ -3,23 +3,27 @@
 #include "cluster/logger.h"
 #include "core/reindexer_impl/reindexerimpl.h"
 #include "net/cproto/cproto.h"
+#include "tools/scope_guard.h"
 
 namespace reindexer {
 namespace cluster {
 
 constexpr auto kLeaderNsResyncInterval = std::chrono::milliseconds(1000);
 
-RoleSwitcher::RoleSwitcher(SharedSyncState& syncState, SynchronizationList& syncList, ReindexerImpl& thisNode,
-						   const ReplicationStatsCollector& statsCollector, const Logger& l)
-	: sharedSyncState_(syncState), thisNode_(thisNode), statsCollector_(statsCollector), syncList_(syncList), log_(l) {
+RoleSwitcher::RoleSwitcher(UpdatesQueuePair<updates::UpdateRecord>& updatesQueue, SharedSyncState& syncState, SynchronizationList& syncList,
+						   ReindexerImpl& thisNode, const ReplicationStatsCollector& statsCollector, const Logger& l)
+	: updatesQueue_(updatesQueue),
+	  sharedSyncState_(syncState),
+	  thisNode_(thisNode),
+	  statsCollector_(statsCollector),
+	  syncList_(syncList),
+	  log_(l) {
 	leaderResyncTimer_.set(loop_);
 	roleSwitchAsync_.set(loop_);
 }
 
 void RoleSwitcher::Run(std::vector<DSN>&& dsns, RoleSwitcher::Config&& cfg) {
 	cfg_ = std::move(cfg);
-	// A restarted replicator must synchronize again even if it is elected to the same role.
-	curRole_ = RaftInfo::Role::None;
 	client::ReindexerConfig clientCfg;
 	clientCfg.NetTimeout = cfg_.netTimeout;
 	clientCfg.EnableCompression = cfg_.enableCompression;
@@ -34,7 +38,6 @@ void RoleSwitcher::Run(std::vector<DSN>&& dsns, RoleSwitcher::Config&& cfg) {
 	for (auto&& dsn : dsns) {
 		nodes_.emplace_back(Node{std::move(dsn), client::CoroReindexer{clientCfg}});
 	}
-	assert(cfg_.onRoleSwitchDone);
 
 	roleSwitchAsync_.set([this](net::ev::async&) {
 		// NOLINTNEXTLINE(bugprone-exception-escape) TODO: Currently there are no good ways to recover, crash is intended
@@ -55,26 +58,49 @@ void RoleSwitcher::Run(std::vector<DSN>&& dsns, RoleSwitcher::Config&& cfg) {
 		}
 	});
 	loop_.run();
+	leaderResyncTimer_.stop();
 	roleSwitchAsync_.stop();
 }
 
-void RoleSwitcher::OnRoleChanged() noexcept {
+void RoleSwitcher::OnRoleChanged(RaftInfo::Role role, int leaderId) noexcept {
 	lock_guard lck(mtx_);
-	if (syncer_) {
-		syncer_->Terminate();
+	const RaftInfo info{.leaderId = leaderId, .role = role};
+	const auto previous = sharedSyncState_.GetRolesPair().second.info;
+	if (terminate_ || previous == info) {
+		return;
 	}
-	roleSwitchAsync_.send();
-}
-
-void RoleSwitcher::SetTerminationFlag(bool val) noexcept {
-	lock_guard lck(mtx_);
-	terminate_ = val;
-	if (val) {
+	if (previous.role == RaftInfo::Role::Leader) {
+		updatesQueue_.GetSyncQueue()->SetWritable(false, Error(errUpdateReplication, "Role was switched to {}", RaftInfo::RoleToStr(role)));
+	}
+	if (sharedSyncState_.SetRole(info)) {
 		if (syncer_) {
 			syncer_->Terminate();
 		}
 		roleSwitchAsync_.send();
 	}
+}
+
+void RoleSwitcher::RequestElectionsRestart(uint64_t epoch, std::atomic<bool>& restartElections) noexcept {
+	lock_guard lck(mtx_);
+	const auto permission = sharedSyncState_.GetRaftReplPermission();
+	if (!terminate_ && permission.error.ok() && permission.epoch == epoch) {
+		restartElections = true;
+	}
+}
+
+void RoleSwitcher::SetTerminationFlag(bool val) noexcept {
+	lock_guard lck(mtx_);
+	if (!val) {
+		terminate_ = false;
+		return;
+	}
+	updatesQueue_.GetSyncQueue()->SetWritable(false, Error(errUpdateReplication, "Cluster is not running"));
+	sharedSyncState_.SetTerminated();
+	terminate_ = true;
+	if (syncer_) {
+		syncer_->Terminate();
+	}
+	roleSwitchAsync_.send();
 }
 
 void RoleSwitcher::await() {
@@ -99,30 +125,27 @@ void RoleSwitcher::notify() {
 void RoleSwitcher::terminate() { awaitCh_.close(); }
 
 void RoleSwitcher::handleRoleSwitch() {
-	auto rolesPair = sharedSyncState_.GetRolesPair();
-	auto& newState = rolesPair.second;
-	auto& curState = rolesPair.first;
-	while (newState != curState && !terminate_) {
-		logInfo("{}: onRoleSwitchAsync: {}({}) -> {}({})", cfg_.serverId, RaftInfo::RoleToStr(curState.role), curState.leaderId,
-				RaftInfo::RoleToStr(newState.role), newState.leaderId);
-
-		// Set DB status
-		ClusterRoleStatus status;
-		switch (newState.role) {
-			case RaftInfo::Role::None:
-			case RaftInfo::Role::Leader:
-				status.role = ClusterOperationStatus::Role::None;  // -V1048
-				break;
-			case RaftInfo::Role::Follower:
-				status.role = ClusterOperationStatus::Role::ClusterReplica;
-				break;
-			case RaftInfo::Role::Candidate:
-				status.role = (curState.role == RaftInfo::Role::Leader) ? ClusterOperationStatus::Role::None
-																		: ClusterOperationStatus::Role::ClusterReplica;
-				break;
+	auto [applied, target] = sharedSyncState_.GetRolesPair();
+	if (applied == target) {
+		return;
+	}
+	if (leaderResyncTimer_.is_active()) {
+		leaderResyncTimer_.stop();
+		logInfo("{}: Leader resync timer was canceled (epoch {})", cfg_.serverId, applied.epoch);
+	}
+	while (!terminate_) {
+		// Finishing the previous sync will wake us up again. Follower and Candidate can proceed in the meantime.
+		if (target.info.role == RaftInfo::Role::Leader && leaderResyncWg_.wait_count()) {
+			return;
 		}
-		status.leaderId = newState.leaderId;
-		thisNode_.setClusterOperationStatus(std::move(status), ctx_);
+		logInfo("{}: onRoleSwitchAsync: {}({}) -> {}({})", cfg_.serverId, RaftInfo::RoleToStr(applied.info.role), applied.info.leaderId,
+				RaftInfo::RoleToStr(target.info.role), target.info.leaderId);
+
+		const bool replica = target.info.role == RaftInfo::Role::Follower ||
+							 (target.info.role == RaftInfo::Role::Candidate && applied.epoch == target.epoch);
+		const ClusterRoleStatus status{.leaderId = target.info.leaderId,
+									   .role = replica ? ClusterRoleStatus::Role::ClusterReplica : ClusterRoleStatus::Role::None};
+		thisNode_.setClusterOperationStatus(ClusterRoleStatus(status), ctx_);
 
 		if (cfg_.namespaces.empty()) {
 			std::vector<std::string> namespaces;
@@ -130,59 +153,49 @@ void RoleSwitcher::handleRoleSwitch() {
 			auto err = thisNode_.EnumNamespaces(nsDefs, EnumNamespacesOpts().OnlyNames().HideTemporary().HideSystem(), ctx_);
 			if (!err.ok()) {
 				logInfo("{}: onRoleSwitchAsync error: {}", cfg_.serverId, err.what());
+				throw err;
 			}
 			namespaces.reserve(nsDefs.size());
 			for (auto& ns : nsDefs) {
 				namespaces.emplace_back(std::move(ns.name));
 			}
-			switchNamespaces(newState, namespaces);
+			switchNamespaces(target.info.role, status, namespaces);
 		} else {
-			switchNamespaces(newState, cfg_.namespaces);
+			switchNamespaces(target.info.role, status, cfg_.namespaces);
 		}
 
+		syncList_.Clear();
+		lock_guard lck(mtx_);
 		if (terminate_) {
 			return;
 		}
-		curState = newState;
-		syncList_.Clear();
-		newState = sharedSyncState_.TryTransitRole(newState);
+		const auto requested = sharedSyncState_.TryTransitRole(target);
+		if (requested != target) {
+			target = requested;
+			continue;
+		}
+		if (target.info.role == RaftInfo::Role::Leader) {
+			updatesQueue_.GetSyncQueue()->SetWritable(true, Error());
+		}
+		break;
 	}
 
-	if (curRole_ != newState.role && !terminate_) {
-		handleInitialSync(newState.role);
-		curRole_ = newState.role;
+	if (applied != target && !terminate_) {
+		handleInitialSync(target);
 	}
 }
 
 template <typename ContainerT>
-void RoleSwitcher::switchNamespaces(const RaftInfo& newState, const ContainerT& namespaces) noexcept {
+void RoleSwitcher::switchNamespaces(RaftInfo::Role role, ClusterRoleStatus status, const ContainerT& namespaces) noexcept {
 	for (auto& nsName : namespaces) {
 		if (terminate_) {
 			return;
 		}
 		try {
-			// 0) Mark local namespaces with new leader data
-			auto nsPtr = thisNode_.getNamespaceNoThrow(nsName, ctx_);
-			if (nsPtr) {
-				ClusterRoleStatus status;
-				switch (newState.role) {
-					case RaftInfo::Role::None:
-					case RaftInfo::Role::Leader:
-						status.role = ClusterOperationStatus::Role::None;  // -V1048
-						break;
-					case RaftInfo::Role::Follower:
-						status.role = ClusterOperationStatus::Role::ClusterReplica;
-						break;
-					case RaftInfo::Role::Candidate:
-						status.role = (curRole_ == RaftInfo::Role::Leader) ? ClusterOperationStatus::Role::None
-																		   : ClusterOperationStatus::Role::ClusterReplica;
-						break;
-				}
-				status.leaderId = newState.leaderId;
-				logInfo("{}: Setting new role '{}' and leader id {} for '{}'", cfg_.serverId, RaftInfo::RoleToStr(newState.role),
-						status.leaderId, nsName);
-
-				nsPtr->SetClusterOperationStatus(std::move(status), ctx_);
+			if (auto nsPtr = thisNode_.getNamespaceNoThrow(nsName, ctx_)) {
+				logInfo("{}: Setting new role '{}' and leader id {} for '{}'", cfg_.serverId, RaftInfo::RoleToStr(role), status.leaderId,
+						nsName);
+				nsPtr->SetClusterOperationStatus(ClusterRoleStatus(status), ctx_);
 			}
 		} catch (std::exception& err) {
 			logWarn("{}: Role switch error for '{}' namespace: {}", cfg_.serverId, nsName, err.what());
@@ -190,64 +203,77 @@ void RoleSwitcher::switchNamespaces(const RaftInfo& newState, const ContainerT& 
 	}
 }
 
-void RoleSwitcher::handleInitialSync(RaftInfo::Role newRole) {
-	auto leaderSyncFn = [this](net::ev::timer& timer, int) {
-		assert(leaderResyncWg_.wait_count() == 0);
+void RoleSwitcher::handleInitialSync(RoleState state) {
+	logInfo("{}: got new role: '{}'", cfg_.serverId, RaftInfo::RoleToStr(state.info.role));
+	if (state.info.role != RaftInfo::Role::Leader) {
+		return;
+	}
+	synchronizedNodes_.assign(nodes_.size(), SynchronizationList::kEmptyID);
+	auto leaderSyncFn = [this, epoch = state.epoch](net::ev::timer&, int) {
+		if (terminate_ || !sharedSyncState_.IsLeader(epoch)) {
+			return;
+		}
+		assertrx_dbg(leaderResyncWg_.wait_count() == 0);
 		// NOLINTNEXTLINE(bugprone-exception-escape) TODO: Currently there are no good ways to recover, crash is intended
-		loop_.spawn(leaderResyncWg_, [this, &timer]() noexcept {
-			try {
-				connectNodes();
-				initialLeadersSync();
-				disconnectNodes();
-			} catch (const Error& e) {
-				Error err = e;	// MSVC19 in our CI can not handle cath in lambda without this
-				disconnectNodes();
-
-				if (!timerIsCanceled_ && !terminate_) {
-					double interval = std::chrono::duration_cast<std::chrono::milliseconds>(kLeaderNsResyncInterval).count();
-					timer.start(interval / 1000);
-					logWarn("{}: Leader's sync failed. Last error is: {}. New sync was scheduled in {} ms", cfg_.serverId, err.what(),
-							std::chrono::duration_cast<std::chrono::milliseconds>(kLeaderNsResyncInterval).count());
-				}
+		loop_.spawn(leaderResyncWg_, [this, epoch]() noexcept {
+			auto wakeSwitcher = MakeScopeGuard([this]() noexcept { roleSwitchAsync_.send(); });
+			if (!sharedSyncState_.IsLeader(epoch)) {
 				return;
 			}
+			Error err;
+			try {
+				connectNodes();
+				initialLeadersSync(epoch);
+			} catch (Error& e) {
+				err = std::move(e);
+			}
+			disconnectNodes();
 
-			logInfo("{}: Leader's resync done", cfg_.serverId);
-			statsCollector_.OnSyncStateChanged(ReplicationStatCounter::kLeaderUID, NodeStats::SyncState::OnlineReplication);
-			cfg_.onRoleSwitchDone();
+			lock_guard lck(mtx_);
+			if (!sharedSyncState_.IsLeader(epoch)) {
+				return;
+			}
+			if (err.ok()) {
+				statsCollector_.OnSyncStateChanged(ReplicationStatCounter::kLeaderUID, NodeStats::SyncState::OnlineReplication);
+				logInfo("{}: Leader's resync done", cfg_.serverId);
+			} else {
+				leaderResyncTimer_.start(std::chrono::duration<double>(kLeaderNsResyncInterval).count());
+				logWarn("{}: Leader's sync failed. Last error is: {}. New sync was scheduled in {} ms", cfg_.serverId, err.what(),
+						kLeaderNsResyncInterval.count());
+			}
 		});
 	};
 	leaderResyncTimer_.set(leaderSyncFn);
+	logInfo("{}: Leader resync has begun", cfg_.serverId);
+	statsCollector_.OnSyncStateChanged(ReplicationStatCounter::kLeaderUID, NodeStats::SyncState::InitialLeaderSync);
+	roleSwitchTm_ = steady_clock_w::now();
+	leaderSyncFn(leaderResyncTimer_, 0);
+}
 
-	logInfo("{}: got new role: '{}'", cfg_.serverId, RaftInfo::RoleToStr(newRole));
-	if (newRole == RaftInfo::Role::Leader) {
-		logInfo("{}: Leader resync has begun", cfg_.serverId);
-		statsCollector_.OnSyncStateChanged(ReplicationStatCounter::kLeaderUID, NodeStats::SyncState::InitialLeaderSync);
-		timerIsCanceled_ = false;
-		roleSwitchTm_ = steady_clock_w::now();
-		leaderSyncFn(leaderResyncTimer_, 0);
-	} else {
-		if (curRole_ == RaftInfo::Role::Leader) {
-			logInfo("{}: Leader resync timer was canceled", cfg_.serverId);
-			timerIsCanceled_ = true;
-			leaderResyncTimer_.stop();
-			leaderResyncWg_.wait();
-		}
-		cfg_.onRoleSwitchDone();
+void RoleSwitcher::checkLeader(uint64_t epoch) const {
+	if (!sharedSyncState_.IsLeader(epoch)) {
+		throw Error(errCanceled, "Leadership changed during initial sync");
 	}
 }
 
-void RoleSwitcher::initialLeadersSync() {
+auto RoleSwitcher::registerSyncer(LeaderSyncer& syncer, uint64_t epoch) {
+	lock_guard lck(mtx_);
+	checkLeader(epoch);
+	syncer_ = &syncer;
+	return MakeScopeGuard([this]() noexcept {
+		lock_guard lck(mtx_);
+		syncer_ = nullptr;
+	});
+}
+
+void RoleSwitcher::initialLeadersSync(uint64_t epoch) {
 	Error lastErr;
 	coroutine::wait_group leaderSyncWg;
-	std::vector<int64_t> synchronizedNodes(nodes_.size(), SynchronizationList::kEmptyID);
 	elist<LeaderSyncQueue::Entry> syncQueue;
 
-	NsNamesHashSetT nsList;
-	if (cfg_.namespaces.size()) {
-		nsList = cfg_.namespaces;
-	} else {
-		nsList = collectNsNames();
+	auto nsList = cfg_.namespaces.empty() ? collectNsNames() : cfg_.namespaces;
+	if (!sharedSyncState_.ExcludeSynchronizedNamespacesFrom(nsList, epoch)) {
+		throw Error(errCanceled, "Leadership changed during initial sync");
 	}
 
 	std::optional<AsyncReplConfigSource> newestConfig;
@@ -256,30 +282,31 @@ void RoleSwitcher::initialLeadersSync() {
 		try {
 			newestConfig = getNewestAsyncReplConfig();
 		} catch (std::exception& e) {
-			lastErr = e;
+			lastErr = std::move(e);
 		}
 	});
-	std::vector<size_t> snapshotsOnNode(nodes_.size(), 0);
 	for (auto& ns : nsList) {
 		logInfo("{}: Leader's resync timer: create coroutine for '{}'", cfg_.serverId, ns);
 		// NOLINTNEXTLINE(rx-perf-lambda-to-std-function-allocation)
-		loop_.spawn(leaderSyncWg, [this, &lastErr, &ns, &syncQueue]() mutable noexcept {
+		loop_.spawn(leaderSyncWg, [this, epoch, &lastErr, &ns, &syncQueue]() mutable noexcept {
 			try {
-				auto err = getNodesListForNs(ns, syncQueue);
+				auto err = getNodesListForNs(ns, epoch, syncQueue);
 				if (!err.ok()) {
 					lastErr = std::move(err);
 				}
-			} catch (...) {
+			} catch (std::exception& e) {
 				assert(false);
+				lastErr = std::move(e);
 			}
 		});
 	}
 	leaderSyncWg.wait();
+	checkLeader(epoch);
 	if (!lastErr.ok()) {
 		throw lastErr;
 	}
 	if (newestConfig.has_value()) {
-		applyNewestAsyncReplConfig(*newestConfig);
+		applyNewestAsyncReplConfig(*newestConfig, epoch);
 	}
 
 	constexpr auto kMaxThreadsCount = 32;
@@ -294,57 +321,57 @@ void RoleSwitcher::initialLeadersSync() {
 		size_t(syncThreadsCount),
 		cfg_.maxConcurrentSnapshotsPerNode > 0 ? size_t(cfg_.maxConcurrentSnapshotsPerNode) : net::cproto::kMaxConcurentSnapshots,
 		cfg_.enableCompression,
-		cfg_.netTimeout};
+		cfg_.netTimeout,
+		epoch};
 
-	for (size_t nodeId = 0; nodeId < synchronizedNodes.size(); ++nodeId) {
-		for (auto& e : syncQueue) {
+	// A retry skips already synchronized namespaces. Keep the nodes excluded by earlier attempts in this epoch.
+	for (size_t nodeId = 0; nodeId < synchronizedNodes_.size(); ++nodeId) {
+		for (const auto& e : syncQueue) {
 			if (std::find(e.nodes.begin(), e.nodes.end(), nodeId) == e.nodes.cend()) {
-				synchronizedNodes[nodeId] = SynchronizationList::kUnsynchronizedID;
-				continue;
+				synchronizedNodes_[nodeId] = SynchronizationList::kUnsynchronizedID;
+				break;
 			}
 		}
 	}
 	{
-		unique_lock lck(mtx_);
-		if (terminate_) {
-			throw Error(errCanceled, "Terminated");
-		}
-		syncer_ = std::make_unique<LeaderSyncer>(syncerCfg, log_);
-		lck.unlock();
+		LeaderSyncer syncer(syncerCfg, log_);
+		auto guard = registerSyncer(syncer, epoch);
 		logInfo("{}: Syncing namespaces from remote nodes", cfg_.serverId);
-		lastErr = syncer_->Sync(std::move(syncQueue), sharedSyncState_, thisNode_, statsCollector_);
+		lastErr = syncer.Sync(std::move(syncQueue), sharedSyncState_, thisNode_, statsCollector_);
 		logInfo("{}: Sync namespaces from remote nodes done: {}", cfg_.serverId, lastErr.ok() ? "OK" : lastErr.what());
-		lck.lock();
-		syncer_.reset();
-		lck.unlock();
 	}
 	if (!lastErr.ok()) {
 		throw lastErr;
 	}
-	syncList_.Init(std::move(synchronizedNodes));
-	assert(!sharedSyncState_.IsInitialSyncDone());
-	sharedSyncState_.MarkSynchronized();
+	lock_guard lck(mtx_);
+	checkLeader(epoch);
+	syncList_.Init(std::move(synchronizedNodes_));
+	if (!sharedSyncState_.MarkSynchronized(epoch)) {
+		throw Error(errCanceled, "Leadership changed during initial sync");
+	}
 	statsCollector_.OnInitialSyncDone(std::chrono::duration_cast<std::chrono::microseconds>(steady_clock_w::now() - roleSwitchTm_));
 }
 
 // Stop and Configure(replication) await this thread, holding the lock, which may be awaited by the config's writer.
 // The rejected config does not block the cluster's writes, but stops the replication to 'nodes'
-void RoleSwitcher::applyNewestAsyncReplConfig(const AsyncReplConfigSource& newest) {
-	if (terminate_) {
-		throw Error(errCanceled, "Terminated");
-	}
+void RoleSwitcher::applyNewestAsyncReplConfig(const AsyncReplConfigSource& newest, uint64_t epoch) noexcept {
 	logInfo("{}: Applying the newest async replication config of the cluster (source ID: {})", cfg_.serverId, newest.sourceId);
-	const RdxDeadlineContext lockCtx(cfg_.netTimeout, &terminateCtx_);
 	try {
-		thisNode_.asyncReplConfig_.ApplyClusterPart(newest, RdxContext(lsn_t(), &lockCtx));
-		// The initial sync may be repeated
-		sharedSyncState_.ResetRejectedAsyncReplConfig();
-	} catch (const std::exception& e) {
-		if (terminate_) {
-			throw Error(errCanceled, "Terminated");
+		const RdxDeadlineContext lockCtx(cfg_.netTimeout, &terminateCtx_);
+		const RdxContext ctx(lsn_t(), &lockCtx);
+		AsyncReplConfigManager::Lock lck(thisNode_.asyncReplConfig_, ctx);
+		if (!sharedSyncState_.IsLeader(epoch)) {
+			lck.UnlockWithoutPublish();
+			return;
 		}
-		logError("{}: Unable to apply the newest async replication config: {}", cfg_.serverId, e.what());
-		sharedSyncState_.SetRejectedAsyncReplConfig({.sourceId = newest.sourceId, .cause = Error(e)});
+		thisNode_.asyncReplConfig_.ApplyClusterPart(newest, RdxContext());
+		// The initial sync may be repeated
+		sharedSyncState_.ResetRejectedAsyncReplConfig(epoch);
+	} catch (std::exception& e) {
+		if (sharedSyncState_.IsLeader(epoch)) {
+			logError("{}: Unable to apply the newest async replication config: {}", cfg_.serverId, e.what());
+			sharedSyncState_.SetRejectedAsyncReplConfig({.sourceId = newest.sourceId, .cause = std::move(e)}, epoch);
+		}
 	}
 }
 
@@ -417,26 +444,30 @@ Error RoleSwitcher::awaitRoleSwitchForNamespace(client::CoroReindexer& client, c
 		loop_.sleep(kRoleSwitchStepTime);
 		auto [cur, next] = sharedSyncState_.GetRolesPair();
 		if (cur != next) {
-			return Error(errCanceled, "New role switch was scheduled ({} -> {}) during the sync", RaftInfo::RoleToStr(cur.role),
-						 RaftInfo::RoleToStr(next.role));
+			return Error(errCanceled, "New role switch was scheduled ({} -> {}) during the sync", RaftInfo::RoleToStr(cur.info.role),
+						 RaftInfo::RoleToStr(next.info.role));
 		}
-		if (cur.role != RaftInfo::Role::Leader) {
-			return Error(errCanceled, "Role was switch to {} during the sync", RaftInfo::RoleToStr(cur.role));
+		if (cur.info.role != RaftInfo::Role::Leader) {
+			return Error(errCanceled, "Role was switch to {} during the sync", RaftInfo::RoleToStr(cur.info.role));
 		}
 	} while (true);
 }
 
-Error RoleSwitcher::getNodesListForNs(const NamespaceName& nsName, elist<LeaderSyncQueue::Entry>& syncQueue) {
+Error RoleSwitcher::getNodesListForNs(const NamespaceName& nsName, uint64_t epoch, elist<LeaderSyncQueue::Entry>& syncQueue) {
 	// 1) Find most recent data among all the followers
 	LeaderSyncQueue::Entry nsEntry;
 	nsEntry.nsName = nsName;
+	bool hasLocal = false;
 	{
 		ReplicationStateV2 state;
 		auto err = thisNode_.GetReplState(nsEntry.nsName, state, ctx_);
 		if (err.ok()) {
+			hasLocal = true;
 			nsEntry.localLsn = nsEntry.latestLsn = ExtendedLsn(state.nsVersion, state.lastLsn);
 			nsEntry.localData.checksum = state.checksum;
 			nsEntry.localData.count = state.dataCount;
+		} else if (err.code() != errNotFound) {
+			return err;
 		}
 		logInfo("{}: Begin leader's sync for '{}'. Ns version: {}, lsn: {}", cfg_.serverId, nsEntry.nsName, nsEntry.localLsn.NsVersion(),
 				nsEntry.localLsn.LSN());
@@ -454,6 +485,9 @@ Error RoleSwitcher::getNodesListForNs(const NamespaceName& nsName, elist<LeaderS
 		});
 	}
 	lwg.wait();
+	if (!sharedSyncState_.IsLeader(epoch)) {
+		return Error(errCanceled, "Leadership changed during initial sync");
+	}
 
 	for (int id = 0; size_t(id) < nodes_.size(); ++id) {
 		// TODO: Currently there are no good ways to recover, crash is intended
@@ -499,11 +533,17 @@ Error RoleSwitcher::getNodesListForNs(const NamespaceName& nsName, elist<LeaderS
 	if (responses < consensusCnt) {
 		return Error(errClusterConsensus, "Unable to get enough responses. Got {} out of {}", responses, consensusCnt);
 	}
-	if (nsEntry.IsLocal()) {
+	if (!hasLocal && nsEntry.nodes.empty()) {
+		// The namespace may appear on a subsequent retry.
+		return {};
+	}
+	if (hasLocal && nsEntry.IsLocal()) {
 		SyncTimeCounter timeCounter(SyncTimeCounter::Type::InitialWalSync, statsCollector_);
 		logInfo("{}: Local namespace '{}' is up-to-date (ns version: {}, lsn: {})", cfg_.serverId, nsEntry.nsName,
 				nsEntry.localLsn.NsVersion(), nsEntry.localLsn.LSN());
-		sharedSyncState_.MarkSynchronized(std::move(nsEntry.nsName));
+		if (!sharedSyncState_.MarkSynchronized(std::move(nsEntry.nsName), epoch)) {
+			return Error(errCanceled, "Leadership changed during initial sync");
+		}
 	} else {
 		logInfo("{}: '{}'. Local ns version: {}, local lsn: {}, latest ns version: {}, latest lsn: {}", cfg_.serverId, nsName,
 				nsEntry.localLsn.NsVersion(), nsEntry.localLsn.LSN(), nsEntry.latestLsn.NsVersion(), nsEntry.latestLsn.LSN());

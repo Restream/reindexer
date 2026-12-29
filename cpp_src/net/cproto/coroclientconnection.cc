@@ -236,6 +236,9 @@ Error CoroClientConnection::login(std::vector<char>& buf) {
 	if (conn_.state() == manual_connection::conn_state::init) {
 		assertrx(buf.size() == 0);
 		readWg_.wait();
+		if (terminate_) {
+			return Error(errNetwork, "Connection closed");
+		}
 		++connectAttempt_;
 		int ret = 0;
 		std::string dbName;
@@ -267,11 +270,7 @@ Error CoroClientConnection::login(std::vector<char>& buf) {
 		if (dbName[0] == '/') {
 			dbName = dbName.substr(1);
 		}
-#ifdef WIN32
-		enableCompression_ = false;	 // Disable compression on Windows #1823
-#else
 		enableCompression_ = connectData_.opts.enableCompression;
-#endif
 
 		requestDedicatedThread_ = connectData_.opts.requestDedicatedThread;
 		Args args = {Arg{p_string(&userName)},
@@ -387,7 +386,9 @@ void CoroClientConnection::writerRoutine() {
 			if (mch.first.requiredLoginTs.has_value() && mch.first.requiredLoginTs != LoginTs()) {
 				recycleChunk(std::move(mch.first.data));
 				auto& c = rpcCalls_[mch.first.seq % rpcCalls_.size()];
-				if (c.used && c.rspCh.opened() && !c.rspCh.full()) {
+				// Report the error only if the original caller is still waiting.
+				// Another request may have reused the slot.
+				if (!mch.first.noReply && c.used && c.seq == mch.first.seq && c.rspCh.opened() && !c.rspCh.full()) {
 					c.rspCh.push(Error(
 						errNetwork, "Connection was broken and all associated snapshots, queryresults and transaction were invalidated"));
 				}
@@ -545,6 +546,29 @@ void CoroClientConnection::sendCloseResults(const CProtoHeader& hdr, const CoroR
 		return;
 	}
 	switch (hdr.cmd) {
+		case kCmdGetSnapshot: {
+			const auto args{ans.GetArgs()};
+			// The server closes the snapshot when it sends the last chunk.
+			if (args.size() > 1 && args[1].As<int64_t>() > 1) {
+				const auto err{callNoReply({kCmdFetchSnapshot, connectData_.opts.keepAliveTimeout, milliseconds(0), lsn_t(), -1,
+											ShardingKeyType::NotSetShard, nullptr, false},
+										   hdr.seq, {Arg{args[0].As<int>()}, Arg{int64_t{-1}}})};
+				if (!err.ok()) {
+					fprintf(stderr, "reindexer error: unable to close snapshot: %s\n", err.what());
+				}
+			}
+		} break;
+		case kCmdStartTransaction: {
+			const auto args{ans.GetArgs()};
+			if (!args.empty()) {
+				const auto err{callNoReply({kCmdRollbackTx, connectData_.opts.keepAliveTimeout, milliseconds(0), lsn_t(), -1,
+											ShardingKeyType::NotSetShard, nullptr, false},
+										   hdr.seq, {Arg{args[0].As<int64_t>()}})};
+				if (!err.ok()) {
+					fprintf(stderr, "reindexer error: unable to rollback transaction: %s\n", err.what());
+				}
+			}
+		} break;
 		case kCmdCommitTx:
 		case kCmdModifyItem:
 		case kCmdDeleteQuery:
@@ -592,9 +616,9 @@ void CoroClientConnection::deadlineRoutine() {
 			if (!c.used) {
 				continue;
 			}
-			bool expired = (c.deadline.time_since_epoch().count() && c.deadline <= now_);
-			bool canceled = (c.cancelCtx && c.cancelCtx->IsCancelable() && (c.cancelCtx->GetCancelType() == CancelType::Explicit));
-			if (expired || canceled) {
+			const CancelType cancelType{c.cancelCtx && c.cancelCtx->IsCancelable() ? c.cancelCtx->GetCancelType() : CancelType::None};
+			const bool expired{(c.deadline.time_since_epoch().count() && c.deadline <= now_) || cancelType == CancelType::Timeout};
+			if (expired || cancelType == CancelType::Explicit) {
 				if (c.rspCh.opened() && !c.rspCh.full()) {
 					c.rspCh.push(Error(expired ? errTimeout : errCanceled, expired ? "Request deadline exceeded" : "Canceled"));
 				}

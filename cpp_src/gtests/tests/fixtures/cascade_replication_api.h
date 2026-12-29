@@ -2,7 +2,6 @@
 #include <chrono>
 #include "quantization_helpers.h"
 #include "servercontrol.h"
-#include "tools/fsops.h"
 
 namespace reindexer_tests {
 

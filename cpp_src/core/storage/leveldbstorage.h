@@ -44,17 +44,29 @@ private:
 };
 
 class [[nodiscard]] LevelDbBatchBuffer final : public UpdatesCollection {
+	// WriteBatch starts with a fixed64 sequence number and a fixed32 record count.
+	static constexpr size_t kHeaderSize = sizeof(uint64_t) + sizeof(uint32_t);
+
 public:
 	void Put(std::string_view key, std::string_view value) override {
 		batchWrite_.Put(leveldb::Slice(key.data(), key.size()), leveldb::Slice(value.data(), value.size()));
+		dataSize_ += kMaxPutOverhead + key.size() + value.size();
 	}
-	void Remove(std::string_view key) override { batchWrite_.Delete(leveldb::Slice(key.data(), key.size())); }
-	void Clear() override { batchWrite_.Clear(); }
+	void Remove(std::string_view key) override {
+		batchWrite_.Delete(leveldb::Slice(key.data(), key.size()));
+		dataSize_ += kMaxRemoveOverhead + key.size();
+	}
+	size_t DataSize() const noexcept override { return dataSize_; }
 	void Id(uint64_t id) noexcept override { batchId_ = id; }
 	uint64_t Id() const noexcept override { return batchId_; }
 
 private:
+	void clear() override {
+		batchWrite_.Clear();
+		dataSize_ = kHeaderSize;
+	}
 	leveldb::WriteBatch batchWrite_;
+	size_t dataSize_ = kHeaderSize;
 	friend class LevelDbStorage;
 	uint64_t batchId_;
 };
@@ -77,6 +89,7 @@ public:
 
 	std::string_view Key() const override;
 	std::string_view Value() const override;
+	Error Status() const noexcept override;
 
 	Comparator& GetComparator() override { return comparator_; }
 

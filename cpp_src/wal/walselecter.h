@@ -1,13 +1,12 @@
 #pragma once
 
-#include <cstdint>
-
 namespace reindexer {
 
 class NamespaceImpl;
 class LocalQueryResults;
 class RdxContext;
 struct SelectCtx;
+
 class [[nodiscard]] WALSelecter {
 public:
 	WALSelecter(const NamespaceImpl* ns, bool allowTxWithoutBegining);

@@ -5,7 +5,6 @@
 #include <sstream>
 #include "estl/lock.h"
 #include "estl/mutex.h"
-#include "tools/fsops.h"
 
 namespace reindexer {
 namespace debug {
@@ -37,7 +36,6 @@ static void print_assertion_message(std::ostream& sout) {
 #if RX_WITH_SLOW_RUNTIME && defined(__linux__)
 #include <sys/prctl.h>
 #endif
-#include <atomic>
 #include <cerrno>
 #include <limits>
 #include <span>
@@ -57,11 +55,11 @@ static void print_assertion_message(std::ostream& sout) {
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif	// _GNU_SOURCE
-#include <setjmp.h>
 #include <unwind.h>
 #if defined(__linux__)
+#include <setjmp.h>
 #include <sys/syscall.h>
-#include <ucontext.h>
+#include <atomic>
 #endif	// defined(__linux__)
 #endif	// REINDEX_WITH_UNWIND
 
@@ -655,6 +653,7 @@ crash_query_reporter_t backtrace_get_crash_query_reporter() {
 #elif defined(_WIN32) && defined(REINDEX_WITH_CPPTRACE)
 
 #include <windows.h>
+#include "tools/fsops.h"
 // Headers order matters: windows.h must be included before dbghelp.h
 #include <dbghelp.h>
 #undef min

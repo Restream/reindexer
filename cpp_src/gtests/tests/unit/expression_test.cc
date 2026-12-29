@@ -2,6 +2,7 @@
 #include <gmock/gmock.h>
 
 #include <algorithm>
+#include <functional>
 #include <limits>
 #include <numeric>
 #include <optional>
@@ -16,6 +17,7 @@
 #include "core/system_ns_names.h"
 #include "core/type_consts_helpers.h"
 #include "expression_api.h"
+#include "test_helpers.h"
 #include "yaml-cpp/yaml.h"
 
 namespace reindexer_tests {
@@ -33,7 +35,7 @@ static std::string LeftSubqueryConditionError(CondType cond, std::string_view ri
 }
 
 constexpr std::string_view kRangeWithLeftSubqueryError =
-	"Condition RANGE with a subquery on the left side requires two values on the right side";
+	"Condition RANGE with a subquery on the left side requires two values or a field on the right side";
 
 TEST_F(ExpressionApi, RejectsUpdateConstructs) {
 	EXPECT_ANY_THROW(std::ignore = ArithmeticExpression("1)"));
@@ -862,21 +864,7 @@ TEST_F(ExpressionApi, FlatArrayLenFieldNameWithQuote) {
 	expectIds(Query(kNs).Where(Query(kNs).Select(kFieldNameId).Where(kFieldNameId, CondEq, 2), CondAllSet,
 							   reindexer::functions::FunctionVariant{function}),
 			  {1});
-	{
-		reindexer::WrSerializer wser;
-		wser.PutVarUint(QueryFormatV2);
-		wser.PutVString(kNs);
-		wser.PutVarUint(QueryExpressions);
-		reindexer::expressions::Field{std::string{kFieldNameId}}.Serialize(wser);
-		wser.PutVarUint(OpAnd);
-		wser.PutVarUint(CondEq);
-		reindexer::expressions::Function{function}.Serialize(wser);
-		wser.PutVarUint(QueryEnd);
-		wser.PutVarUint(0);
-		wser.PutVarUint(0);
-		reindexer::Serializer ser{wser.Slice()};
-		expectIds(Query::Deserialize(ser, QueryFormatV2), {3});
-	}
+	expectIds(DeserializeComparison(kNs, std::string{kFieldNameId}, CondEq, function), {3});
 }
 
 TEST_F(ExpressionApi, FlatArrayLenCostCountsBothOperands) {
@@ -1280,8 +1268,9 @@ TEST_F(ExpressionApi, WhereSubqueryWithConstantExpression) {
 		EXPECT_EQ(SelectCount(Query::FromSQL(query.GetSQL())), count) << sql;
 		EXPECT_EQ(SelectCount(Query::FromJSON(query.GetJSON())), count) << sql;
 	}
-	const auto fieldErr = BuildError([&] { return Query(kNs).Where(firstIds(), CondRange, ArithmeticExpression("id")); });
-	EXPECT_EQ(fieldErr.whatStr(), kRangeWithLeftSubqueryError);
+	const auto fieldErr = SelectError(Query(kNs).Where(firstIds(), CondRange, ArithmeticExpression("id")));
+	EXPECT_EQ(fieldErr.code(), errQueryExec);
+	EXPECT_THAT(fieldErr.whatStr(), ::testing::HasSubstr("indexed field 'id' is not an array"));
 }
 
 TEST_F(ExpressionApi, SubqueryAgainstRowIndependentSide) {
@@ -1498,9 +1487,11 @@ TEST_F(ExpressionApi, ValuesOnTheLeftKeepWrittenCondition) {
 		});
 		EXPECT_EQ(err.whatStr(), "Condition ALLSET requires at least one value on the left side");
 	}
-	for (const std::string_view where : {"(SELECT id FROM values_left_other) RANGE arr", "5 LIKE (SELECT id FROM values_left_other)"}) {
-		const auto err = BuildError([&] { return sql(where); });
-		EXPECT_FALSE(err.ok()) << where;
+	expectIds(sql("(SELECT id FROM values_left_other) RANGE arr"), {1, 2, 3});
+	expectIds(sql("(SELECT id FROM values_left_other) RANGE jarr"), {1, 2, 3});
+	{
+		const auto err = BuildError([&] { return sql("5 LIKE (SELECT id FROM values_left_other)"); });
+		EXPECT_FALSE(err.ok());
 	}
 
 	const std::pair<std::string_view, std::vector<int>> constants[]{
@@ -1536,20 +1527,30 @@ TEST_F(ExpressionApi, ValuesOnTheLeftKeepWrittenCondition) {
 	for (const std::string_view where : {"flat_array_len(arr) LIKE 5", "flat_array_len(arr) LIKE (1, 2)"}) {
 		QueryResults qr;
 		const auto err = rt.reindexer->ExecSQL(fmt::format("SELECT * FROM {} WHERE {}", kNs, where), qr);
-		EXPECT_THAT(err.whatStr(), ::testing::HasSubstr("Condition LIKE is not supported by flat_array_len()")) << where;
+		EXPECT_THAT(err.whatStr(), ::testing::HasSubstr("Condition LIKE is not supported by arithmetic expressions in WHERE")) << where;
 	}
 	EXPECT_THAT(BuildError([&] { return sql("flat_array_len(arr) RANGE (1)"); }).whatStr(),
 				::testing::HasSubstr("Condition CondRange must have exact 2 argument, but 1 arguments were provided"));
 	expectIds(sql("(1, 3) > id*2"), {1});
 	expectIds(sql("id*2 < (1, 3)"), {1});
-	for (const std::string_view where : {"(1, 2) > id", "id > (1, 2)", "(1, 2) > flat_array_len(arr)", "flat_array_len(arr) < (1, 2)"}) {
+	for (const std::string_view where : {"(1, 2) > id", "id > (1, 2)"}) {
 		const auto err = BuildError([&] { return sql(where); });
 		EXPECT_THAT(err.whatStr(), ::testing::HasSubstr("must have exact 1 argument, but 2 arguments were provided")) << where;
 	}
-	for (const std::string_view where : {"flat_array_len(arr) ALLSET 2", "flat_array_len(arr) ALLSET (1, 2)"}) {
-		const auto err = SelectError(sql(where));
-		EXPECT_THAT(err.whatStr(), ::testing::HasSubstr("Condition ALLSET is not supported by flat_array_len()")) << where;
+	const std::pair<std::string_view, std::vector<int>> lengthAsExpression[]{
+		{"(1, 2) > {}", {4}},	{"{} < (1, 2)", {4}},		{"{} >= (1, 2)", {1, 2, 3}},
+		{"(3, 0) <= {}", all},	{"{} ALLSET 2", {1, 2, 3}}, {"{} ALLSET (2, 2)", {1, 2, 3}},
+		{"{} ALLSET (0)", {4}}, {"{} ALLSET (1, 2)", {}},
+	};
+	for (const std::string_view field : {"arr", "jarr"}) {
+		const auto length = fmt::format("flat_array_len({})", field);
+		for (const auto& [where, expected] : lengthAsExpression) {
+			expectIds(sql(fmt::format(fmt::runtime(where), length)), expected);
+			expectIds(sql(fmt::format(fmt::runtime(where), length + " + 0")), expected);
+		}
 	}
+	EXPECT_EQ(explainedComparator(sql("flat_array_len(arr) < (1, 2)")), Comparators{"flat_array_len(arr) < (1,2) | <"});
+	EXPECT_EQ(explainedComparator(sql("flat_array_len(arr) ALLSET 2")), Comparators{"flat_array_len(arr) ALLSET 2 | ALLSET"});
 	const std::pair<std::string_view, std::vector<int>> allSetByLength[]{
 		{"2 ALLSET flat_array_len(arr)", {1, 2, 3}},
 		{"(1, 2) ALLSET flat_array_len(arr)", {1, 2, 3}},
@@ -1558,16 +1559,79 @@ TEST_F(ExpressionApi, ValuesOnTheLeftKeepWrittenCondition) {
 	for (const auto& [where, expected] : allSetByLength) {
 		expectIds(sql(where), expected);
 	}
-	for (const std::string_view where : {"5 RANGE id", "5 RANGE id+1", "5 RANGE flat_array_len(arr)"}) {
+	{
+		const auto notArray = SelectError(sql("5 RANGE id"));
+		EXPECT_EQ(notArray.code(), errQueryExec);
+		EXPECT_THAT(notArray.whatStr(), ::testing::HasSubstr("indexed field 'id' is not an array"));
+	}
+	for (const std::string_view where : {"5 RANGE id+1", "5 RANGE flat_array_len(arr)"}) {
 		const auto err = BuildError([&] { return sql(where); });
-		EXPECT_THAT(err.whatStr(), ::testing::HasSubstr(
-									   "Condition RANGE with a value on the left side requires two values or a subquery on the right side"))
+		EXPECT_THAT(err.whatStr(),
+					::testing::HasSubstr(
+						"Condition RANGE with a value on the left side requires two values, a subquery or a field on the right side"))
 			<< where;
 	}
-	for (const std::string_view where :
-		 {"'a' = 'b'", "true = false", "'a' IN ('a', 'b')", "5 = 'a'", "(1, 2) = 'a'", "('a') = 'a'", "5 = null"}) {
+	const std::pair<std::string_view, std::vector<int>> bareLiterals[]{
+		{"'a' = 'a'", all},
+		{"'a' = 'b'", {}},
+		{"'b' > 'a'", all},
+		{"'10' > '9'", {}},
+		{"true = true", all},
+		{"true = false", {}},
+		{"false = false", all},
+		{"true = 1", all},
+		{"false = 0", all},
+		{"true = 'true'", all},
+		{"false = 'false'", all},
+		{"'a' IN ('a', 'b')", all},
+		{"'a' IN ('b', 'c')", {}},
+		{"('a') = 'a'", all},
+		{"'a' = ('a')", all},
+		{"5 = '5'", all},
+		{"'5' = 5", all},
+		{"5 IN ('5', '6')", all},
+		{"(1, 2) = '2'", all},
+		{"(1, '2') = 2", all},
+		{"5 = null", {}},
+		{"null = 5", {}},
+		{"null = null", {}},
+		{"null IN (null)", {}},
+		{"({1}) = ({1})", all},
+		{"({1}) = ({2})", {}},
+		{"{1} = {1}", all},
+		{"{1} = ({2})", {}},
+		{"{1,2} = {1,2}", all},
+		{"{1,2} = {2,1}", {}},
+		{"{1,2} = {1}", {}},
+		{"{1,2} = {'1','2'}", all},
+		{"{'1',2} = {1,'2'}", all},
+		{"{'1',2} = ({1,'2'})", all},
+		{"({1,2}) = {1,2}", all},
+		{"{1,5.22} = {'1','5.22'}", all},
+		{"{1,2} IN ({2,1}, {1,2})", all},
+		{"{1,2} IN ({2,1})", {}},
+		{"1.33 = 1.33", all},
+		{"1.33 = 1.333", {}},
+		{"1.33 > 1.32", all},
+		{"1.33 = '1.33'", all},
+		{"'1.33' = 1.33", all},
+		{"'1.33' = '1.330'", {}},
+		{"5.0 = 5", all},
+	};
+	for (const auto& [where, expected] : bareLiterals) {
+		expectIds(sql(where), expected);
+	}
+	for (const std::string_view where : {"5 = 'a'", "'a' = 5", "(1, 2) = 'a'", "{1,'a'} = {1,2}", "true = 'yes'"}) {
+		const auto err = SelectError(sql(where));
+		EXPECT_THAT(err.whatStr(), ::testing::HasSubstr("Can't convert")) << where;
+	}
+	{
+		const auto err = SelectError(sql("{1} = 1"));
+		EXPECT_THAT(err.whatStr(), ::testing::HasSubstr("Not comparable types")) << err.what();
+	}
+	for (const std::string_view where : {"({1},) = {1}", "(1,) = 1", "5 = (1,)", "(1, 2,) = id", "id IN (1, 2,)"}) {
 		const auto err = BuildError([&] { return sql(where); });
-		EXPECT_THAT(err.whatStr(), ::testing::HasSubstr("Expected field or index name")) << where;
+		EXPECT_THAT(err.whatStr(), ::testing::HasSubstr("Expected value after ',', but found ')' in query")) << where;
 	}
 }
 
@@ -1663,13 +1727,9 @@ TEST_F(ExpressionApi, SubqueryComparisonContracts) {
 
 	const std::pair<std::string_view, std::vector<int>> shapes[]{
 		{"empty", {-1}}, {"single", {3}}, {"multiple", {3, 4}}, {"duplicates", {1, 2}}};
-	const auto allSetByFunction = fails("Condition ALLSET is not supported by flat_array_len()");
-	const std::pair<std::string_view, const Outcome*> operands[]{{"id+0", nullptr}, {"flat_array_len(arr)", &allSetByFunction}};
-	for (const auto& [operand, allSetOverride] : operands) {
+	for (const std::string_view operand : {"id+0", "flat_array_len(arr)"}) {
 		for (const auto& c : cases) {
-			const bool overridden = allSetOverride && c.side == SubquerySide::Right && c.cond == CondAllSet;
-			const Outcome* expected[]{overridden ? allSetOverride : &c.empty, overridden ? allSetOverride : &c.single,
-									  overridden ? allSetOverride : &c.multiple, overridden ? allSetOverride : &c.duplicates};
+			const Outcome* expected[]{&c.empty, &c.single, &c.multiple, &c.duplicates};
 			for (size_t shape = 0; shape < std::size(shapes); ++shape) {
 				const auto& [shapeName, otherIds] = shapes[shape];
 				VariantArray idValues;
@@ -1792,13 +1852,15 @@ TEST_F(ExpressionApi, SubqueryOperandConditionMatrix) {
 	rt.OpenNamespace(kOther);
 	for (const std::string_view ns : {kNs, kOther}) {
 		DefineNamespaceDataset(ns, {IndexDeclaration{kFieldNameId, "hash", "int", IndexOpts().PK(), 0},
-									IndexDeclaration{kFieldNameName, "hash", "string", IndexOpts(), 0}});
+									IndexDeclaration{kFieldNameName, "hash", "string", IndexOpts(), 0},
+									IndexDeclaration{"names", "hash", "string", IndexOpts().Array(), 0}});
 	}
 	for (int id = 1; id <= 3; ++id) {
 		rt.UpsertJSON(kNs, fmt::format(R"json({{"id":{},"name":"abc{}"}})json", id, id));
 	}
 	for (int id = 1; id <= 2; ++id) {
-		rt.UpsertJSON(kOther, fmt::format(R"json({{"id":{},"name":"abc{}"}})json", id, id));
+		const std::string names = id == 1 ? R"([null,"abc1"])" : R"(["abc2",null])";
+		rt.UpsertJSON(kOther, fmt::format(R"json({{"id":{},"name":"abc{}","names":{}}})json", id, id, names));
 	}
 
 	struct [[nodiscard]] Outcome {
@@ -1813,9 +1875,6 @@ TEST_F(ExpressionApi, SubqueryOperandConditionMatrix) {
 	const auto valueOnTheLeft = [&](CondType cond) {
 		return fails(fmt::format("Condition {} is not supported with value on the left side", CondTypeToStrShort(cond)));
 	};
-	const auto flatArrayLen = [&](CondType cond) {
-		return fails(fmt::format("Condition {} is not supported by flat_array_len()", CondTypeToStrShort(cond)));
-	};
 	const std::pair<std::string_view, Outcome> cases[]{
 		{"id ALLSET (SELECT id FROM {other})", ids({})},
 		{"id ALLSET (SELECT id FROM {other} WHERE id = 2)", ids({2})},
@@ -1827,8 +1886,9 @@ TEST_F(ExpressionApi, SubqueryOperandConditionMatrix) {
 		{"1 + 2 LIKE (SELECT id FROM {other})", arithmetic(CondLike)},
 		{"now() LIKE (SELECT id FROM {other})", arithmetic(CondLike)},
 		{"now() ALLSET (SELECT id FROM {other})", ids({})},
-		{"flat_array_len(id) LIKE (SELECT id FROM {other})", flatArrayLen(CondLike)},
-		{"flat_array_len(id) ALLSET (SELECT id FROM {other})", flatArrayLen(CondAllSet)},
+		{"flat_array_len(id) LIKE (SELECT id FROM {other})", arithmetic(CondLike)},
+		{"flat_array_len(id) ALLSET (SELECT id FROM {other})", ids({})},
+		{"flat_array_len(id) ALLSET (SELECT id FROM {other} WHERE id = 1)", ids({1, 2, 3})},
 		{"flat_array_len(id) RANGE (SELECT id FROM {other} ORDER BY id)", ids({1, 2, 3})},
 		{"(SELECT name FROM {other}) LIKE name", fails(LeftSubqueryConditionError(CondLike, "field"))},
 		{"(SELECT id FROM {other}) ALLSET id", ids({1, 2})},
@@ -1843,11 +1903,14 @@ TEST_F(ExpressionApi, SubqueryOperandConditionMatrix) {
 		{"(SELECT id FROM {other} WHERE id > 100 OFFSET 1) RANGE (1,2)", ids({})},
 		{"(SELECT name FROM {other}) LIKE 'abc'", ids({})},
 		{"(SELECT name FROM {other}) LIKE 'abc%'", ids({1, 2, 3})},
+		{"(SELECT names FROM {other} LIMIT 10) LIKE 'abc%'", ids({1, 2, 3})},
+		{"(SELECT names FROM {other} WHERE id = 1 LIMIT 10) LIKE 'abc%'", ids({1, 2, 3})},
+		{"(SELECT names FROM {other} LIMIT 10) LIKE 'zzz%'", ids({})},
 		{"(SELECT id FROM {other}) ALLSET now()", ids({})},
 		{"(SELECT id FROM {other}) < now()", ids({1, 2, 3})},
 		{"(SELECT id FROM {other}) > now()", ids({})},
-		{"(SELECT name FROM {other} WHERE id = 1) = now()", fails("Can't convert 'abc1' to number")},
-		{"now() = (SELECT name FROM {other} WHERE id = 1)", fails("Can't convert 'abc1' to number")},
+		{"(SELECT name FROM {other} WHERE id = 1) = now()", ids({})},
+		{"now() = (SELECT name FROM {other} WHERE id = 1)", ids({})},
 		{"(SELECT id FROM {other}) LIKE now()", fails(LeftSubqueryConditionError(CondLike, "function"))},
 		{"(SELECT id FROM {other}) ALLSET flat_array_len(id)", ids({1, 2, 3})},
 		{"(SELECT id FROM {other}) ALLSET id+1", ids({1})},
@@ -2062,6 +2125,415 @@ TEST_F(ExpressionApi, WhereReadsScalarFieldsOfEveryStorageKind) {
 		EXPECT_THAT(err.whatStr(), ::testing::HasSubstr(fmt::format(
 									   "Only integral type non-array fields are supported in arithmetical expressions: {}", field)));
 	}
+}
+
+TEST_F(ExpressionApi, RangeWithArrayFieldOnTheRight) {
+	constexpr std::string_view kNs = "range_arr_ns";
+	constexpr std::string_view kOther = "range_arr_other";
+	rt.OpenNamespace(kNs);
+	rt.OpenNamespace(kOther);
+	DefineNamespaceDataset(
+		kNs,
+		{IndexDeclaration{kFieldNameId, "hash", "int", IndexOpts().PK(), 0}, IndexDeclaration{"price", "tree", "int", IndexOpts(), 0},
+		 IndexDeclaration{"sparse", "hash", "int", IndexOpts().Sparse(), 0},
+		 IndexDeclaration{"tags", "hash", "int", IndexOpts().Array(), 0}, IndexDeclaration{"items", "hash", "int", IndexOpts().Array(), 0},
+		 IndexDeclaration{"bounds", "hash", "int", IndexOpts().Array(), 0},
+		 IndexDeclaration{"names", "hash", "string", IndexOpts().Array(), 0}, IndexDeclaration{"name", "hash", "string", IndexOpts(), 0},
+		 IndexDeclaration{"wide", "hash", "int64", IndexOpts().Array(), 0}});
+	DefineNamespaceDataset(
+		kOther, {IndexDeclaration{kFieldNameId, "hash", "int", IndexOpts().PK(), 0}, IndexDeclaration{"v", "hash", "int", IndexOpts(), 0}});
+	rt.UpsertJSON(
+		kNs,
+		R"json({"id":1,"price":5,"sparse":5,"tags":[0,5,20],"items":[1,2,3],"name":"m","bounds":[1,10],"names":["a","z"],"loose":5,"wide":[1,9000000000000000000],"jbounds":[1,10],"jnames":["a","z"],"sbounds":["1","10"]})json");
+	rt.UpsertJSON(
+		kNs,
+		R"json({"id":2,"price":5,"sparse":5,"tags":[0,5,20],"items":[1],"name":"m","bounds":[10,1],"names":["a","z"],"loose":5,"jbounds":[10,1],"jnames":["a","z"]})json");
+	rt.UpsertJSON(
+		kNs,
+		R"json({"id":3,"price":5,"sparse":5,"tags":[0,5,20],"items":[1,2,3],"name":"m","bounds":[1],"names":["z","a"],"loose":5,"jbounds":[1],"jnames":["z","a"]})json");
+	rt.UpsertJSON(
+		kNs,
+		R"json({"id":4,"price":5,"sparse":5,"tags":[0,5,20],"items":[],"name":"m","bounds":[],"names":["a"],"loose":5,"jbounds":[],"jnames":["a"]})json");
+	rt.UpsertJSON(
+		kNs,
+		R"json({"id":5,"price":5,"sparse":5,"tags":[0,5,20],"items":[1,2,3],"name":"m","bounds":[1,5,10],"names":["a","m","z"],"loose":5,"jbounds":[1,5,10],"jnames":["a","m","z"]})json");
+	rt.UpsertJSON(
+		kNs,
+		R"json({"id":6,"price":5,"sparse":5,"tags":[0,5,20],"items":[1,2,3],"name":"m","loose":5,"jbounds":[null,10],"jnames":[null,"z"]})json");
+	rt.UpsertJSON(kNs, R"json({"id":7,"price":5,"sparse":5,"tags":[0,5,20],"items":[1,2,3],"name":"m","loose":5})json");
+	rt.UpsertJSON(
+		kNs,
+		R"json({"id":8,"price":20,"sparse":5,"tags":[0,20],"items":[1],"name":"a","bounds":[1,10],"names":["a","z"],"loose":5,"jbounds":[1,10],"jnames":["a","z"],"sbounds":["1","10"]})json");
+	rt.UpsertJSON(kOther, R"json({"id":1,"v":5})json");
+	rt.UpsertJSON(kOther, R"json({"id":2,"v":100})json");
+
+	const auto idsOf = [&](const Query& q) {
+		QueryResults qr;
+		const auto err = rt.reindexer->Select(q, qr);
+		EXPECT_TRUE(err.ok()) << err.what() << " sql=" << q.GetSQL();
+		std::vector<int> ids;
+		for (auto it : qr) {
+			ids.push_back(it.GetItem()[kFieldNameId].As<int>());
+		}
+		std::ranges::sort(ids);
+		return ids;
+	};
+	const std::vector<int> inBounds{1, 8};
+	const std::vector<int> priceInBounds{1};
+	const std::vector<int> nameInNames{1, 2, 8};
+	const auto expect = [&](const Query& query, const std::vector<int>& expected, std::string_view where) {
+		SCOPED_TRACE(where);
+		EXPECT_EQ(idsOf(query), expected) << query.GetSQL();
+		EXPECT_EQ(Query::FromSQL(query.GetSQL()), query) << query.GetSQL();
+		EXPECT_EQ(Query::FromJSON(query.GetJSON()), query) << query.GetJSON();
+		const auto sql = fmt::format("SELECT * FROM {} WHERE {}", kNs, where);
+		EXPECT_EQ(idsOf(Query::FromSQL(sql)), expected) << sql;
+		EXPECT_EQ(Query::FromSQL(sql), query) << sql;
+	};
+	const auto expectDsl = [&](std::string_view filter, const Query& query, const std::vector<int>& expected) {
+		const auto dsl = fmt::format(R"json({{"namespace":"{}","filters":[{}]}})json", kNs, filter);
+		SCOPED_TRACE(dsl);
+		const Query fromDsl = Query::FromJSON(dsl);
+		EXPECT_EQ(fromDsl, query) << dsl;
+		EXPECT_EQ(idsOf(fromDsl), expected) << dsl;
+	};
+
+	expect(Query(kNs).Where(VariantArray{Variant{5}}, CondRange, "bounds"), inBounds, "5 RANGE bounds");
+	expect(Query(kNs).Where(VariantArray{Variant{1}}, CondRange, "bounds"), inBounds, "1 RANGE bounds");
+	expect(Query(kNs).Where(VariantArray{Variant{10}}, CondRange, "bounds"), inBounds, "10 RANGE bounds");
+	expect(Query(kNs).Where(VariantArray::Create(1, 100), CondRange, "bounds"), inBounds, "(1, 100) RANGE bounds");
+	expect(Query(kNs).Where(VariantArray::Create(11, 12), CondRange, "bounds"), {}, "(11, 12) RANGE bounds");
+	expect(Query(kNs).Where(VariantArray{Variant{0}}, CondRange, "bounds"), {}, "0 RANGE bounds");
+	expect(Query(kNs).WhereBetweenFields("price", CondRange, "bounds"), priceInBounds, "price RANGE bounds");
+	expect(Query(kNs).Where(ArithmeticExpression("price*2"), CondRange, "bounds"), priceInBounds, "price*2 RANGE bounds");
+	expect(Query(kNs).Where(ArithmeticExpression("now()-now()+5"), CondRange, "bounds"), inBounds, "now()-now()+5 RANGE bounds");
+	expect(Query(kNs).WhereBetweenFields("tags", CondRange, "bounds"), priceInBounds, "tags RANGE bounds");
+	expect(Query(kNs).Where(ArithmeticExpression("flat_array_len(items)"), CondRange, "bounds"), inBounds,
+		   "flat_array_len(items) RANGE bounds");
+	expect(Query(kNs).Where(ArithmeticExpression("now()"), CondRange, "wide"), {1}, "now() RANGE wide");
+	expect(Query(kNs).Where(ArithmeticExpression("now()"), CondRange, "bounds"), {}, "now() RANGE bounds");
+	expect(Query(kNs).WhereBetweenFields("name", CondRange, "names"), nameInNames, "name RANGE names");
+	expect(Query(kNs).Where(VariantArray{Variant{"m"}}, CondRange, "names"), nameInNames, "('m') RANGE names");
+	expect(Query(kNs).Where(VariantArray{Variant{5}}, CondRange, "names"), {}, "5 RANGE names");
+	expect(Query(kNs).Where(VariantArray{Variant{5}}, CondRange, "loose"), {}, "5 RANGE loose");
+	expect(Query(kNs).Where(VariantArray{Variant{5}}, CondRange, "jbounds"), inBounds, "5 RANGE jbounds");
+	expect(Query(kNs).Where(VariantArray{Variant{5}}, CondRange, "jnames"), {}, "5 RANGE jnames");
+	expect(Query(kNs).WhereBetweenFields("price", CondRange, "jnames"), {}, "price RANGE jnames");
+	expect(Query(kNs).WhereBetweenFields("name", CondRange, "jnames"), nameInNames, "name RANGE jnames");
+
+	expect(Query(kNs).Where(ArithmeticExpression("price*2"), CondRange, "jbounds"), priceInBounds, "price*2 RANGE jbounds");
+	expect(Query(kNs).Where(ArithmeticExpression("now()-now()+5"), CondRange, "jbounds"), inBounds, "now()-now()+5 RANGE jbounds");
+	expect(Query(kNs).Where(ArithmeticExpression("price*2"), CondRange, "jnames"), {}, "price*2 RANGE jnames");
+
+	expect(Query(kNs).Where(VariantArray{Variant{5}}, CondRange, "sbounds"), inBounds, "5 RANGE sbounds");
+	expect(Query(kNs).Where(ArithmeticExpression("price*2"), CondRange, "sbounds"), priceInBounds, "price*2 RANGE sbounds");
+	expect(Query(kNs).Where(ArithmeticExpression("now()-now()+5"), CondRange, "sbounds"), inBounds, "now()-now()+5 RANGE sbounds");
+	expect(Query(kNs).Where(Query(kOther).Where(kFieldNameId, CondEq, 1).Select("v"), CondRange, ArithmeticExpression("sbounds")), inBounds,
+		   fmt::format("(SELECT v FROM {} WHERE id = 1) RANGE sbounds", kOther));
+	expect(Query(kNs).WhereBetweenFields("price", CondRange, "sbounds"), {}, "price RANGE sbounds");
+
+	const auto fromSql = [&](std::string_view where) { return Query::FromSQL(fmt::format("SELECT * FROM {} WHERE {}", kNs, where)); };
+	expect(Query(kNs).Where(ArithmeticExpression("price*2"), CondRange, VariantArray::Create("1", "20")), {1, 2, 3, 4, 5, 6, 7},
+		   "price*2 RANGE ('1', '20')");
+	expect(fromSql("5 RANGE ('1', '10')"), {1, 2, 3, 4, 5, 6, 7, 8}, "5 RANGE ('1', '10')");
+	for (const auto& query :
+		 {Query(kNs).Where(ArithmeticExpression("price*2"), CondRange, VariantArray::Create("a", "z")), fromSql("5 RANGE ('a', 'z')")}) {
+		SCOPED_TRACE(query.GetSQL());
+		const auto apiErr = SelectError(query);
+		EXPECT_THAT(apiErr.whatStr(), ::testing::HasSubstr("Can't convert 'a' to number"));
+		const auto sqlErr = SelectError(Query::FromSQL(query.GetSQL()));
+		EXPECT_THAT(sqlErr.whatStr(), ::testing::HasSubstr("Can't convert 'a' to number"));
+	}
+
+	{
+		const auto err = SelectError(Query(kNs).WhereBetweenFields("price", CondRange, "names"));
+		EXPECT_EQ(err.code(), errQueryExec) << err.what();
+		EXPECT_THAT(err.whatStr(), ::testing::HasSubstr("Cannot compare a numeric field with a non-numeric one"));
+	}
+
+	const Query valuesSubquery = Query(kNs).Where(Query(kOther).Select("v"), CondRange, ArithmeticExpression("bounds"));
+	expect(valuesSubquery, inBounds, fmt::format("(SELECT v FROM {}) RANGE bounds", kOther));
+	expect(Query(kNs).Where(Query(kOther).Where(kFieldNameId, CondEq, 2).Select("v"), CondRange, ArithmeticExpression("bounds")), {},
+		   fmt::format("(SELECT v FROM {} WHERE id = 2) RANGE bounds", kOther));
+	expect(Query(kNs).Where(Query(kOther).Where(kFieldNameId, CondEq, -1).Select("v"), CondRange, ArithmeticExpression("bounds")), {},
+		   fmt::format("(SELECT v FROM {} WHERE id = -1) RANGE bounds", kOther));
+
+	expectDsl(
+		R"json({"cond":"RANGE","left_expression":{"type":"values","value":5},"right_expression":{"type":"field","value":"bounds"}})json",
+		Query(kNs).Where(VariantArray{Variant{5}}, CondRange, "bounds"), inBounds);
+	expectDsl(
+		R"json({"cond":"RANGE","left_expression":{"type":"values","value":[1,100]},"right_expression":{"type":"field","value":"bounds"}})json",
+		Query(kNs).Where(VariantArray::Create(1, 100), CondRange, "bounds"), inBounds);
+	expectDsl(
+		R"json({"cond":"RANGE","left_expression":{"type":"field","value":"price"},"right_expression":{"type":"field","value":"bounds"}})json",
+		Query(kNs).WhereBetweenFields("price", CondRange, "bounds"), priceInBounds);
+	expectDsl(
+		R"json({"cond":"RANGE","left_expression":{"type":"expression","value":"price*2"},"right_expression":{"type":"field","value":"bounds"}})json",
+		Query(kNs).Where(ArithmeticExpression("price*2"), CondRange, "bounds"), priceInBounds);
+	expectDsl(
+		fmt::format(
+			R"json({{"cond":"RANGE","subquery":{{"namespace":"{}","select_filter":["v"]}},"right_expression":{{"type":"field","value":"bounds"}}}})json",
+			kOther),
+		valuesSubquery, inBounds);
+
+	const auto expectNotArray = [&](const Query& query, std::string_view where, std::string_view field) {
+		SCOPED_TRACE(where);
+		const auto message = fmt::format("indexed field '{}' is not an array", field);
+		const auto apiErr = SelectError(query);
+		EXPECT_EQ(apiErr.code(), errQueryExec) << apiErr.what();
+		EXPECT_THAT(apiErr.whatStr(), ::testing::HasSubstr(message));
+		const auto sqlErr = SelectError(Query::FromSQL(fmt::format("SELECT * FROM {} WHERE {}", kNs, where)));
+		EXPECT_EQ(sqlErr.code(), errQueryExec) << sqlErr.what();
+		EXPECT_THAT(sqlErr.whatStr(), ::testing::HasSubstr(message));
+	};
+	expectNotArray(Query(kNs).Where(VariantArray{Variant{5}}, CondRange, "price"), "5 RANGE price", "price");
+	expectNotArray(Query(kNs).WhereBetweenFields("price", CondRange, "price"), "price RANGE price", "price");
+	expectNotArray(Query(kNs).Where(VariantArray{Variant{5}}, CondRange, "sparse"), "5 RANGE sparse", "sparse");
+	expectNotArray(Query(kNs).Where(Query(kOther).Select("v"), CondRange, ArithmeticExpression("price")),
+				   fmt::format("(SELECT v FROM {}) RANGE price", kOther), "price");
+	expectNotArray(Query(kNs).Where(Query(kOther).Where(kFieldNameId, CondEq, -1).Select("v"), CondRange, ArithmeticExpression("price")),
+				   fmt::format("(SELECT v FROM {} WHERE id = -1) RANGE price", kOther), "price");
+	expectNotArray(
+		Query(kNs).Not().Where(Query(kOther).Where(kFieldNameId, CondEq, -1).Select("v"), CondRange, ArithmeticExpression("price")),
+		fmt::format("NOT (SELECT v FROM {} WHERE id = -1) RANGE price", kOther), "price");
+	expectNotArray(Query(kNs).Where(ArithmeticExpression("price*2"), CondRange, "price"), "price*2 RANGE price", "price");
+	expectNotArray(Query(kNs).Where(ArithmeticExpression("now()"), CondRange, "price"), "now() RANGE price", "price");
+	expectNotArray(Query(kNs).Where(ArithmeticExpression("flat_array_len(items)"), CondRange, "price"), "flat_array_len(items) RANGE price",
+				   "price");
+
+	const auto expectParseError = [&](std::string_view where, std::string_view message) {
+		SCOPED_TRACE(where);
+		const auto err = BuildError([&] { return Query::FromSQL(fmt::format("SELECT * FROM {} WHERE {}", kNs, where)); });
+		EXPECT_EQ(err.code(), errParseSQL) << err.what();
+		EXPECT_THAT(err.whatStr(), ::testing::HasSubstr(message));
+	};
+	constexpr std::string_view kValueError =
+		"Condition RANGE with a value on the left side requires two values, a subquery or a field on the right side";
+	constexpr std::string_view kSubqueryError =
+		"Condition RANGE with a subquery on the left side requires two values or a field on the right side";
+	constexpr std::string_view kFieldError =
+		"Condition RANGE with a field on the left side requires two values, a subquery or a field on the right side";
+	constexpr std::string_view kExpressionError =
+		"Condition RANGE with an expression on the left side requires two values, a subquery or a field on the right side";
+	expectParseError("5 RANGE price*2", kValueError);
+	expectParseError("5 RANGE now()", kValueError);
+	expectParseError("price RANGE price*2", kFieldError);
+	expectParseError("price*2 RANGE now()", kExpressionError);
+	expectParseError(fmt::format("(SELECT v FROM {}) RANGE now()", kOther), kSubqueryError);
+	expectParseError(fmt::format("(SELECT v FROM {}) RANGE price*2", kOther), kSubqueryError);
+	const auto apiParse =
+		BuildError([&] { return Query(kNs).Where(VariantArray{Variant{5}}, CondRange, ArithmeticExpression("price*2")); });
+	EXPECT_THAT(apiParse.whatStr(), ::testing::HasSubstr(kValueError));
+	const auto dslParse = BuildError([&] {
+		return Query::FromJSON(fmt::format(
+			R"json({{"namespace":"{}","filters":[{{"cond":"RANGE","left_expression":{{"type":"values","value":5}},"right_expression":{{"type":"expression","value":"now()"}}}}]}})json",
+			kNs));
+	});
+	EXPECT_EQ(dslParse.code(), errParams) << dslParse.what();
+	EXPECT_THAT(dslParse.whatStr(), ::testing::HasSubstr(kValueError));
+
+	const auto expectScan = [&](const Query& query, std::string_view type) {
+		QueryResults qr;
+		const auto err = rt.reindexer->Select(Query(query).Explain(), qr);
+		ASSERT_TRUE(err.ok()) << err.what() << " sql=" << query.GetSQL();
+		bool found = false;
+		for (const auto& selector : YAML::Load(qr.GetExplainResults())["selectors"]) {
+			const auto method = selector["method"].as<std::string>();
+			EXPECT_NE(method, "index") << qr.GetExplainResults();
+			if (selector["type"].as<std::string>() == type) {
+				found = true;
+				EXPECT_EQ(method, "scan") << qr.GetExplainResults();
+				EXPECT_THAT(selector["field"].as<std::string>(), ::testing::HasSubstr("RANGE")) << qr.GetExplainResults();
+			}
+		}
+		EXPECT_TRUE(found) << qr.GetExplainResults();
+	};
+	expectScan(Query(kNs).Where(VariantArray{Variant{5}}, CondRange, "bounds"), "ArithmeticComparator");
+	expectScan(Query(kNs).WhereBetweenFields("price", CondRange, "bounds"), "TwoFieldsComparison");
+	expectScan(Query(kNs).Where(ArithmeticExpression("price*2"), CondRange, "bounds"), "ArithmeticComparator");
+	expectScan(Query(kNs).Where(Query(kOther).Where(kFieldNameId, CondEq, 1).Select("v"), CondRange, ArithmeticExpression("bounds")),
+			   "ArithmeticComparator");
+
+	{
+		const auto emptySubquery = [&] { return Query(kOther).Where(kFieldNameId, CondEq, -1).Select("v"); };
+		QueryResults qr;
+		const auto err = rt.reindexer->Select(Query(kNs).Where(emptySubquery(), CondRange, ArithmeticExpression("bounds")).Explain(), qr);
+		ASSERT_TRUE(err.ok()) << err.what();
+		EXPECT_EQ(qr.Count(), 0);
+		EXPECT_EQ(qr.GetExplainResults().find("ArithmeticComparator"), std::string::npos) << qr.GetExplainResults();
+		EXPECT_EQ(idsOf(Query(kNs).Not().Where(emptySubquery(), CondRange, ArithmeticExpression("bounds"))),
+				  (std::vector<int>{1, 2, 3, 4, 5, 6, 7, 8}));
+		const auto strictErr =
+			SelectError(Query(kNs).Strict(StrictModeNames).Where(emptySubquery(), CondRange, ArithmeticExpression("missing")));
+		EXPECT_EQ(strictErr.code(), errStrictMode) << strictErr.what();
+	}
+}
+
+TEST_F(ExpressionApi, RangeWithBoolAndDoubleArrayFieldOnTheRight) {
+	constexpr std::string_view kNs = "range_arr_bool_double_ns";
+	rt.OpenNamespace(kNs);
+	DefineNamespaceDataset(kNs, {IndexDeclaration{kFieldNameId, "hash", "int", IndexOpts().PK(), 0},
+								 IndexDeclaration{"bool_idx", "-", "bool", IndexOpts().Array(), 0},
+								 IndexDeclaration{"bool_sparse", "-", "bool", IndexOpts().Array().Sparse(), 0},
+								 IndexDeclaration{"double_idx", "tree", "double", IndexOpts().Array(), 0},
+								 IndexDeclaration{"double_sparse", "tree", "double", IndexOpts().Array().Sparse(), 0}});
+	rt.UpsertJSON(
+		kNs,
+		R"json({"id":1,"bool":[false,true],"bool_idx":[false,true],"bool_sparse":[false,true],"double":[0.5,3.3],"double_idx":[0.5,3.3],"double_sparse":[0.5,3.3]})json");
+	rt.UpsertJSON(kNs, R"json({"id":2})json");
+
+	const auto count = [&](std::string_view left, std::string_view field) {
+		const auto sql = fmt::format("SELECT * FROM {} WHERE {} RANGE {}", kNs, left, field);
+		SCOPED_TRACE(sql);
+		return SelectCount(Query::FromSQL(sql));
+	};
+	for (std::string_view field : {"bool", "bool_idx", "bool_sparse"}) {
+		SCOPED_TRACE(field);
+		EXPECT_EQ(count("1", field), 1);
+		EXPECT_EQ(count("(5, false)", field), 1);
+		EXPECT_EQ(count("1.1", field), 0);
+		EXPECT_EQ(count("2", field), 0);
+	}
+	for (std::string_view field : {"double", "double_idx", "double_sparse"}) {
+		SCOPED_TRACE(field);
+		EXPECT_EQ(count("1.5", field), 1);
+		EXPECT_EQ(count("(10, true)", field), 1);
+		EXPECT_EQ(count("0", field), 0);
+		EXPECT_EQ(count("4", field), 0);
+	}
+}
+
+TEST_F(ExpressionApi, RangeWithHeterogeneousArrayFieldOnTheRight) {
+	constexpr std::string_view kNs = "range_arr_mixed_ns";
+	constexpr std::string_view kOther = "range_arr_mixed_other";
+	rt.OpenNamespace(kNs);
+	rt.OpenNamespace(kOther);
+	DefineNamespaceDataset(kNs, {IndexDeclaration{kFieldNameId, "hash", "int", IndexOpts().PK(), 0},
+								 IndexDeclaration{"price", "tree", "int", IndexOpts(), 0}});
+	DefineNamespaceDataset(
+		kOther, {IndexDeclaration{kFieldNameId, "hash", "int", IndexOpts().PK(), 0}, IndexDeclaration{"v", "hash", "int", IndexOpts(), 0}});
+	rt.UpsertJSON(kNs, R"json({"id":1,"price":3,"mixed":[1,"a"]})json");
+	rt.UpsertJSON(kNs, R"json({"id":2,"price":3,"mixed":[1,5,"a",true]})json");
+	rt.UpsertJSON(kNs, R"json({"id":3,"price":3,"mixed":[1,"5"]})json");
+	rt.UpsertJSON(kOther, R"json({"id":1,"v":3})json");
+
+	const auto idsOf = [&](std::string_view left) {
+		const auto sql = fmt::format("SELECT * FROM {} WHERE {} RANGE mixed", kNs, left);
+		QueryResults qr;
+		const auto err = rt.reindexer->Select(Query::FromSQL(sql), qr);
+		EXPECT_TRUE(err.ok()) << err.what() << " sql=" << sql;
+		std::vector<int> ids;
+		for (auto it : qr) {
+			ids.push_back(it.GetItem()[kFieldNameId].As<int>());
+		}
+		std::ranges::sort(ids);
+		return ids;
+	};
+	for (const auto& left : {std::string{"3"}, std::string{"price*1"}, fmt::format("(SELECT v FROM {})", kOther)}) {
+		EXPECT_EQ(idsOf(left), (std::vector<int>{3})) << left;
+	}
+}
+
+TEST_F(ExpressionApi, RangeWithArrayFieldOnTheRightUsesCollationOfTheFirstField) {
+	constexpr std::string_view kNs = "range_arr_collate_ns";
+	rt.OpenNamespace(kNs);
+	DefineNamespaceDataset(kNs, {IndexDeclaration{kFieldNameId, "hash", "int", IndexOpts().PK(), 0},
+								 IndexDeclaration{"name", "hash", "string", IndexOpts(), 0},
+								 IndexDeclaration{"names", "hash", "string", IndexOpts().Array().SetCollateMode(CollateASCII), 0},
+								 IndexDeclaration{"ci_name", "hash", "string", IndexOpts().SetCollateMode(CollateASCII), 0},
+								 IndexDeclaration{"plain_names", "hash", "string", IndexOpts().Array(), 0},
+								 IndexDeclaration{"ci_names", "hash", "string", IndexOpts().Array().SetCollateMode(CollateASCII), 0},
+								 IndexDeclaration{"utf8_name", "hash", "string", IndexOpts().SetCollateMode(CollateUTF8), 0},
+								 IndexDeclaration{"utf8_names", "hash", "string", IndexOpts().Array().SetCollateMode(CollateUTF8), 0}});
+	rt.UpsertJSON(kNs, R"json({"id":1,"name":"M","names":["a","z"],"ci_name":"M","plain_names":["a","z"]})json");
+	rt.UpsertJSON(kNs, R"json({"id":2,"name":"m","names":["A","Z"],"ci_name":"m","plain_names":["A","Z"]})json");
+	rt.UpsertJSON(kNs, R"json({"id":3,"name":"x","names":["b","c"],"ci_name":"x","plain_names":["b","c"]})json");
+	rt.UpsertJSON(kNs, R"json({"id":4,"name":"b","names":["a","c"],"ci_name":"b","plain_names":["a","c"]})json");
+	rt.UpsertJSON(kNs, R"json({"id":5,"ci_name":"М","utf8_name":"М","ci_names":["а","я"],"utf8_names":["а","я"]})json");
+
+	const auto idsOf = [&](std::string_view where) {
+		const auto sql = fmt::format("SELECT * FROM {} WHERE {}", kNs, where);
+		QueryResults qr;
+		const auto err = rt.reindexer->Select(Query::FromSQL(sql), qr);
+		EXPECT_TRUE(err.ok()) << err.what() << " sql=" << sql;
+		std::vector<int> ids;
+		for (auto it : qr) {
+			ids.push_back(it.GetItem()[kFieldNameId].As<int>());
+		}
+		std::ranges::sort(ids);
+		return ids;
+	};
+	EXPECT_EQ(idsOf("('M') RANGE names"), (std::vector<int>{1, 2}));
+	EXPECT_EQ(idsOf("('m') RANGE names"), (std::vector<int>{1, 2}));
+	EXPECT_EQ(idsOf("('B') RANGE names"), (std::vector<int>{1, 2, 3, 4}));
+	EXPECT_EQ(idsOf("('M', 'x') RANGE names"), (std::vector<int>{1, 2}));
+	EXPECT_EQ(idsOf(fmt::format("(SELECT name FROM {} WHERE id = 1) RANGE names", kNs)), (std::vector<int>{1, 2}));
+	EXPECT_EQ(idsOf("name RANGE names"), (std::vector<int>{4}));
+	EXPECT_EQ(idsOf("ci_name RANGE plain_names"), (std::vector<int>{1, 2, 4}));
+	EXPECT_EQ(idsOf("('M') RANGE plain_names"), (std::vector<int>{2}));
+	EXPECT_EQ(idsOf(fmt::format("(SELECT ci_name FROM {} WHERE id = 1) RANGE plain_names", kNs)), (std::vector<int>{2}));
+	EXPECT_EQ(idsOf("('A', 'Z') ALLSET names"), (std::vector<int>{1, 2}));
+	EXPECT_EQ(idsOf("ci_name RANGE utf8_names"), (std::vector<int>{}));
+	EXPECT_EQ(idsOf("utf8_name RANGE ci_names"), (std::vector<int>{5}));
+	EXPECT_EQ(idsOf("('М') RANGE utf8_names"), (std::vector<int>{5}));
+	EXPECT_EQ(idsOf("('М') RANGE ci_names"), (std::vector<int>{}));
+}
+
+TEST_F(ExpressionApi, ValuesOnTheLeftAreValidatedAgainstCollateUTF8FieldOnTheRight) {
+	constexpr std::string_view kNs = "values_left_utf8_ns";
+	constexpr std::string_view kOther = "values_left_utf8_other";
+	constexpr std::string_view kInvalidUTF8Error = "Invalid UTF8 string passed to index with CollateUTF8 mode";
+	const std::string invalidUTF8{"\xC1\xA1"};
+	rt.OpenNamespace(kNs);
+	DefineNamespaceDataset(kNs, {IndexDeclaration{kFieldNameId, "hash", "int", IndexOpts().PK(), 0},
+								 IndexDeclaration{"utf8_bounds", "hash", "string", IndexOpts().Array().SetCollateMode(CollateUTF8), 0},
+								 IndexDeclaration{"utf8_name", "hash", "string", IndexOpts().SetCollateMode(CollateUTF8), 0},
+								 IndexDeclaration{"bounds", "hash", "string", IndexOpts().Array(), 0}});
+	rt.UpsertJSON(kNs, R"json({"id":1,"utf8_bounds":["a","z"],"utf8_name":"m","bounds":["a","z"]})json");
+	rt.OpenNamespace(kOther);
+	DefineNamespaceDataset(kOther, {IndexDeclaration{kFieldNameId, "hash", "int", IndexOpts().PK(), 0},
+									IndexDeclaration{"name", "hash", "string", IndexOpts(), 0}});
+	Item item = NewItem(kOther);
+	item[kFieldNameId] = 1;
+	item["name"] = invalidUTF8;
+	Upsert(kOther, item);
+
+	const auto expectInvalidUTF8 = [&](const Query& query) {
+		const auto err = SelectError(query);
+		EXPECT_EQ(err.code(), errParams) << query.GetSQL() << ": " << err.what();
+		EXPECT_EQ(err.whatStr(), kInvalidUTF8Error) << query.GetSQL();
+	};
+	const VariantArray invalid{Variant{invalidUTF8}};
+	expectInvalidUTF8(Query(kNs).Where(invalid, CondRange, "utf8_bounds"));
+	expectInvalidUTF8(Query(kNs).Where(VariantArray{Variant{"m"}, Variant{invalidUTF8}}, CondRange, "utf8_bounds"));
+	expectInvalidUTF8(Query(kNs).Where(invalid, CondEq, "utf8_name"));
+	expectInvalidUTF8(Query(kNs).Where(invalid, CondSet, "utf8_bounds"));
+	expectInvalidUTF8(Query(kNs).Where(VariantArray{Variant{"a"}, Variant{invalidUTF8}}, CondAllSet, "utf8_bounds"));
+	expectInvalidUTF8(Query(kNs).Where(Query(kOther).Select("name"), CondRange, ArithmeticExpression("utf8_bounds")));
+	expectInvalidUTF8(Query(kNs).Where(Query(kOther).Select("name"), CondEq, ArithmeticExpression("utf8_name")));
+	expectInvalidUTF8(Query::FromSQL(fmt::format("SELECT * FROM {} WHERE (SELECT name FROM {}) RANGE utf8_bounds", kNs, kOther)));
+
+	EXPECT_EQ(SelectCount(Query(kNs).Where(VariantArray{Variant{"m"}}, CondRange, "utf8_bounds")), 1);
+	EXPECT_EQ(SelectCount(Query(kNs).Where(invalid, CondRange, "bounds")), 0);
+	EXPECT_EQ(SelectCount(Query(kNs).Where(Query(kOther).Select("name"), CondRange, ArithmeticExpression("bounds"))), 0);
+}
+
+TEST_F(ExpressionApi, RangeArithmeticEntryRejectsExpressionOnTheRight) {
+	const std::pair<std::string_view, std::function<reindexer::QueryArithmeticEntry()>> builders[]{
+		{"expression RANGE expression",
+		 [] { return reindexer::QueryArithmeticEntry{ArithmeticExpression("age"), CondRange, ArithmeticExpression("year")}; }},
+		{"field RANGE expression",
+		 [] { return reindexer::QueryArithmeticEntry{std::string{"age"}, CondRange, ArithmeticExpression("year")}; }},
+		{"values RANGE expression",
+		 [] { return reindexer::QueryArithmeticEntry{VariantArray::Create(1, 2), CondRange, ArithmeticExpression("year")}; }},
+	};
+	for (const auto& [name, build] : builders) {
+		const auto err = BuildError(build);
+		EXPECT_EQ(err.code(), errParams) << name << ": " << err.what();
+		EXPECT_EQ(err.whatStr(), "Condition RANGE does not accept an expression on the right side: it requires two values or a field")
+			<< name;
+	}
+	EXPECT_TRUE(BuildError([] { return reindexer::QueryArithmeticEntry{VariantArray::Create(5), CondRange, std::string{"bounds"}}; }).ok());
 }
 
 }  // namespace reindexer_tests

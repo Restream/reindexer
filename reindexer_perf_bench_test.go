@@ -188,7 +188,7 @@ func BenchmarkIteratorReflectJoin(b *testing.B) {
 	for b.Loop() {
 		item := &benchPerfItem{}
 		it.current.joined[0] = subitems
-		if err := it.join(0, 1, 0, item); err != nil {
+		if err := it.join(0, 1, 0, item, subitems); err != nil {
 			b.Fatal(err)
 		}
 		benchPerfIntSink += len(item.Joined)
@@ -218,7 +218,7 @@ func BenchmarkIteratorReflectJoinReuse(b *testing.B) {
 	for b.Loop() {
 		item.Joined = item.Joined[:0]
 		it.current.joined[0] = subitems
-		if err := it.join(0, 1, 0, item); err != nil {
+		if err := it.join(0, 1, 0, item, subitems); err != nil {
 			b.Fatal(err)
 		}
 		benchPerfIntSink += len(item.Joined)
@@ -247,7 +247,7 @@ func BenchmarkIteratorJoinable(b *testing.B) {
 	for b.Loop() {
 		item := &benchPerfJoinableItem{}
 		it.current.joined[0] = subitems
-		if err := it.join(0, 1, 0, item); err != nil {
+		if err := it.join(0, 1, 0, item, subitems); err != nil {
 			b.Fatal(err)
 		}
 		benchPerfIntSink += len(item.joinedSink)

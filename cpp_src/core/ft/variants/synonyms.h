@@ -1,10 +1,14 @@
 #pragma once
 
+#include <algorithm>
 #include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
 #include "core/ft/config/ftconfig.h"
 #include "estl/h_vector.h"
 #include "tools/rhashset.h"
+#include "tools/stringstools.h"
 
 namespace reindexer {
 
@@ -81,27 +85,13 @@ public:
 		}
 	};
 
-	static bool atLeastOneNewWord(const RSet<std::u16string>& uniqueWords, const std::vector<std::u16string>& words) {
-		for (const std::u16string& w : words) {
-			if (uniqueWords.find(w) == uniqueWords.end()) {
-				return true;
-			}
-		}
-
-		return false;
-	}
-
 	template <typename VariantsType>
 	void FindComplexSubstitutions(const std::vector<VariantsType>& queryWords, std::vector<Substitution>& substitutionsFound) {
-		std::vector<std::pair<size_t, size_t>> substData(groups_.size() * maxGroupSize);
-		std::vector<bool> groupsFound(groups_.size(), false);
-
-		RSet<std::u16string> uniqueQueryWords;
-		for (size_t wIdx = 0; wIdx < queryWords.size(); ++wIdx) {
-			for (size_t vIdx = 0; vIdx < queryWords[wIdx].size(); ++vIdx) {
-				uniqueQueryWords.insert(queryWords[wIdx][vIdx].pattern);
-			}
+		if (groups_.empty() || queryWords.empty()) {
+			return;
 		}
+		std::vector<std::pair<size_t, size_t>> substData;
+		std::vector<bool> groupsFound;
 
 		for (size_t wIdx = 0; wIdx < queryWords.size(); ++wIdx) {
 			for (size_t vIdx = 0; vIdx < queryWords[wIdx].size(); ++vIdx) {
@@ -113,6 +103,10 @@ public:
 				}
 
 				if (auto it = index_.find(variantPattern); it != index_.end()) {
+					if (groupsFound.empty()) {
+						substData.resize(groups_.size() * maxGroupSize);
+						groupsFound.resize(groups_.size());
+					}
 					for (const WordInfo& wi : it->second) {
 						const GroupOfSynonyms& group = groups_[wi.groupIdx];
 						groupsFound[wi.groupIdx] = true;
@@ -126,7 +120,19 @@ public:
 			}
 		}
 
-		for (size_t gIdx = 0; gIdx < groups_.size(); ++gIdx) {
+		std::optional<RSet<std::u16string_view>> uniqueQueryWords;
+		const auto atLeastOneNewWord = [&](const std::vector<std::u16string>& words) {
+			if (!uniqueQueryWords) {
+				auto& uniqueWords = uniqueQueryWords.emplace();
+				for (const auto& variants : queryWords) {
+					for (const auto& variant : variants) {
+						uniqueWords.insert(variant.pattern);
+					}
+				}
+			}
+			return std::any_of(words.begin(), words.end(), [&](const auto& word) { return !uniqueQueryWords->count(word); });
+		};
+		for (size_t gIdx = 0; gIdx < groupsFound.size(); ++gIdx) {
 			if (!groupsFound[gIdx]) {
 				continue;
 			}
@@ -159,7 +165,7 @@ public:
 
 			if (!groupQueryPositions.empty()) {
 				for (const auto& alt : group.alternatives) {
-					if ((groupQueryPositions.size() > 1 || alt.size() > 1) && atLeastOneNewWord(uniqueQueryWords, alt)) {
+					if ((groupQueryPositions.size() > 1 || alt.size() > 1) && atLeastOneNewWord(alt)) {
 						substitutionsFound.emplace_back(alt, groupQueryPositions, groupQueryProc);
 					}
 				}
@@ -170,6 +176,7 @@ public:
 	void SetConfig(FTConfig* cfg) {
 		groups_.resize(0);
 		index_.clear();
+		maxGroupSize = 0;
 
 		if (cfg->synonyms.empty()) {
 			std::vector<GroupOfSynonyms>{}.swap(groups_);
@@ -198,7 +205,7 @@ public:
 			}
 		}
 		for (const auto& [word, infos] : index_) {
-			res += word.capacity() * sizeof(char16_t);
+			res += HeapStringSize(word);
 			res += infos.capacity() * sizeof(WordInfo);
 		}
 		return res;

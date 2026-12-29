@@ -24,11 +24,8 @@ ExprScalar scalarFromVariant(const Variant& value) {
 	throw Error(errParams, "Only integral type non-array fields are supported in arithmetical expressions: {}", value.Dump());
 }
 
-ExprScalar invokeUpdateScalarFunction(ExprEvalContext& ctx, const functions::FunctionVariant& fn) {
-	if (!ctx.functionInvoker || !ctx.ctx) [[unlikely]] {
-		throw Error(errLogic, "FunctionInvoker and NsContext are required to invoke UPDATE functions");
-	}
-	return scalarFromVariant(ctx.functionInvoker->Invoke(fn, *ctx.ctx, ctx.dataExtractor));
+ExprScalar invokeUpdateScalarFunction(UpdateExprContext& ctx, const functions::FunctionVariant& fn) {
+	return scalarFromVariant(ctx.functionInvoker.Invoke(fn, ctx.ctx, ctx.dataExtractor));
 }
 
 std::optional<ExprParseContext::FunctionArg> identFromArg(const ExprNode& node) {
@@ -83,14 +80,19 @@ public:
 		: IdentifierBuiltinFunction{"flat_array_len", ExprFunction::Kind::FlatArrayLen,
 									Constraints{.minArgs = 1, .maxArgs = 1, .allowedArgKinds = kArgName | kArgQuotedName}} {}
 
-	ExprScalar ExecuteScalar(ExprEvalContext& ctx, const ExprFunction& func) const override {
+	ExprScalar ExecuteScalar(UpdateExprContext& ctx, const ExprFunction& func) const override {
 		assertrx_throw(func.stringArgs.size() == 1);
-		if (const auto it = std::ranges::find(ctx.functionFieldBindings, &func, &ExprFunctionFieldBinding::function);
-			it != ctx.functionFieldBindings.end()) {
-			return ExprScalar::FromInt(functions::FlatArrayLen::Evaluate(ctx.dataExtractor, it->fields));
-		}
 		functions::FlatArrayLen fn{func.stringArgs.front().value};
 		return ExprScalar::FromInt(static_cast<int64_t>(fn.Evaluate(ctx.dataExtractor, PayloadTypeOf(ctx.ns))));
+	}
+
+	ExprScalar ExecuteScalar(ConditionExprContext& ctx, const ExprFunction& func) const override {
+		assertrx_throw(func.stringArgs.size() == 1);
+		const std::string_view name = func.stringArgs.front().value;
+		const auto& bindings = ctx.bindings.functionFields;
+		const auto it = std::find_if(bindings.begin(), bindings.end(), [name](const auto& binding) { return binding.name == name; });
+		assertrx_throw(it != bindings.end());
+		return ExprScalar::FromInt(functions::FlatArrayLen::Evaluate(ctx.payload, it->fields));
 	}
 
 	void CollectReferencedFields(const ExprFunctionArgs& args, ExprReferencedFields& fields) const override {
@@ -106,10 +108,11 @@ public:
 		: IdentifierBuiltinFunction{"now", ExprFunction::Kind::Now,
 									Constraints{.minArgs = 0, .maxArgs = 1, .allowedArgKinds = kArgName | kArgString}} {}
 
-	ExprScalar ExecuteScalar(ExprEvalContext& ctx, const ExprFunction& func) const override {
-		if (ctx.functionInvoker) {
-			return invokeUpdateScalarFunction(ctx, functions::Now{func.timeUnit});
-		}
+	ExprScalar ExecuteScalar(UpdateExprContext& ctx, const ExprFunction& func) const override {
+		return invokeUpdateScalarFunction(ctx, functions::Now{func.timeUnit});
+	}
+
+	ExprScalar ExecuteScalar(ConditionExprContext& ctx, const ExprFunction& func) const override {
 		if (!ctx.nowTimes) [[unlikely]] {
 			throw Error(errLogic, "Timestamp is not provided in expression evaluation context");
 		}
@@ -129,7 +132,7 @@ public:
 		: IdentifierBuiltinFunction{"serial", ExprFunction::Kind::Serial,
 									Constraints{.minArgs = 0, .maxArgs = 0, .allowedInWhere = false}} {}
 
-	ExprScalar ExecuteScalar(ExprEvalContext& ctx, const ExprFunction&) const override {
+	ExprScalar ExecuteScalar(UpdateExprContext& ctx, const ExprFunction&) const override {
 		functions::ParsedFunction parsed;
 		parsed.funcName = "serial";
 		parsed.field = std::string{ctx.forField};
@@ -149,7 +152,7 @@ public:
 											  std::move(args));
 	}
 
-	VariantArray Execute(ExprEvalContext& ctx, const ExprFunction& func) const override {
+	VariantArray Execute(UpdateExprContext& ctx, const ExprFunction& func) const override {
 		assertrx_throw(func.exprArgs.size() == 2);
 		auto values = func.exprArgs[0]->Evaluate(ctx);
 		auto remove = func.exprArgs[1]->Evaluate(ctx);
@@ -210,12 +213,16 @@ const PayloadType& BuiltinFunction::PayloadTypeOf(const NamespaceImpl& ns) noexc
 
 void BuiltinFunction::CollectReferencedFields(const ExprFunctionArgs&, ExprReferencedFields&) const {}
 
-VariantArray BuiltinFunction::Execute(ExprEvalContext& ctx, const ExprFunction& func) const {
+VariantArray BuiltinFunction::Execute(UpdateExprContext& ctx, const ExprFunction& func) const {
 	return VariantArray{ExecuteScalar(ctx, func).ToVariant()};
 }
 
-ExprScalar BuiltinFunction::ExecuteScalar(ExprEvalContext&, const ExprFunction&) const {
+ExprScalar BuiltinFunction::ExecuteScalar(UpdateExprContext&, const ExprFunction&) const {
 	throw Error(errParams, "Array result is not allowed in arithmetic expression");
+}
+
+ExprScalar BuiltinFunction::ExecuteScalar(ConditionExprContext&, const ExprFunction&) const {
+	throw Error(errParams, "Function '{}' is not supported in payload expressions", Name());
 }
 
 void BuiltinFunction::Validate(const ExprNodeArgs& args, ExprParseContext& ctx) const {

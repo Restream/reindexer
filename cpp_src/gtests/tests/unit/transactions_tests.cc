@@ -219,6 +219,72 @@ TEST_F(TransactionApi, ConcurrencyTest) {
 	ValidateData();
 }
 
+TEST_F(TransactionApi, ConcurrentCopyingTxWithDeadlines) {
+	constexpr std::string_view kNs = "tx_copy_deadlines";
+	constexpr int kWriters = 3;
+	constexpr int kTxItems = 10;
+#if RX_WITH_SLOW_RUNTIME
+	constexpr int kInitialItems = 200;
+	constexpr int kTxPerWriter = 10;
+#else
+	constexpr int kInitialItems = 1000;
+	constexpr int kTxPerWriter = 50;
+#endif
+
+	rt.EnablePerfStats(*rt.reindexer);
+	rt.OpenNamespace(kNs, StorageOpts().Enabled(false));
+	rt.DefineNamespaceDataset(kNs, {IndexDeclaration{"id", "hash", "int", IndexOpts().PK(), 0}});
+	for (int id = 0; id < kInitialItems; ++id) {
+		rt.UpsertJSON(kNs, fmt::format(R"j({{"id":{}}})j", id));
+	}
+	ASSERT_GT(
+		rt.Update(Query(reindexer::kConfigNamespace).Set("namespaces[*].tx_size_to_always_copy", 1).Where("type", CondEq, "namespaces")),
+		0);
+
+	std::array<std::vector<int>, kWriters> committedIds;
+	std::vector<std::thread> writers;
+	writers.reserve(kWriters);
+	for (int w = 0; w < kWriters; ++w) {
+		writers.emplace_back([&, w] {
+			for (int i = 0; i < kTxPerWriter; ++i) {
+				const int firstId = kInitialItems + (w * kTxPerWriter + i) * kTxItems;
+				auto tx = rt.NewTransaction(kNs);
+				for (int id = firstId; id < firstId + kTxItems; ++id) {
+					auto item = tx.NewItem();
+					item["id"] = id;
+					ASSERT_TRUE(tx.Upsert(std::move(item)).ok());
+				}
+				QueryResults qr;
+				// Allow the first round to publish copies even on slow builds.
+				const auto timeout = i == 0 ? std::chrono::seconds(5) : std::chrono::milliseconds(1 + rand() % 5);
+				const auto err = rt.reindexer->WithTimeout(timeout).CommitTransaction(tx, qr);
+				if (err.ok()) {
+					for (int id = firstId; id < firstId + kTxItems; ++id) {
+						committedIds[w].push_back(id);
+					}
+				} else {
+					ASSERT_TRUE(err.code() == errTimeout || err.code() == errCanceled) << err.what();
+				}
+			}
+		});
+	}
+	for (auto& th : writers) {
+		th.join();
+	}
+
+	EXPECT_GT(GetTxPerfStats(*rt.reindexer, kNs).totalCopyCount, 0);
+	// Copying may start even when every commit later times out, so require at least one successful commit.
+	bool hasSuccessfulCommit = false;
+	for (const auto& ids : committedIds) {
+		if (ids.empty()) {
+			continue;
+		}
+		hasSuccessfulCommit = true;
+		EXPECT_EQ(rt.Select(Query(kNs).Where("id", CondSet, ids)).Count(), ids.size());
+	}
+	EXPECT_TRUE(hasSuccessfulCommit);
+}
+
 TEST_F(TransactionApi, IndexesOptimizeTest) {
 	// Perform select to trick ns copy heuristic - it expecting at least one select query
 	auto qr = rt.Select(Query(default_namespace));
@@ -345,6 +411,28 @@ TEST_F(TransactionApi, ConcurrentTwoFloatVectorUpdateTest) {
 		}
 		++id;
 	}
+}
+
+TEST_F(TransactionApi, DeleteRejectsReorderedCompositePK) {
+	constexpr std::string_view kNs = "tx_reordered_composite_pk";
+	rt.OpenNamespace(kNs, StorageOpts().Enabled(false));
+	rt.AddIndex(kNs, {"a", "hash", "int", IndexOpts()});
+	rt.AddIndex(kNs, {"b", "hash", "int", IndexOpts()});
+	rt.AddIndex(kNs, {"pk", {"a", "b"}, "hash", "composite", IndexOpts().PK()});
+	constexpr std::string_view kItem = R"({"a":1,"b":2})";
+	rt.UpsertJSON(kNs, kItem);
+
+	auto tx = rt.NewTransaction(kNs);
+	auto item = tx.NewItem();
+	ASSERT_TRUE(item.FromJSON(kItem).ok());
+	ASSERT_TRUE(tx.Delete(std::move(item)).ok());
+	rt.UpdateIndex(kNs, {"pk", {"b", "a"}, "hash", "composite", IndexOpts().PK()});
+
+	QueryResults qr;
+	const auto err = rt.reindexer->CommitTransaction(tx, qr);
+	EXPECT_EQ(err.code(), errNotValid) << err.what();
+	EXPECT_NE(err.whatStr().find("PK metadata is outdated"), std::string::npos) << err.what();
+	EXPECT_EQ(rt.Select(Query(kNs).Where("a", CondEq, 1).Where("b", CondEq, 2)).Count(), 1);
 }
 
 TEST_F(TransactionApi, TxPreceptsDoNotReuseSourceCJSON) {

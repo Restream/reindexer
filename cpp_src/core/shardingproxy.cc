@@ -5,6 +5,7 @@
 #include "cluster/sharding/locatorserviceadapter.h"
 #include "cluster/sharding/shardingcontrolrequest.h"
 #include "cluster/stats/replicationstats.h"
+#include "core/embedding/put_session.h"
 #include "core/query/query_impl.h"
 #include "core/query/sql/sql_helpers.h"
 #include "estl/gift_str.h"
@@ -1308,6 +1309,15 @@ Error ShardingProxy::SetTagsMatcher(std::string_view nsName, TagsMatcher&& tm, c
 Error ShardingProxy::DumpIndex(std::ostream& os, std::string_view nsName, std::string_view index, const RdxContext& ctx) {
 	return impl_.DumpIndex(os, nsName, index, ctx);
 }
+
+// TODO: the calls go to the local database. With sharding, PUT and DELETE must reach every shard: each shard embeds its own documents.
+embedding::PutSession ShardingProxy::BeginPutEmbedder(std::string_view name, uint64_t contentLength, const RdxContext& ctx) noexcept {
+	return impl_.BeginPutEmbedder(name, contentLength, ctx);
+}
+
+Error ShardingProxy::DeleteEmbedder(std::string_view name, const RdxContext& ctx) noexcept { return impl_.DeleteEmbedder(name, ctx); }
+
+Error ShardingProxy::GetEmbedders(std::vector<embedding::ModelStatus>& models) noexcept { return impl_.GetEmbedders(models); }
 
 Error ShardingProxy::ClusterControlRequest(const ClusterControlRequestData& request, ClusterControlResponseData& response) {
 	return impl_.ClusterControlRequest(request, response);

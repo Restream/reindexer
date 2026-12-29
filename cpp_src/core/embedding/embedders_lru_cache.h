@@ -43,7 +43,7 @@ public:
 
 private:
 	uint32_t initBaseSize() const noexcept;
-	uint32_t calculateItemSize(const embedding::StrorageKeyT& key) const noexcept;
+	uint32_t calculateItemSize(const embedding::StrorageKeyT& queueKey, const embedding::StrorageKeyT& mapKey) const noexcept;
 	uint32_t calculateStorageItemSize(std::string_view key, uint64_t valueSize) const noexcept;
 	uint32_t calculateStorageItemSize(std::string_view key, std::string_view value) noexcept;
 	void loadStorage();

@@ -11,6 +11,7 @@
 #include "core/keyvalue/allset_match_state.h"
 #include "core/keyvalue/geometry.h"
 #include "core/keyvalue/variant.h"
+#include "core/nsselecter/comparator/helpers.h"
 #include "core/payload/condition_comparison.h"
 #include "core/payload/payload_access.h"
 #include "core/payload/payloadfieldvalue.h"
@@ -139,6 +140,43 @@ struct [[nodiscard]] DataHolder {
 	DataHolder& operator=(DataHolder&& other) noexcept = default;
 	DataHolder& operator=(const DataHolder& o) = delete;
 
+	size_t ApproximateHeapSize() const noexcept {
+		const auto tableSize = [](const auto& table) noexcept {
+			if constexpr (requires { table.allocated_mem_size(); }) {
+				return table.allocated_mem_size();
+			} else {
+				return table.size() * sizeof(*table.begin());
+			}
+		};
+		size_t size = setPtr_ ? sizeof(*setPtr_) + tableSize(*setPtr_) : 0;
+		if (allSetPtr_) {
+			size += sizeof(*allSetPtr_) + tableSize(allSetPtr_->values_);
+		}
+		if constexpr (std::is_same_v<T, key_string> || std::is_same_v<T, PayloadValue>) {
+			const auto keySize = [](const T& key) noexcept {
+				if constexpr (std::is_same_v<T, key_string>) {
+					return key.heap_size();
+				} else {
+					return key.IsFree() ? 0 : key.GetCapacity() + sizeof(PayloadValue::dataHeader);
+				}
+			};
+			if (setPtr_) {
+				for (const auto& key : *setPtr_) {
+					size += keySize(key);
+				}
+			} else if (allSetPtr_) {
+				for (const auto& kv : allSetPtr_->values_) {
+					size += keySize(kv.first);
+				}
+			} else if constexpr (std::is_same_v<T, key_string>) {
+				size += keySize(value_.value_) + keySize(value2_.value_);
+			} else {
+				size += keySize(value_) + keySize(value2_);
+			}
+		}
+		return size;
+	}
+
 	CondType cond_;
 	SingleType value_{};   // Either single value or right range boundary
 	SingleType value2_{};  // Left range boundary
@@ -180,6 +218,7 @@ RX_ALWAYS_INLINE bool SafeEqualWithFP(const T& left, const T& right) {
 template <typename T>
 class [[nodiscard]] ComparatorIndexedOffsetScalar : private DataHolder<T> {
 public:
+	using DataHolder<T>::ApproximateHeapSize;
 	ComparatorIndexedOffsetScalar(size_t offset, const VariantArray&, CondType);
 	RX_ALWAYS_INLINE bool Compare(const PayloadValue& item, IdType /*rowId*/) const noexcept {
 		const T value = unaligned::read<T>(item.Ptr() + offset_);
@@ -224,6 +263,7 @@ private:
 template <typename T>
 class [[nodiscard]] ComparatorIndexedColumnScalar : private DataHolder<T> {
 public:
+	using DataHolder<T>::ApproximateHeapSize;
 	ComparatorIndexedColumnScalar(const void* rawData, const VariantArray&, CondType);
 	RX_ALWAYS_INLINE bool Compare(const PayloadValue& /*item*/, IdType rowId) const noexcept {
 		const T& v = *(rawData_ + rowId.ToNumber());
@@ -268,6 +308,7 @@ private:
 template <typename T>
 class [[nodiscard]] ComparatorIndexedOffsetScalarDistinct : private DataHolder<T> {
 public:
+	using DataHolder<T>::ApproximateHeapSize;
 	ComparatorIndexedOffsetScalarDistinct(size_t offset, const VariantArray&, CondType);
 	RX_ALWAYS_INLINE bool Compare(const PayloadValue& item, IdType /*rowId*/) const noexcept {
 		const T value = unaligned::read<T>(item.Ptr() + offset_);
@@ -315,6 +356,7 @@ private:
 template <typename T>
 class [[nodiscard]] ComparatorIndexedColumnScalarDistinct : private DataHolder<T> {
 public:
+	using DataHolder<T>::ApproximateHeapSize;
 	ComparatorIndexedColumnScalarDistinct(const void* rawData, const VariantArray&, CondType);
 	RX_ALWAYS_INLINE bool Compare(const PayloadValue& /*item*/, IdType rowId) const noexcept {
 		const T& value = *(rawData_ + rowId.ToNumber());
@@ -360,6 +402,7 @@ private:
 template <typename T>
 class [[nodiscard]] ComparatorIndexedOffsetArray : private DataHolder<T> {
 public:
+	using DataHolder<T>::ApproximateHeapSize;
 	ComparatorIndexedOffsetArray(size_t offset, const VariantArray&, CondType);
 	RX_ALWAYS_INLINE bool Compare(const PayloadValue& item, IdType /*rowId*/) {
 		if (this->cond_ == CondAllSet) {
@@ -440,6 +483,7 @@ private:
 template <typename T>
 class [[nodiscard]] ComparatorIndexedOffsetArrayDistinct : private DataHolder<T> {
 public:
+	using DataHolder<T>::ApproximateHeapSize;
 	ComparatorIndexedOffsetArrayDistinct(size_t offset, const VariantArray&, CondType);
 	RX_ALWAYS_INLINE bool Compare(const PayloadValue& item, IdType /*rowId*/) {
 		if (this->cond_ == CondAllSet) {
@@ -531,6 +575,7 @@ class [[nodiscard]] ComparatorIndexedJsonPath : private DataHolder<T> {
 	using SingleType = typename Base::SingleType;
 
 public:
+	using DataHolder<T>::ApproximateHeapSize;
 	ComparatorIndexedJsonPath(const TagsPath& tagsPath, const PayloadType& payloadType, const VariantArray&, CondType);
 	RX_ALWAYS_INLINE bool Compare(const PayloadValue& item, IdType /*rowId*/) {
 		if (this->cond_ == CondAllSet) {
@@ -623,6 +668,7 @@ class [[nodiscard]] ComparatorIndexedJsonPathDistinct : private DataHolder<T> {
 	using SingleType = typename Base::SingleType;
 
 public:
+	using DataHolder<T>::ApproximateHeapSize;
 	ComparatorIndexedJsonPathDistinct(const TagsPath& tagsPath, const PayloadType& payloadType, const VariantArray&, CondType);
 	RX_ALWAYS_INLINE bool Compare(const PayloadValue& item, IdType /*rowId*/) {
 		if (this->cond_ == CondAllSet) {
@@ -723,6 +769,7 @@ private:
 
 class [[nodiscard]] ComparatorIndexedOffsetScalarString : private DataHolder<key_string> {
 public:
+	using DataHolder<key_string>::ApproximateHeapSize;
 	ComparatorIndexedOffsetScalarString(size_t offset, const VariantArray&, const CollateOpts&, CondType);
 	RX_ALWAYS_INLINE bool Compare(const PayloadValue& item, IdType /*rowId*/) const {
 		const std::string_view value = unaligned::read<p_string>(item.Ptr() + offset_);
@@ -769,6 +816,7 @@ private:
 // There are no column rawData for the string indexes
 class [[nodiscard]] ComparatorIndexedColumnScalarString : private DataHolder<key_string> {
 public:
+	using DataHolder<key_string>::ApproximateHeapSize;
 	ComparatorIndexedColumnScalarString(const void* rawData, const VariantArray&, const CollateOpts&, CondType);
 	RX_ALWAYS_INLINE bool Compare(const PayloadValue& /*item*/, IdType rowId) const {
 		const std::string_view value(*(rawData_ + rowId.ToNumber()));
@@ -814,6 +862,7 @@ private:
 
 class [[nodiscard]] ComparatorIndexedOffsetScalarStringDistinct : private DataHolder<key_string> {
 public:
+	using DataHolder<key_string>::ApproximateHeapSize;
 	ComparatorIndexedOffsetScalarStringDistinct(size_t offset, const VariantArray&, const CollateOpts&, CondType);
 	RX_ALWAYS_INLINE bool Compare(const PayloadValue& item, IdType /*rowId*/) const {
 		const std::string_view value = unaligned::read<p_string>(item.Ptr() + offset_);
@@ -863,6 +912,7 @@ private:
 
 class [[nodiscard]] ComparatorIndexedColumnScalarStringDistinct : private DataHolder<key_string> {
 public:
+	using DataHolder<key_string>::ApproximateHeapSize;
 	ComparatorIndexedColumnScalarStringDistinct(const void* rawData, const VariantArray&, const CollateOpts&, CondType);
 	RX_ALWAYS_INLINE bool Compare(const PayloadValue& /*item*/, IdType rowId) const {
 		const std::string_view value(*(rawData_ + rowId.ToNumber()));
@@ -910,6 +960,7 @@ private:
 
 class [[nodiscard]] ComparatorIndexedOffsetArrayString : private DataHolder<key_string> {
 public:
+	using DataHolder<key_string>::ApproximateHeapSize;
 	ComparatorIndexedOffsetArrayString(size_t offset, const VariantArray&, const CollateOpts&, CondType);
 	RX_ALWAYS_INLINE bool Compare(const PayloadValue& item, IdType /*rowId*/) {
 		if (cond_ == CondAllSet) {
@@ -992,6 +1043,7 @@ private:
 
 class [[nodiscard]] ComparatorIndexedOffsetArrayStringDistinct : private DataHolder<key_string> {
 public:
+	using DataHolder<key_string>::ApproximateHeapSize;
 	ComparatorIndexedOffsetArrayStringDistinct(size_t offset, const VariantArray&, const CollateOpts&, CondType);
 	RX_ALWAYS_INLINE bool Compare(const PayloadValue& item, IdType /*rowId*/) {
 		if (cond_ == CondAllSet) {
@@ -1085,6 +1137,7 @@ class [[nodiscard]] ComparatorIndexedJsonPathString : private DataHolder<key_str
 	using Base = DataHolder<key_string>;
 
 public:
+	using DataHolder<key_string>::ApproximateHeapSize;
 	ComparatorIndexedJsonPathString(const TagsPath&, const PayloadType&, const VariantArray&, const CollateOpts&, CondType);
 	RX_ALWAYS_INLINE bool Compare(const PayloadValue& item, IdType /*rowId*/) {
 		if (cond_ == CondAllSet) {
@@ -1180,6 +1233,7 @@ class [[nodiscard]] ComparatorIndexedJsonPathStringDistinct : private DataHolder
 	using Base = DataHolder<key_string>;
 
 public:
+	using DataHolder<key_string>::ApproximateHeapSize;
 	ComparatorIndexedJsonPathStringDistinct(const TagsPath&, const PayloadType&, const VariantArray&, const CollateOpts&, CondType);
 	RX_ALWAYS_INLINE bool Compare(const PayloadValue& item, IdType /*rowId*/) {
 		if (cond_ == CondAllSet) {
@@ -1293,6 +1347,7 @@ class [[nodiscard]] ComparatorIndexedCompositeBase : protected DataHolder<Payloa
 	using Base = DataHolder<PayloadValue>;
 
 public:
+	using DataHolder<PayloadValue>::ApproximateHeapSize;
 	ComparatorIndexedCompositeBase(const VariantArray& values, const CollateOpts& collate, const FieldsSet& fields,
 								   const PayloadType& payloadType, CondType cond);
 
@@ -1826,6 +1881,7 @@ public:
 		: impl_{createImpl(cond, values, rawData, distinct, isArray, payloadType, fields, collateOpts)}, indexName_{indexName} {}
 
 	std::string_view Name() const noexcept { return indexName_; }
+	size_t ApproximateHeapSize() const { return std::visit(comparators::approximateHeapSizeOrZero, impl_); }
 	std::string ConditionStr() const;
 	std::string Dump() const { return std::string{Name()} + ' ' + ConditionStr(); }
 	int GetMatchedCount(bool invert) const noexcept {

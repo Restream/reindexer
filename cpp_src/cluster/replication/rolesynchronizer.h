@@ -1,13 +1,24 @@
 #pragma once
 
-#include <vector>
-#include "client/cororeindexer.h"
-#include "core/dbconfig.h"
-#include "estl/looptaskexecutor.h"
-#include "rolesyncstatus.h"
+#include "client/reindexerconfig.h"
+#include "cluster/config.h"
+#include "core/namespace/namespacename.h"
+#include "core/namespace/namespacenamesets.h"
 
 namespace reindexer {
+
+class ILoopTaskExecutor;
+class RdxDeadlineContext;
+struct ReplicationConfigData;
+
+namespace net::ev {
+class dynamic_loop;
+}
+
 namespace cluster {
+
+struct RolesSyncNodeStatus;
+struct RolesSyncResult;
 
 /// @brief Resets obsolete async replication roles on followers.
 class [[nodiscard]] RolesSynchronizer {
@@ -34,8 +45,8 @@ public:
 private:
 	struct [[nodiscard]] ResetRoleTask {
 		std::vector<NamespaceName> namespaces;
-		DSN dsn;
-		int serverId;
+		AsyncReplNodeConfig target;
+		int sourceServerId;
 		int clusterId;
 		client::ReindexerConfig clientConfig;
 	};
@@ -52,15 +63,15 @@ private:
 													const client::ReindexerConfig& clientConfig);
 
 	/// Resets obsolete roles on one follower, recording counters and errors in status.
-	/// @param followerDsn - Follower DSN.
+	/// @param target - Single follower or secondary RAFT cluster.
 	/// @param baseConfig - Common replication configuration.
 	/// @param clientConfig - RPC client settings.
 	/// @param deadline - RPC client deadline.
-	/// @param namespacesToReplicate - Effective list of namespaces to preserve on this follower.
+	/// @param localNamespaces - User namespaces on the source.
 	/// @param status - Per-node result with reset attempts, successful resets, and the last error.
-	void synchronizeNode(const DSN& followerDsn, const ReplicationConfigData& baseConfig, const client::ReindexerConfig& clientConfig,
-						 const RdxDeadlineContext& deadline, const NsNamesHashSetT& namespacesToReplicate,
-						 RolesSyncNodeStatus& status) noexcept;
+	void synchronizeNode(const AsyncReplNodeConfig& target, const ReplicationConfigData& baseConfig,
+						 const client::ReindexerConfig& clientConfig, const RdxDeadlineContext& deadline,
+						 const NsNamesHashSetT& localNamespaces, RolesSyncNodeStatus& status) noexcept;
 
 	net::ev::dynamic_loop& loop_;
 	ILoopTaskExecutor& tasksExecutor_;

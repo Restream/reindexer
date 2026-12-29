@@ -3,8 +3,10 @@
 #include <algorithm>
 #include <filesystem>
 #include <iomanip>
+#include <iostream>
 #include <limits>
 #include <optional>
+#include <random>
 #include <string>
 #include <thread>
 
@@ -25,6 +27,7 @@
 #include "tools/fsops.h"
 #include "tools/jsontools.h"
 #include "tools/scope_guard.h"
+#include "tools/terminalutils.h"
 #include "vendor/hash/md5.h"
 #include "wal/walrecord.h"
 
@@ -102,6 +105,24 @@ static void appendCommandToChecksum(MD5& md5, std::string_view command) {
 	md5.add(command.data(), command.size());
 }
 
+static std::string escapeDumpToken(std::string_view value) {
+	auto escaped = reindexer::escapeString(value);
+	if (escaped.find(' ') == std::string::npos) {
+		return escaped;
+	}
+
+	std::string token;
+	token.reserve(escaped.size());
+	for (char ch : escaped) {
+		if (ch == ' ') {
+			token += R"(\u0020)";
+		} else {
+			token += ch;
+		}
+	}
+	return token;
+}
+
 static std::optional<size_t> fileSize(const std::string& filename) {
 	std::error_code ec;
 	const auto size = std::filesystem::file_size(filename, ec);
@@ -109,6 +130,38 @@ static std::optional<size_t> fileSize(const std::string& filename) {
 		return std::nullopt;
 	}
 	return static_cast<size_t>(size);
+}
+
+// Every reindexer_tool process shares the config file in the home directory, and each one reads it on start. Rewriting it in place
+// (truncate, then write) lets a concurrent reader see an empty or half written file, and two concurrent writers mix their contents.
+// So the new content goes to a private temporary file, which then replaces the config in one step.
+static void writeConfigFile(const std::string& path, std::string_view content) {
+	std::random_device rd;
+	const uint64_t salt = (uint64_t(rd()) << 32) ^ rd() ^ uint64_t(std::chrono::steady_clock::now().time_since_epoch().count());
+	const std::string tmpPath = fmt::format("{}.{:016x}.tmp", path, salt);
+	std::error_code ec;
+	if (reindexer::fs::WriteFile(tmpPath, content) != static_cast<int64_t>(content.size())) {
+		std::ignore = std::filesystem::remove(tmpPath, ec);
+		throw Error(errLogic, "Unable to write config file: '{}'", tmpPath);
+	}
+#ifdef _WIN32
+	// Windows refuses to replace a file while another process has it open, and readers hold the config only for a moment
+	constexpr int kRenameAttempts = 50;
+#else
+	constexpr int kRenameAttempts = 1;
+#endif
+	for (int attempt = 1;; ++attempt) {
+		std::filesystem::rename(tmpPath, path, ec);
+		if (!ec || attempt >= kRenameAttempts) {
+			break;
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	}
+	if (ec) {
+		std::error_code removeEc;
+		std::ignore = std::filesystem::remove(tmpPath, removeEc);
+		throw Error(errLogic, "Unable to write config file: '{}': {}", path, ec.message());
+	}
 }
 
 static size_t streamPositionToBytes(std::streampos pos, size_t fallback) noexcept {
@@ -1542,7 +1595,7 @@ Error CommandsProcessor<reindexer::Reindexer>::getAvailableDatabases(std::vector
 template <typename DBInterface>
 void CommandsProcessor<DBInterface>::checkForNsNameMatch(std::string_view str, std::vector<std::string>& suggestions) {
 	std::vector<NamespaceDef> allNsDefs;
-	Error err = db().EnumNamespaces(allNsDefs, reindexer::EnumNamespacesOpts().WithClosed());
+	Error err = db().EnumNamespaces(allNsDefs, reindexer::EnumNamespacesOpts().OnlyNames().WithClosed());
 	if (!err.ok()) {
 		return;
 	}
@@ -1638,7 +1691,7 @@ void CommandsProcessor<DBInterface>::queryResultsToJson(std::ostream& o, const t
 	reindexer::TerminalSize terminalSize;
 	if (scrollable) {
 		terminalSize = reindexer::getTerminalSize();
-		scrollable = (int(r.Count()) > terminalSize.height);
+		scrollable = terminalSize.height > 1 && int(r.Count()) > terminalSize.height;
 	}
 	bool prettyPrint = variables_[kVariableOutput] == kOutputModePretty;
 	for (auto it : r) {
@@ -1728,14 +1781,15 @@ void CommandsProcessor<DBInterface>::commandSelectSQL(std::string_view command) 
 		if (outputType == kOutputModeTable) {
 			auto jsonData = ToJSONVector(results);
 			auto isCanceled = [this]() -> bool { return cancelCtx_.IsCancelled(); };
+			const auto terminalSize = reindexer::getTerminalSize();
+			constexpr int columnsOpts = rx_tv::kRemoveRareColumns | rx_tv::kRemoveEmptyColumns;
 
 			rx_tv::TableViewBuilder tableResultsBuilder;
 			if (output_.IsCout() && !reindexer::isStdoutRedirected()) {
-				TableViewScroller resultsScroller(tableResultsBuilder, reindexer::getTerminalSize().height - 1);
-				resultsScroller.Scroll(output_, std::move(jsonData), isCanceled);
+				TableViewScroller resultsScroller(tableResultsBuilder, terminalSize);
+				resultsScroller.Scroll(output_, std::move(jsonData), isCanceled, columnsOpts);
 			} else {
-				tableResultsBuilder.Build(output_(), std::move(jsonData), isCanceled,
-										  rx_tv::kRemoveRareColumns | rx_tv::kRemoveEmptyColumns);
+				tableResultsBuilder.Build(output_(), std::move(jsonData), terminalSize.width, isCanceled, columnsOpts);
 			}
 		} else {
 			if (!cancelCtx_.IsCancelled()) {
@@ -2192,8 +2246,10 @@ void CommandsProcessor<DBInterface>::commandDump(std::string_view command) {
 			}
 
 			WrSerializer metaLine;
-			metaLine << "\\META PUT " << reindexer::escapeString(nsDef.name) << " " << reindexer::escapeString(mkey) << " "
-					 << reindexer::escapeString(mdata);
+			metaLine << "\\META PUT " << reindexer::escapeString(nsDef.name) << ' ' << escapeDumpToken(mkey);
+			if (!mdata.empty()) {
+				metaLine << ' ' << escapeDumpToken(mdata);
+			}
 			appendCommandToChecksum(checksum, metaLine.Slice());
 			wrser << metaLine.Slice() << '\n';
 		}
@@ -2261,7 +2317,7 @@ void CommandsProcessor<DBInterface>::commandNamespaces(std::string_view command)
 	} else if (iequals(subCommand, "list")) {
 		std::vector<NamespaceDef> allNsDefs;
 
-		auto err = db().EnumNamespaces(allNsDefs, reindexer::EnumNamespacesOpts().WithClosed());
+		auto err = db().EnumNamespaces(allNsDefs, reindexer::EnumNamespacesOpts().OnlyNames().WithClosed());
 		for (auto& ns : allNsDefs) {
 			output_() << ns.name << std::endl;
 		}
@@ -2408,10 +2464,7 @@ void CommandsProcessor<DBInterface>::commandSet(std::string_view command) {
 		configBuilder.Put(it->first, it->second);
 	}
 	configBuilder.End();
-	const auto cfgPath = reindexer::fs::JoinPath(reindexer::fs::GetHomeDir(), kConfigFile);
-	if (reindexer::fs::WriteFile(cfgPath, wrser.Slice()) < 0) {
-		throw Error(errLogic, "Unable to write config file: '{}'", cfgPath);
-	}
+	writeConfigFile(reindexer::fs::JoinPath(reindexer::fs::GetHomeDir(), kConfigFile), wrser.Slice());
 }
 
 template <>

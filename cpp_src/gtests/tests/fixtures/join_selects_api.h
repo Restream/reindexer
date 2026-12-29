@@ -329,24 +329,6 @@ protected:
 		rt.UpsertJSON(reindexer::kConfigNamespace, ser.Slice());
 	}
 
-	void TurnOnJoinCache(const std::string& nsName, std::string_view mode = "on") {
-		reindexer::WrSerializer ser;
-		reindexer::JsonBuilder jb(ser);
-
-		jb.Put("type", "namespaces");
-		auto nsArray = jb.Array("namespaces");
-		auto ns = nsArray.Object();
-		ns.Put("namespace", nsName.c_str());
-		ns.Put("log_level", "none");
-		ns.Put("join_cache_mode", mode);
-		ns.Put("start_copy_policy_tx_size", 10000);
-		ns.End();
-		nsArray.End();
-		jb.End();
-
-		rt.UpsertJSON(reindexer::kConfigNamespace, ser.Slice());
-	}
-
 	void CheckJoinsInComplexWhereCondition(const QueryResults& qr) {
 		for (auto it : qr) {
 			Item item = it.GetItem(false);

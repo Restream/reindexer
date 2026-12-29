@@ -220,8 +220,8 @@ void SelectIteratorContainer::CheckFirstQuery() {
 
 SelectKeyResults SelectIteratorContainer::processQueryEntry(const QueryEntry& qe, const NamespaceImpl& ns, StrictMode strictMode) {
 	if (!qe.HaveEmptyField()) {
-		return ComparatorNotIndexed{qe.FieldName(), qe.Condition(), qe.Values(), ns.payloadType(), qe.Fields().getTagsPath(0),
-									qe.Distinct()};
+		const auto& path = qe.Fields().Paths().front();
+		return ComparatorNotIndexed{qe.FieldName(), qe.Condition(), qe.Values(), ns.payloadType(), path, qe.Distinct()};
 	} else if (strictMode == StrictModeNone) {
 		// Ignore non-index/non-existing fields
 		if (qe.Condition() == CondEmpty) {
@@ -300,9 +300,7 @@ h_vector<SelectKeyResults, 2> SelectIteratorContainer::processQueryEntry(const Q
 	}
 
 	if (index->Opts().GetCollateMode() == CollateUTF8 || isRanked) {
-		for (auto& key : qe.Values()) {
-			key.EnsureUTF8();
-		}
+		qe.Values().EnsureUTF8();
 	}
 
 	h_vector<SelectKeyResults, 2> result;
@@ -361,6 +359,13 @@ void SelectIteratorContainer::processQueryEntryResults(SelectKeyResults&& select
 					return;
 				}
 
+				const bool inBracket = selResults.size() > 1 && (op != OpAnd || nextOp == OpOr);
+				const int outerPlanningBudget{planningBudget_};
+				if (inBracket) {
+					assertrx_throw(op != OpOr || lastAppendedOrClosed() != end());
+					OpenBracket(op);
+					op = OpAnd;
+				}
 				for (SelectKeyResult& res : selResults) {
 					switch (op) {
 						case OpOr: {
@@ -406,6 +411,10 @@ void SelectIteratorContainer::processQueryEntryResults(SelectKeyResults&& select
 						// last appended is always a SelectIterator
 						lastAppendedOrClosed()->Value<SelectIterator>().SetUnsorted();
 					}
+				}
+				if (inBracket) {
+					CloseBracket();
+					planningBudget_ = outerPlanningBudget;
 				}
 			},
 			[&](concepts::OneOf<ComparatorNotIndexed, Template<ComparatorIndexed, bool, int, int64_t, double, key_string, PayloadValue,
@@ -453,19 +462,19 @@ void SelectIteratorContainer::bindFieldEqualPositions(const NamespaceImpl& ns, c
 				throw Error(errParams, "Equal positions doesn't support 'composite' values");
 			}
 		}
-		assertrx_throw(qe.Fields().size() == 1);
+		assertrx_throw(qe.Fields().Size() == 1);
 
 		if constexpr (std::is_same_v<EqCompT, EqualPositionComparator>) {
-			if (qe.Fields()[0] == IndexValueType::SetByJsonPath) {
-				const auto& fieldPath = qe.Fields().getFieldsPath(0);
-				size_t sz = std::visit([](auto& p) { return p.size(); }, fieldPath);
-				if (sz == 0) {
+			const auto field = qe.Fields()[0];
+			if (const auto* path = field.TryPath()) {
+				const auto& fieldPath = *path;
+				if (fieldPath.empty()) {
 					containsNonExistingFields = true;
 					break;
 				}
-				cmp.BindField(qe.FieldName(), qe.Fields().getFieldsPath(0), qe.Values(), qe.Condition());
+				cmp.BindField(qe.FieldName(), fieldPath, qe.Values(), qe.Condition());
 			} else {
-				const size_t idxNo = qe.Fields()[0];
+				const size_t idxNo = field.GetIndex();
 				assertrx_throw(idxNo < ns.indexes().size());
 				cmp.BindField(qe.FieldName(), idxNo, qe.Values(), qe.Condition(), ns.indexes()[idxNo]->Opts().collateOpts_);
 			}
@@ -761,13 +770,13 @@ void SelectIteratorContainer::ExplainJSON(int iters, JsonBuilder& builder, std::
 void SelectIteratorContainer::Clear(bool preserveDistincts) {
 	if (preserveDistincts) [[unlikely]] {
 		assertrx_throw(preservedDistincts_.Empty());
-		for (size_t i = 0, sz = Size(); i < sz; ++i) {
+		for (size_t i = 0, sz = Size(); i < sz; i = Next(i)) {
 			Visit(
 				i, Skip<JoinSelectIterator, AlwaysFalse, AlwaysTrue, KnnRawSelectResult>{},
-				[this, &i](const SelectIteratorsBracket& bracket) {
+				[this, i](const SelectIteratorsBracket& bracket) {
 					// Check that brackets does not contain distincts
-					for (size_t bracketEnd = i + bracket.Size(); i < bracketEnd; ++i) {
-						Visit(i,
+					for (size_t j = i + 1, bracketEnd = i + bracket.Size(); j < bracketEnd; ++j) {
+						Visit(j,
 							  Skip<SelectIteratorsBracket, JoinSelectIterator, AlwaysFalse, AlwaysTrue, KnnRawSelectResult,
 								   ArithmeticComparator>{},
 							  [](const concepts::OneOf<SelectIterator, ComparatorsPackT> auto& e) {
@@ -862,18 +871,18 @@ ContainRanked SelectIteratorContainer::prepareIteratorsForSelectLoop(QueryPrepro
 				std::vector<int> fieldsIndex;
 				std::vector<std::pair<const void*, KeyValueType>> fieldsColumn;
 				const FieldsSet& fieldSet = qe.FieldNames();
-				const size_t fieldSetSize = fieldSet.size();
+				const size_t fieldSetSize = fieldSet.Size();
 				assertrx_throw(fieldSetSize > 1);
 				rawData.reserve(fieldSetSize);
 				fieldsIndex.reserve(fieldSetSize);
 				fieldsColumn.reserve(fieldSetSize);
-				int tagPathIdx = 0;
 				unsigned int indexedColumnCount = 0;
 				unsigned int indexedScalarCount = 0;
 				unsigned int indexedArrayCount = 0;
 				std::string comparatorName("MultiDistinct");
-				for (const auto& f : fieldSet) {
-					if (f != IndexValueType::SetByJsonPath) {
+				for (const auto field : fieldSet) {
+					if (const auto* fieldIdx = field.TryIndex()) {
+						const auto f = *fieldIdx;
 						if (ns.indexes()[f]->Type() == IndexRTree) {
 							throw Error(errLogic, "Rtree index is not supported in the distinct aggregator. Field name '{}'",
 										ns.indexes()[f]->Name());
@@ -891,10 +900,10 @@ ContainRanked SelectIteratorContainer::prepareIteratorsForSelectLoop(QueryPrepro
 						comparatorName += ' ';
 						comparatorName += ns.indexes()[f]->Name();
 					} else {
-						rawData.emplace_back(std::in_place_index<2>, fieldSet.getTagsPath(tagPathIdx));
+						const auto& tagsPath = field.GetPath();
+						rawData.emplace_back(std::in_place_index<2>, tagsPath);
 						comparatorName += ' ';
-						comparatorName += ns.tagsMatcher().Path2Name(fieldSet.getTagsPath(tagPathIdx));
-						tagPathIdx++;
+						comparatorName += ns.tagsMatcher().Path2Name(tagsPath);
 					}
 				}
 				if (indexedColumnCount == fieldSetSize) {
@@ -984,32 +993,11 @@ ContainRanked SelectIteratorContainer::prepareIteratorsForSelectLoop(QueryPrepro
 				}
 				return isFT;
 			},
-			[&](const QueryFunctionEntry& qe) {
-				auto verifyIndexField = [&](const QueryField& field) {
-					const auto& index{ns.indexes()[field.IndexNo()]};
-					if (index && IsComposite(index->Type())) {
-						if (field.Fields().size() != 1) {
-							throw Error(errQueryExec,
-										"Conditions with user-defined functions are not allowed for composite indexes with more than one "
-										"jsonpath.");
-						}
-					}
-				};
-				for (size_t i = 0; i < qe.Fields(); ++i) {
-					if (qe.FieldData(i).IsFieldIndexed()) {
-						verifyIndexField(qe.FieldData(i));
-					}
-				}
-				if (qe.HasComparisonField() && qe.ComparisonField().IsFieldIndexed()) {
-					verifyIndexField(qe.ComparisonField());
-				}
-				ArithmeticComparator comparator{qe, ns.payloadType(), ns, ns.metadataView(), ns.tagsMatcher()};
-				std::ignore = Append(op, std::move(comparator));
-				return ContainRanked_False;
+			[](const QueryFunctionEntry& qe) -> ContainRanked {
+				throw Error{errQueryExec, "Function '{}' is not supported yet.", qe.Function().Name()};
 			},
 			[&](const QueryArithmeticEntry& qe) {
-				ArithmeticComparator comparator{QueryArithmeticEntry{qe}, ns.payloadType(), ns,
-												ns.metadataView(),		  ns.tagsMatcher(), nowNsec};
+				ArithmeticComparator comparator{QueryArithmeticEntry{qe}, ns.payloadType(), ns.metadataView(), nowNsec};
 				std::ignore = Append(op, std::move(comparator));
 				return ContainRanked_False;
 			},
@@ -1123,7 +1111,7 @@ bool SelectIteratorContainer::checkIfSatisfyAllConditions(iterator begin, iterat
 				assertrx_throw(!ctx_->joinItemsProcessors.empty());
 				ConstPayload pl(*pt_, pv);
 				auto& joinItemsProcessor = ctx_->joinItemsProcessors[jit.joinIndex];
-				return joinItemsProcessor.Process(properRowId, ctx_->nsid, pl, ctx_->floatVectorsHolder, withJoinedItems);
+				return joinItemsProcessor.Process(properRowId, pl, ctx_->floatVectorsHolder, withJoinedItems);
 			},
 			[&pv, properRowId] RX_PRE_LMBD_ALWAYS_INLINE(
 				concepts::OneOf<ComparatorsPackT> auto& c) RX_POST_LMBD_ALWAYS_INLINE { return c.Compare(pv, properRowId); },

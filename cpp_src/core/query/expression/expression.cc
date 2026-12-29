@@ -123,7 +123,8 @@ void ValidateExpressions(ExpressionType leftExpression, ExpressionType rightExpr
 		}
 		case ExpressionTypeExpression: {
 			static constexpr std::array kNoSub{ExpressionTypeValues, ExpressionTypeField, ExpressionTypeExpression};
-			static constexpr std::array kFull{ExpressionTypeValues, ExpressionTypeSubQuery};
+			static constexpr std::array kFull{ExpressionTypeValues, ExpressionTypeField, ExpressionTypeExpression, ExpressionTypeArithmetic,
+											  ExpressionTypeSubQuery};
 			allowed = full ? std::span<const ExpressionType>{kFull} : std::span<const ExpressionType>{kNoSub};
 			break;
 		}
@@ -138,13 +139,15 @@ void ValidateExpressions(ExpressionType leftExpression, ExpressionType rightExpr
 		}
 		case ExpressionTypeArithmetic: {
 			static constexpr std::array kNoSub{ExpressionTypeValues, ExpressionTypeField, ExpressionTypeArithmetic};
-			static constexpr std::array kFull{ExpressionTypeValues, ExpressionTypeField, ExpressionTypeArithmetic, ExpressionTypeSubQuery};
+			static constexpr std::array kFull{ExpressionTypeValues, ExpressionTypeField, ExpressionTypeExpression, ExpressionTypeArithmetic,
+											  ExpressionTypeSubQuery};
 			allowed = full ? std::span<const ExpressionType>{kFull} : std::span<const ExpressionType>{kNoSub};
 			break;
 		}
 		case ExpressionTypeValues: {
 			static constexpr std::array kNoSub{ExpressionTypeField, ExpressionTypeValues, ExpressionTypeExpression};
-			static constexpr std::array kFull{ExpressionTypeField, ExpressionTypeValues, ExpressionTypeArithmetic, ExpressionTypeSubQuery};
+			static constexpr std::array kFull{ExpressionTypeField, ExpressionTypeValues, ExpressionTypeExpression, ExpressionTypeArithmetic,
+											  ExpressionTypeSubQuery};
 			allowed = full ? std::span<const ExpressionType>{kFull} : std::span<const ExpressionType>{kNoSub};
 			break;
 		}

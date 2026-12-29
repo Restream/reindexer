@@ -39,12 +39,12 @@ public:
 
 	TagsPath path2tag(std::string_view jsonPath, CanAddField, WasUpdated&);
 
-	IndexedTagsPath path2indexedtag(std::string_view jsonPath) const {
+	TagsPathWithSubscripts path2indexedtag(std::string_view jsonPath) const {
 		WasUpdated wasUpdated = WasUpdated_False;
 		return const_cast<TagsMatcherImpl*>(this)->path2indexedtag(jsonPath, CanAddField_False, wasUpdated);
 	}
 
-	IndexedTagsPath path2indexedtag(std::string_view jsonPath, CanAddField, WasUpdated&);
+	TagsPathWithSubscripts path2indexedtag(std::string_view jsonPath, CanAddField, WasUpdated&);
 
 	TagName name2tag(std::string_view name) const {
 		auto res = names2tags_.find(name);
@@ -120,16 +120,17 @@ public:
 	std::string DumpNames() const;
 	std::string DumpPaths() const;
 
-	std::string Path2Name(const TagsPath& tp) const {
+	std::string Path2Name(TagsPathView tp) const {
 		std::string res;
-		for (TagName t : tp) {
-			if (!res.empty()) {
+		for (size_t i = 0; i < tp.size(); ++i) {
+			if (i != 0) {
 				res += '.';
 			}
-			res += tag2name(t);
+			res += tag2name(tp[i]);
 		}
 		return res;
 	}
+	std::string Path2Name(TagsPathWithSubscriptsView) const;
 	// Check if this tagsmatcher includes all the tags from the other tagsmatcher
 	bool Contains(const TagsMatcherImpl& tm) const noexcept {
 		return tags2names_.size() >= tm.tags2names_.size() && std::equal(tm.tags2names_.begin(), tm.tags2names_.end(), tags2names_.begin());

@@ -299,8 +299,11 @@ private:
 	template <typename LockerT>
 	static bool selectSubQuery(ConstQueryImpl subQuery, ConstQueryImpl mainQuery, LockerT&, FtFunctionsHolder&,
 							   std::vector<SubQueryExplain>&, const RdxContext&);
+	enum class [[nodiscard]] SubQueryValues : uint8_t { Flat, PointPerItem, MarkEmptyItems };
+	struct SubQueryProjection;
 	template <typename LockerT, std::invocable<> MakeExplainFieldOrKeys>
-	static VariantArray selectSubQuery(ConstQueryImpl subQuery, ConstQueryImpl mainQuery, LockerT&, LocalQueryResults&, FtFunctionsHolder&,
+	static VariantArray selectSubQuery(ConstQueryImpl subQuery, ConstQueryImpl mainQuery, const NamespaceImpl::Ptr& ns,
+									   const SubQueryProjection&, SubQueryValues, LockerT&, LocalQueryResults&, FtFunctionsHolder&,
 									   MakeExplainFieldOrKeys&& explainFieldOrKeys, std::vector<SubQueryExplain>&, const RdxContext&);
 
 	template <typename LockerType>
@@ -311,8 +314,6 @@ private:
 	static void preselectSubQueriesInJoins(QueryImpl q, std::vector<LocalQueryResults>& queryResultsHolder, LockerType& locks,
 										   FtFunctionsHolder& func, std::vector<SubQueryExplain>& subQueryExplains, const RdxContext& ctx);
 
-	// Root sort is copied onto every merge subquery and bound again inside that namespace.
-	static void copyParentSorting(JoinedQuery& dst, ConstQueryImpl parent);
 	// Keeps the earlier row when the same namespace and the same fields filter return one item twice.
 	// rowsPerNs is the number of rows each namespace appended. It only sizes the hash set.
 	static void deduplicateMergedItems(ItemRefVector& items, std::span<NamespaceImpl* const> namespaces, std::span<const size_t> rowsPerNs,

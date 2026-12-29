@@ -2298,6 +2298,43 @@ func TestDSLQueriesParsingErrors(t *testing.T) {
 		}
 	})
 
+	t.Run("dsl filter value array can not contain null", func(t *testing.T) {
+		valuesByCond := map[string][]string{
+			"eq":     {"null", "null, 1", "1, null"},
+			"set":    {"null", "null, 1", "1, null"},
+			"allset": {"null", "null, \"a\"", "\"a\", null"},
+			"range":  {"null, 1", "1, null"},
+			"lt":     {"null"},
+			"like":   {"null"},
+		}
+		for _, target := range []string{
+			`"field": "id"`,
+			`"subquery": {"namespace": "test_namespace_dsl", "select_filter": ["id"]}`,
+		} {
+			for cond, values := range valuesByCond {
+				for _, value := range values {
+					const jsonDSL = `
+					{
+						"namespace": "test_namespace_dsl",
+						"filters": [
+							{
+								"op": "AND",
+								%s,
+								"cond": "%s",
+								"value": [%s]
+							}
+						]
+					}
+					`
+
+					var dslQ dsl.DSL
+					err := json.Unmarshal([]byte(fmt.Sprintf(jsonDSL, target, cond, value)), &dslQ)
+					require.EqualError(t, err, "filter value array can not contain null", "%s %s [%s]", target, cond, value)
+				}
+			}
+		}
+	})
+
 	t.Run("dsl join invalid filter array values args", func(t *testing.T) {
 		for _, cond := range []string{"gt", "lt", "ge", "le"} {
 			for _, value := range []string{"[]", "[1,2]"} {

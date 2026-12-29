@@ -26,7 +26,6 @@ public:
 	FieldIterator& operator=(FieldIterator&&) = default;
 
 	bool operator==(const FieldIterator& other) const;
-	bool operator!=(const FieldIterator& other) const { return !operator==(other); }
 
 	const_reference operator[](size_t itemIndex) const noexcept {
 		assertrx(nsRes_);
@@ -48,15 +47,11 @@ public:
 	ItemImpl GetItem(int itemIndex, const PayloadType& pt, const TagsMatcher& tm) const;
 	const ItemRefRanked& GetItemRefRanked(int itemIndex) const;
 
-	/// This function returns LocalQueryResults without namespace context.
-	/// A user should call qr.addNSContext() to be able to get items/jsons.
-	LocalQueryResults ToQueryResults() const;
-
 	///	Creates and returns LocalQueryResults for joined
 	/// items with appropriate Context from JoinedItemContext.
 	/// @param leftItemCtx - JoinedItemContext of left NS item.
 	/// @returns LocalQueryResults object with all nested items.
-	LocalQueryResults ToQueryResults(JoinedItemContext& leftItemCtx) const;
+	LocalQueryResults ToQueryResults(const JoinedItemContext& leftItemCtx) const;
 
 	int ItemsCount() const;
 
@@ -73,9 +68,9 @@ private:
 /// Iterates over joined fields of item.
 class [[nodiscard]] ItemIterator {
 public:
-	ItemIterator(const NamespaceResults* parent, IdType rowid) noexcept : nsRes_(parent), rowid_(rowid) {
+	ItemIterator(const NamespaceResults* parent, IdType rowid) noexcept : nsRes_(parent) {
 		if (nsRes_) {
-			auto it{nsRes_->offsets_.find(rowid_)};
+			auto it{nsRes_->offsets_.find(rowid)};
 			if (it != nsRes_->offsets_.end()) {
 				offsetsPtr_ = &it->second;
 			}
@@ -101,7 +96,6 @@ private:
 	FieldIterator createFieldIterator(uint8_t joinedField) const;
 
 	const NamespaceResults* nsRes_;
-	const IdType rowid_;
 	const ItemsOffsets* offsetsPtr_{nullptr};
 	mutable std::optional<int> joinedItemsCount_;
 };

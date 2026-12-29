@@ -1,8 +1,12 @@
 #pragma once
 
+#include <string>
+#include <type_traits>
+#include <utility>
 #include "estl/defines.h"
 #include "estl/h_vector.h"
 #include "sort/pdqsort.hpp"
+#include "tools/stringstools.h"
 
 namespace reindexer {
 
@@ -40,7 +44,7 @@ struct [[nodiscard]] AreaDebug {
 	enum class [[nodiscard]] PhraseMode { None, Start, End };
 	AreaDebug() = default;
 	AreaDebug(unsigned s, unsigned e, unsigned idx, std::string&& p, PhraseMode phMode) noexcept
-		: start(s), end(e), arrayIdx(idx), props(p), phraseMode(phMode) {}
+		: start(s), end(e), arrayIdx(idx), props(std::move(p)), phraseMode(phMode) {}
 	RX_ALWAYS_INLINE bool Concat(const AreaDebug&) noexcept { return false; }
 	unsigned start = 0;
 	unsigned end = 0;
@@ -59,6 +63,16 @@ public:
 
 	size_t Size() const noexcept { return data_.size(); }
 
+	size_t HeapSize() const noexcept {
+		size_t size = data_.heap_size();
+		if constexpr (std::is_same_v<AreaType, AreaDebug>) {
+			for (const auto& area : data_) {
+				size += approximateStringHeapSize(area.props);
+			}
+		}
+		return size;
+	}
+
 	bool Empty() const noexcept { return data_.empty(); }
 
 	void Commit() {
@@ -75,10 +89,13 @@ public:
 	}
 
 	bool Insert(AreaType&& area, float termRank, unsigned maxAreasInDoc, float maxTermRank) {
+		if (maxAreasInDoc == 0) {
+			return false;
+		}
 		if (index_ > 0 && data_[(index_ - 1) % maxAreasInDoc].Concat(area)) {
 			return true;
 		} else {
-			if (maxAreasInDoc > 0 && data_.size() == maxAreasInDoc) {
+			if (data_.size() == maxAreasInDoc) {
 				if (termRank > maxTermRank) {
 					data_[index_ % maxAreasInDoc] = std::move(area);
 					index_++;
@@ -144,6 +161,13 @@ public:
 		size_t size = 0;
 		for (const auto& aVec : areas_) {
 			size += aVec.Size();
+		}
+		return size;
+	}
+	size_t HeapSize() const noexcept {
+		size_t size = areas_.heap_size();
+		for (const auto& field : areas_) {
+			size += field.HeapSize();
 		}
 		return size;
 	}

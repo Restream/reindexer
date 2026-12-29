@@ -13,6 +13,7 @@
 #include "core/reindexer_impl/rx_selector.h"
 #include "estl/algorithm.h"
 #include "helpers.h"
+#include "tools/float_comparison.h"
 #include "vendor/sparse-map/sparse_set.h"
 
 using namespace reindexer;
@@ -32,20 +33,6 @@ void removeNullValues(VariantArray& values) {
 				 values.cend());
 }
 
-size_t updateQueryEntry(QueryImpl itemQuery, VariantArray&& values, CondType condition, size_t entryIndex) {
-	size_t updatedEntries = 0;
-
-	if (values.empty()) {
-		updatedEntries = itemQuery.ReplaceQueryEntry<AlwaysFalse>(entryIndex);
-	} else {
-		const QueryEntry& qentry{itemQuery.Entries().Get<QueryEntry>(entryIndex)};
-		updatedEntries = itemQuery.ReplaceQueryEntry<QueryEntry>(entryIndex, qentry, condition, std::move(values));
-		values = {};
-	}
-
-	return updatedEntries;
-}
-
 size_t updateQueryEntryValues(Query& itemQuery, std::optional<Query>& itemQueryCopy, VariantArray& values, size_t qeIdx) {
 	auto itemQueryImpl = Impl(itemQueryCopy.has_value() ? itemQueryCopy.value() : itemQuery);
 
@@ -54,24 +41,23 @@ size_t updateQueryEntryValues(Query& itemQuery, std::optional<Query>& itemQueryC
 	const auto initialSize = itemQueryImpl.Entries().Size();
 #endif	// RX_WITH_STDLIB_DEBUG
 
-	size_t updatedEntries{1};
-
 	removeNullValues(values);
-	if (values.empty() || !itemQueryImpl.TryUpdateQueryEntryInplace(qeIdx, values)) {
-		if (!itemQueryCopy.has_value()) {
-			itemQueryCopy.emplace(itemQuery);
-			itemQueryImpl = Impl(itemQueryCopy.value());
-		}
-		const QueryEntry& qentry{itemQueryImpl.Entries().Get<QueryEntry>(qeIdx)};
-		updatedEntries = updateQueryEntry(itemQueryImpl, std::move(values), qentry.Condition(), qeIdx);
-	}
+	if (!values.empty() && itemQueryImpl.TryUpdateQueryEntryInplace(qeIdx, values)) {
 #ifdef RX_WITH_STDLIB_DEBUG
-	else {
 		assertrx_dbg(initialCond == itemQueryImpl.Entries().Get<QueryEntry>(qeIdx).Condition());
 		assertrx_dbg(initialSize == itemQueryImpl.Entries().Size());
-	}
 #endif	// RX_WITH_STDLIB_DEBUG
-
+		return 1;
+	}
+	if (!itemQueryCopy.has_value()) {
+		itemQueryImpl = Impl(itemQueryCopy.emplace(itemQuery));
+	}
+	if (values.empty()) {
+		return itemQueryImpl.ReplaceQueryEntry<AlwaysFalse>(qeIdx);
+	}
+	const auto& qentry = itemQueryImpl.Entries().Get<QueryEntry>(qeIdx);
+	const auto updatedEntries = itemQueryImpl.ReplaceQueryEntry<QueryEntry>(qeIdx, qentry, qentry.Condition(), std::move(values));
+	values = {};
 	return updatedEntries;
 }
 
@@ -86,44 +72,59 @@ size_t updateQueryEntryValues(Query& itemQuery, std::optional<Query>& itemQueryC
  *         WHERE ns2.active = true
  *     ) ON ns.id = ns2.owner_id OR ns.alt_id = ns2.owner_id;
  *
- * Then the per-item Right NS query (with such ids: {"id": 10, "alt_id": 20}) should look like this:
+ * and the preselect returned rows (preselected_rows), then the per-item Right NS query
+ * (with such ids: {"id": 10, "alt_id": 20}) looks like this:
  *
  *     SELECT * FROM ns2
  *     INNER JOIN ns3 ON ns2.x = ns3.x OR ns2.y = ns3.y
  *     WHERE ns2.active = true
  *       AND ns2.owner_id = 10 OR ns2.owner_id = 20;
+ *
+ * ON conditions are appended without brackets. OR binds to the previous condition,
+ * so this WHERE means ns2.active = true AND (ns2.owner_id = 10 OR ns2.owner_id = 20).
+ *
+ * In other cases (no nested JOINs or no_preselect) WHERE and nested JOINs are taken from the preselect,
+ * and the per-item query keeps only sorting and ON conditions:
+ *
+ *     SELECT * FROM ns2
+ *     WHERE ns2.owner_id = 10 OR ns2.owner_id = 20;
  **/
-RightNsItemQuery buildRightNsItemQuery(ConstQueryImpl mainQuery, ConstJoinedQueryImpl joinedQuery, const QueryFieldResolver& leftFields,
-									   const QueryFieldResolver& rightFields, StrictMode strictMode) {
+RightNsItemQuery buildRightNsItemQuery(ConstQueryImpl mainQuery, ConstJoinedQueryImpl joinedQuery,
+									   const PreSelect::PreSelectT& preSelectPayload) {
 	const auto joinedQueryImpl = Impl(*joinedQuery);
-	const bool withNestedJoins{!joinedQueryImpl.JoinQueries().empty()};
+	const bool copyJoinedQuery{!joinedQueryImpl.JoinQueries().empty() &&
+							   !std::holds_alternative<SelectIteratorContainer>(preSelectPayload)};
 
-	Query itemQuery{withNestedJoins ? static_cast<const Query&>(*joinedQuery) : Query{joinedQueryImpl.NsName()}};
+	Query itemQuery{copyJoinedQuery ? static_cast<const Query&>(*joinedQuery) : Query{joinedQueryImpl.NsName()}};
 	auto itemQueryImpl = Impl(itemQuery);
 	itemQuery.Explain(mainQuery.NeedExplain())
 		.Debug(joinedQueryImpl.DebugLevel())
 		.Limit(joinedQueryImpl.Limit())
 		.Strict(mainQuery.GetStrictMode());
-	if (!withNestedJoins) {
-		for (const auto& jse : joinedQueryImpl.GetSortingEntries()) {
-			itemQuery.Sort(jse.expression, jse.desc ? SortOrder::Desc : SortOrder::Asc);
-		}
+	if (!copyJoinedQuery) {
+		itemQueryImpl.CopySortingFrom(joinedQueryImpl);
 	}
 
 	itemQuery.Offset(0);
 	itemQueryImpl.ReserveQueryEntries(itemQueryImpl.Entries().Size() + joinedQuery.JoinEntries().size());
 
 	const size_t joinEntriesStart{itemQueryImpl.Entries().Size()};
-	for (auto& je : joinedQuery.JoinEntries()) {
-		leftFields.Resolve(const_cast<QueryJoinEntry&>(je).LeftFieldData());
-		leftFields.VerifyJoinField(je.LeftFieldData(), strictMode);
-		rightFields.Resolve(const_cast<QueryJoinEntry&>(je).RightFieldData());
-		rightFields.VerifyJoinField(je.RightFieldData(), strictMode);
+	for (const auto& je : joinedQuery.JoinEntries()) {
 		itemQueryImpl.AddCondition<QueryEntry>(je.Operation(), QueryField(je.RightFieldData()), InvertCondition(je.Condition()),
 											   QueryEntry::IgnoreEmptyValues{});
 	}
 
 	return {std::move(itemQuery), joinEntriesStart};
+}
+
+void resolveJoinFields(ConstJoinedQueryImpl joinedQuery, const QueryFieldResolver& leftFields, const QueryFieldResolver& rightFields,
+					   StrictMode strictMode) {
+	for (const auto& je : joinedQuery.JoinEntries()) {
+		leftFields.Resolve(const_cast<QueryJoinEntry&>(je).LeftFieldData());
+		leftFields.VerifyJoinField(je.LeftFieldData(), strictMode);
+		rightFields.Resolve(const_cast<QueryJoinEntry&>(je).RightFieldData());
+		rightFields.VerifyJoinField(je.RightFieldData(), strictMode);
+	}
 }
 
 void setJoinedFieldsCount(Results& joined, int nsid, uint32_t joinedFields) {
@@ -140,20 +141,40 @@ void setJoinedFieldsCount(Results& joined, int nsid, uint32_t joinedFields) {
 	}
 }
 
+PreSelect::ValuesOptimizationStatus getValuesOptimizationStatus(ConstJoinedQueryImpl joinedQuery,
+																const NamespaceMetadataView& rightNsMetadata, ConstQueryImpl mainQuery) {
+	const auto joinedQueryImpl = Impl(*joinedQuery);
+	if (!joinedQueryImpl.JoinQueries().empty()) {
+		// PreSelect::Values cannot evaluate JoinQueryEntry, we need other paths to be able
+		// to call SelectIteratorContainer::Process (which already handles JOIN logic).
+		return PreSelect::ValuesOptimizationStatus::DisabledByNestedJoin;
+	}
+	const int firstCompositeIndex = rightNsMetadata.GetCompositeIndexesRange().begin;
+	for (const auto& je : joinedQuery.JoinEntries()) {
+		if (je.RightFieldData().IndexNo() >= firstCompositeIndex) {
+			return PreSelect::ValuesOptimizationStatus::DisabledByCompositeIndex;
+		}
+	}
+	for (const auto& se : mainQuery.GetSortingEntries()) {
+		if (IsSortedByJoinedField(se.expression, joinedQueryImpl.NsName())) {
+			return PreSelect::ValuesOptimizationStatus::DisabledByJoinedFieldSort;	// TODO maybe allow #1410
+		}
+	}
+	return PreSelect::ValuesOptimizationStatus::Enabled;
+}
+
 }  // namespace
 
-ItemsProcessor::ItemsProcessor(JoinType joinType, NamespaceImplPtr leftNs, NamespaceImplPtr rightNs, const QueryResultsContext* rightNsCtx,
-							   int leftNsId, int rightNsId, CacheRes&& joinRes, Query&& itemQuery, FieldsFilter fieldsFilter,
-							   LocalQueryResults& result, const JoinedQuery& joinQuery, size_t joinEntriesStart,
-							   PreSelectExecuteCtx&& preSelCtx, uint16_t joinedFieldIdx, ItemsProcessors&& childItemsProcessors,
-							   FtFunctionsHolder& selectFunctions, bool inTransaction, int64_t lastUpdateTime,
+ItemsProcessor::ItemsProcessor(NamespaceImplPtr leftNs, NamespaceImplPtr rightNs, int leftNsId, int rightNsId, CacheRes&& joinRes,
+							   Query&& itemQuery, std::shared_ptr<const FieldsFilter> fieldsFilter, LocalQueryResults& result,
+							   ConstJoinedQueryImpl joinQuery, size_t joinEntriesStart, PreSelect::CPtr preSelect, uint16_t joinedFieldIdx,
+							   ItemsProcessors&& childItemsProcessors, FtFunctionsHolder& selectFunctions, int64_t lastUpdateTime,
 							   SetLimit0ForChangeJoin limit0, const RdxContext& rdxCtx)
-	: joinType_(joinType),
+	: joinType_(joinQuery.GetJoinType()),
 	  called_(0),
 	  matched_(0),
 	  leftNs_(std::move(leftNs)),
 	  rightNs_(std::move(rightNs)),
-	  rightNsCtx_(rightNsCtx),
 	  leftNsId_(leftNsId),
 	  rightNsId_(rightNsId),
 	  joinRes_(std::move(joinRes)),
@@ -162,16 +183,15 @@ ItemsProcessor::ItemsProcessor(JoinType joinType, NamespaceImplPtr leftNs, Names
 	  result_(result),
 	  joinQuery_(joinQuery),
 	  joinEntriesStart_(joinEntriesStart),
-	  preSelectCtx_(std::move(preSelCtx)),
+	  preSelect_(std::move(preSelect)),
 	  joinedFieldIdx_(joinedFieldIdx),
 	  selectFunctions_(selectFunctions),
 	  rdxCtx_(rdxCtx),
-	  optimized_(false),
-	  inTransaction_{inTransaction},
 	  lastUpdateTime_{lastUpdateTime},
 	  limit0_(limit0),
 	  childItemsProcessors_{std::move(childItemsProcessors)},
-	  skipJoinCache_{Impl(itemQuery_).HasVolatileExpressions() || joinQuery_.HasVolatileExpressions()} {
+	  skipJoinCache_{!Impl(*joinQuery_).JoinQueries().empty() || Impl(itemQuery_).HasVolatileExpressions() ||
+					 joinQuery_.HasVolatileExpressions()} {
 #ifndef NDEBUG
 	for (const auto& jqe : joinQuery_.JoinEntries()) {
 		assertrx_throw(jqe.FieldsHaveBeenSet());
@@ -190,14 +210,18 @@ ItemsProcessor::ResultMetadataView ItemsProcessor::ResultMetadata() const& noexc
 	return {.payloadType = rightNs_->payloadType(), .tagsMatcher = rightNs_->tagsMatcher(), .nsName = rightNs_->name_};
 }
 
+const NamespaceResults* ItemsProcessor::LeftNsJoinedResults() const& noexcept {
+	const auto& joined = result_.Joined();
+	return static_cast<size_t>(leftNsId_) < joined.size() ? &joined[leftNsId_] : nullptr;
+}
+
 NamespaceMetadataView ItemsProcessor::RightNsMetadata() const& noexcept {
 	assertrx_dbg(!std::holds_alternative<PreSelect::Values>(PreSelectResults().payload));
 	assertrx_dbg(rightNs_);
 	return rightNs_->metadataView();
 }
 
-bool ItemsProcessor::Process(IdType rowId, int nsId, ConstPayload payload, FloatVectorsHolderMap* floatVectorsHolder,
-							 bool withJoinedItems) {
+bool ItemsProcessor::Process(IdType rowId, ConstPayload payload, FloatVectorsHolderMap* floatVectorsHolder, bool withJoinedItems) {
 	++called_;
 	if (optimized_ && !withJoinedItems) {
 		matched_++;
@@ -207,9 +231,6 @@ bool ItemsProcessor::Process(IdType rowId, int nsId, ConstPayload payload, Float
 	const auto startTime = Explain::Clock::now();
 
 	std::optional<Query> itemQueryCopy;
-	if (Impl(itemQuery_).NeedExplain() && !explainOneSelect_.empty()) {
-		itemQuery_.Explain(false);
-	}
 	size_t qeIdx = joinEntriesStart_;
 	for (auto& je : joinQuery_.JoinEntries()) {
 		payload.GetByFieldsSet(je.LeftFields(), tmpValues_, je.LeftFieldType(), je.LeftCompositeFieldsTypes());
@@ -218,25 +239,29 @@ bool ItemsProcessor::Process(IdType rowId, int nsId, ConstPayload payload, Float
 	Query& itemQuery{itemQueryCopy.has_value() ? itemQueryCopy.value() : itemQuery_};
 	itemQuery.Limit((withJoinedItems && !limit0_) ? Impl(*joinQuery_).Limit() : 0);
 
-	LocalQueryResults qr;
-	bool found = false;
-	bool matchedAtLeastOnce = false;
-	std::visit(overloaded{[&](const PreSelect::Values&) { selectFromPreSelectValues(qr, Impl(itemQuery), found, matchedAtLeastOnce); },
-						  [&]<concepts::OneOf<IdSetPlain, SelectIteratorContainer> T>(const T&) {
-							  selectFromRightNs(qr, Impl(itemQuery), floatVectorsHolder, found, matchedAtLeastOnce);
-						  }},
-			   PreSelectResults().payload);
+	const auto selectExplainSource = withJoinedItems ? SelectExplainSource::WithJoinedItems : SelectExplainSource::WithoutJoinedItems;
+	const bool explainAlreadyStored = Impl(itemQuery).NeedExplain() && selectExplainSource_ >= selectExplainSource;
+	if (explainAlreadyStored) {
+		itemQuery.Explain(false);
+	}
 
-	if (withJoinedItems && found) {
-		assertrx_throw(nsId < static_cast<int>(result_.Joined().size()));
-		joins::NamespaceResults& nsJoinRes = result_.Joined()[nsId];
+	LocalQueryResults qr;
+	const auto* values = std::get_if<PreSelect::Values>(&preSelect_->payload);
+	const bool matchedAtLeastOnce = values ? selectFromPreSelectValues(qr, Impl(itemQuery), *values)
+										   : selectFromRightNs(qr, Impl(itemQuery), floatVectorsHolder, selectExplainSource);
+	if (explainAlreadyStored && !itemQueryCopy.has_value()) {
+		itemQuery_.Explain(true);
+	}
+	if (selectExplainSource_ == SelectExplainSource::WithJoinedItems && Impl(itemQuery_).NeedExplain()) {
+		itemQuery_.Explain(false);
+	}
+
+	if (withJoinedItems && !qr.Items().Empty()) {
+		assertrx_throw(leftNsId_ < static_cast<int>(result_.Joined().size()));
+		joins::NamespaceResults& nsJoinRes = result_.Joined()[leftNsId_];
 		assertrx_dbg(nsJoinRes.GetFieldsCount());
-		if (floatVectorsHolder) {
-			std::visit(overloaded{[&](const PreSelect::Values&) noexcept {},
-								  [&]<concepts::OneOf<IdSetPlain, SelectIteratorContainer> T>(const T&) {
-									  floatVectorsHolder->Add(*RightNs(), qr.begin(), qr.end(), fieldsFilter_);
-								  }},
-					   PreSelectResults().payload);
+		if (floatVectorsHolder && !values) {
+			floatVectorsHolder->Add(*rightNs_, qr.begin(), qr.end(), *fieldsFilter_);
 		}
 		nsJoinRes.Insert(rowId, rightNsId_, joinedFieldIdx_, std::move(qr));
 	}
@@ -257,7 +282,7 @@ void ItemsProcessor::BuildSelectIteratorsOfIndexedFields(int* maxIterations, uns
 	std::ignore = ftFunc;
 
 	const auto& preselect = PreSelectResults();
-	if (joinType_ != JoinType::InnerJoin || preSelectCtx_.Mode() != PreSelectMode::Execute ||
+	if (joinType_ != JoinType::InnerJoin ||
 		std::visit(overloaded{[](const SelectIteratorContainer&) { return true; },
 							  [maxIterations]<concepts::OneOf<IdSetPlain, PreSelect::Values> T>(const T& v) {
 								  return v.Size() > *maxIterations * kMaxIterationsScaleForInnerJoinOptimization;
@@ -285,14 +310,7 @@ void ItemsProcessor::BuildSelectIteratorsOfIndexedFields(int* maxIterations, uns
 		// Avoid using GetByJsonPath() when extracting values.
 		// TODO: This substitution can sometimes be effective with GetByJsonPath(),
 		// so users should be allowed to hint at this optimization.
-		bool hasSparseInRightField = false;
-		for (int field : joinEntry.RightFields()) {
-			if (field == SetByJsonPath) {
-				hasSparseInRightField = true;
-				break;
-			}
-		}
-		if (hasSparseInRightField) {
+		if (!joinEntry.RightFields().Paths().empty()) {
 			continue;
 		}
 
@@ -315,9 +333,7 @@ void ItemsProcessor::BuildSelectIteratorsOfIndexedFields(int* maxIterations, uns
 										 preselect.payload);
 
 		if (leftIndex->Opts().GetCollateMode() == CollateUTF8) {
-			for (auto& key : values) {
-				key.EnsureUTF8();
-			}
+			values.EnsureUTF8();
 		}
 		const auto selectType = leftIndex->SelectKeyType();
 		const auto& pt = leftIndex->GetPayloadType();
@@ -329,7 +345,6 @@ void ItemsProcessor::BuildSelectIteratorsOfIndexedFields(int* maxIterations, uns
 		Index::SelectContext selectContext;
 		selectContext.opts.maxIterations = iterators.GetPlanningBudget();
 		selectContext.opts.indexesNotOptimized = !leftNs_->SortOrdersBuilt();
-		selectContext.opts.inTransaction = inTransaction_;
 
 		auto selectResults = leftIndex->SelectKey(values, CondSet, sortId, selectContext, rdxCtx);
 		auto* selectKeyResultsVector = std::get_if<SelectKeyResultsVector>(&selectResults);
@@ -351,15 +366,14 @@ void ItemsProcessor::BuildSelectIteratorsOfIndexedFields(int* maxIterations, uns
 		std::ignore = iterators.Append(OpAnd, std::move(selectIterator));
 		++optimized;
 	}
-	optimized_ = (optimized == joinedQueryImpl.JoinEntries().size());
+	optimized_ = optimized == 1 && joinedQueryImpl.JoinEntries().size() == 1;
 }
 
-joins::PreSelect::CPtr ItemsProcessor::buildPreSelect(int nsid, ConstQueryImpl query, size_t joinedField,
-													  std::span<ItemsProcessor> itemsProcessors,
-													  PreSelect::ValuesOptimizationStatus storedValuesOptStatus, const NamespaceImplPtr& ns,
+joins::PreSelect::CPtr ItemsProcessor::buildPreSelect(ConstQueryImpl query, ConstJoinedQueryImpl joinedQuery, size_t joinedField,
+													  int rightNsId, std::span<ItemsProcessor> itemsProcessors,
+													  const FieldsFilter& rightNsFilter, const NamespaceImplPtr& ns,
 													  const NamespaceImplPtr& jns, LocalQueryResults& result, FtFunctionsHolder& func,
 													  CacheRes& cacheRes, const RdxContext& rdxCtx) {
-	const auto joinedQuery = JoinedImpl(query.JoinQueries()[joinedField]);
 	Query preSelectQuery{static_cast<const Query&>(*joinedQuery)};
 	auto preSelectQueryImpl = Impl(preSelectQuery);
 	if (joinedQuery.GetJoinType() == InnerJoin || joinedQuery.GetJoinType() == OrInnerJoin) {
@@ -369,9 +383,13 @@ joins::PreSelect::CPtr ItemsProcessor::buildPreSelect(int nsid, ConstQueryImpl q
 	}
 	preSelectQuery.Offset(QueryEntry::kDefaultOffset);
 	preSelectQuery.Limit(QueryEntry::kDefaultLimit);
-	if (!preSelectQueryImpl.NeedExplain() && !preSelectQueryImpl.HasVolatileExpressions()) {
-		const bool mayUsePreselectedValues = storedValuesOptStatus == PreSelect::ValuesOptimizationStatus::Enabled;
-		jns->getFromJoinCache(preSelectQueryImpl, mayUsePreselectedValues, cacheRes);
+
+	const auto storedValuesOptStatus = getValuesOptimizationStatus(joinedQuery, jns->metadataView(), query);
+	const bool mayUsePreselectedValues = storedValuesOptStatus == PreSelect::ValuesOptimizationStatus::Enabled;
+	// Vector views in PreSelect::Values are owned by the current query's results.
+	const bool mayHoldVectors = mayUsePreselectedValues && rightNsFilter.HasVectors() && jns->haveFloatVectorsIndexes();
+	if (!mayHoldVectors && !preSelectQueryImpl.NeedExplain() && !preSelectQueryImpl.HasVolatileExpressions()) {
+		jns->getFromJoinCache(preSelectQueryImpl, mayUsePreselectedValues, itemsProcessors, cacheRes);
 	}
 
 	joins::PreSelect::CPtr preSelect;
@@ -380,24 +398,17 @@ joins::PreSelect::CPtr ItemsProcessor::buildPreSelect(int nsid, ConstQueryImpl q
 	} else {
 		JoinPreSelectCtx ctx{preSelectQueryImpl, query, joins::PreSelectBuildCtx{std::make_shared<joins::PreSelect>()},
 							 &result.GetFloatVectorsHolder()};
-		assertrx_throw(result.Joined().GetJoinsTable().has_value());
-		const int rightNsId{
-			result.Joined().GetJoinsTable()->GetJoinedNsId(nsid, joinedField)};	 // NOLINT(bugprone-unchecked-optional-access)
-		setJoinedFieldsCount(result.Joined(), rightNsId, itemsProcessors.size());
 		ctx.nsid = rightNsId;
 		ctx.joinItemsProcessors = itemsProcessors;
 		ctx.preSelect.Result().storedValuesOptStatus = storedValuesOptStatus;
 		ctx.functions = &func;
 		ctx.requiresCrashTracking = true;
-		ctx.explain = nullptr;	// No external explain for joins preselect
 		LocalQueryResults jr;
 		jns->Select(jr, ctx, rdxCtx);
-		std::visit(overloaded{[&](joins::PreSelect::Values& values) {
-								  values.PreselectAllowed(static_cast<size_t>(jns->config().maxPreselectSize) >= values.Size());
-								  values.Lock();
-							  },
-							  []<concepts::OneOf<IdSetPlain, SelectIteratorContainer> T>(const T&) {}},
-				   ctx.preSelect.Result().payload);
+		if (auto* values = std::get_if<PreSelect::Values>(&ctx.preSelect.Result().payload)) {
+			values->PreselectAllowed(size_t(jns->config().maxPreselectSize) >= values->Size());
+			values->Lock();
+		}
 		preSelect = ctx.preSelect.ResultPtr();
 		if (cacheRes.needPut) {
 			jns->putToJoinCache(cacheRes, preSelect);
@@ -441,71 +452,57 @@ ItemsProcessor ItemsProcessor::buildItemsProcessor(int nsid, ConstQueryImpl quer
 	assertrx_throw(ns);
 	assertrx_throw(jns);
 	if (!isModifyQuery && joinedQueryImpl.Limit() != 0) {
-		result.AddNamespace(jns, true);
+		jns->retainForResults(result);
 	}
 
-	assertrx_throw(result.Joined().GetJoinsTable().has_value());
 	const auto& joinsTable{result.Joined().GetJoinsTable()};
 	assertrx_throw(joinsTable.has_value());
 
 	const int rightNsId{joinsTable->GetJoinedNsId(nsid, joinedField)};	// NOLINT(bugprone-unchecked-optional-access)
-	const size_t rightNsCtxIndex{queryResultsContexts.size()};
-	FieldsFilter rightNsFilter{joinedQueryImpl.SelectFilters(), jns->metadataView()};
+	auto rightNsFilter = FieldsFilter::Create(joinedQueryImpl.SelectFilters(), jns->metadataView());
 	if (!isModifyQuery) {
-		queryResultsContexts.emplace_back(jns->payloadType(), jns->tagsMatcher(),
-										  FieldsFilter::Create(joinedQueryImpl.SelectFilters(), jns->metadataView()), jns->schema_,
-										  jns->incarnationTag_);
+		queryResultsContexts.emplace_back(jns->payloadType(), jns->tagsMatcher(), rightNsFilter, jns->schema_, jns->incarnationTag_);
 	}
 
 	ItemsProcessors childItemsProcessors;
 	childItemsProcessors.reserve(joinedQueryImpl.JoinQueries().size());
-	if (!joinedQueryImpl.JoinQueries().empty()) {
-		for (size_t i = 0; i < joinedQueryImpl.JoinQueries().size(); ++i) {
-			childItemsProcessors.emplace_back(buildItemsProcessor(rightNsId, joinedQueryImpl, i, result, locks, func, queryResultsContexts,
-																  isModifyQuery, rdxCtx, depth + 1));
-		}
-		setJoinedFieldsCount(result.Joined(), rightNsId, childItemsProcessors.size());
+	for (size_t i = 0; i < joinedQueryImpl.JoinQueries().size(); ++i) {
+		childItemsProcessors.emplace_back(buildItemsProcessor(rightNsId, joinedQueryImpl, i, result, locks, func, queryResultsContexts,
+															  isModifyQuery, rdxCtx, depth + 1));
 	}
+	setJoinedFieldsCount(result.Joined(), rightNsId, childItemsProcessors.size());
 
 	const StrictMode strictMode{(query.GetStrictMode() != StrictModeNotSet) ? query.GetStrictMode() : ns->config_.strictMode};
-	const QueryFieldResolver leftFields{ns->metadataView()};
-	const QueryFieldResolver rightFields{jns->metadataView()};
-	RightNsItemQuery rightNsItemQuery{buildRightNsItemQuery(query, joinedQuery, leftFields, rightFields, strictMode)};
-
-	const auto valuesOptimizationStatus{ItemsProcessor::isValuesOptimizationEnabled(Impl(rightNsItemQuery.query), jns, query)};
+	resolveJoinFields(joinedQuery, QueryFieldResolver{ns->metadataView()}, QueryFieldResolver{jns->metadataView()}, strictMode);
 
 	CacheRes joinRes;
-	joins::PreSelect::CPtr preSelect{
-		buildPreSelect(nsid, query, joinedField, childItemsProcessors, valuesOptimizationStatus, ns, jns, result, func, joinRes, rdxCtx)};
+	joins::PreSelect::CPtr preSelect{buildPreSelect(query, joinedQuery, joinedField, rightNsId, childItemsProcessors, *rightNsFilter, ns,
+													jns, result, func, joinRes, rdxCtx)};
+	RightNsItemQuery rightNsItemQuery{buildRightNsItemQuery(query, joinedQuery, preSelect->payload)};
 
 	const auto nsUpdateTime{jns->lastUpdateTimeNano()};
 
-	std::visit(overloaded{[&](const joins::PreSelect::Values&) {
-							  locks.Delete(jns);
-							  jns.reset();
-						  },
-						  []<concepts::OneOf<IdSetPlain, SelectIteratorContainer> T>(const T&) {}},
-			   preSelect->payload);
+	if (std::holds_alternative<PreSelect::Values>(preSelect->payload)) {
+		locks.Delete(jns);
+		jns.reset();
+	}
 
 	ThrowOnCancel(rdxCtx);
 
-	return ItemsProcessor{joinedQuery.GetJoinType(),
-						  ns,
+	return ItemsProcessor{std::move(ns),
 						  std::move(jns),
-						  queryResultsContexts.empty() ? nullptr : &queryResultsContexts[rightNsCtxIndex],
 						  nsid,
 						  rightNsId,
 						  std::move(joinRes),
 						  std::move(rightNsItemQuery.query),
 						  std::move(rightNsFilter),
 						  result,
-						  *joinedQuery,
+						  joinedQuery,
 						  rightNsItemQuery.joinEntriesStart,
-						  joins::PreSelectExecuteCtx{preSelect},
+						  std::move(preSelect),
 						  static_cast<uint16_t>(joinedField),
 						  std::move(childItemsProcessors),
 						  func,
-						  false,
 						  nsUpdateTime,
 						  isModifyQuery ? SetLimit0ForChangeJoin_True : SetLimit0ForChangeJoin_False,
 						  rdxCtx};
@@ -515,14 +512,11 @@ template <typename LockerType>
 ItemsProcessors ItemsProcessor::BuildForQuery(int nsid, ConstQueryImpl q, LocalQueryResults& result, LockerType& locks,
 											  FtFunctionsHolder& func, std::vector<QueryResultsContext>& queryResultsContexts,
 											  IsModifyQuery isModifyQuery, const RdxContext& rdxCtx) {
-	ItemsProcessors joinItemsProcessors;
 	if (q.JoinQueries().empty()) {
-		return joinItemsProcessors;
+		return {};
 	}
-	const auto joinQueriesCount{result.Joined().GetJoinsTable()->GetJoinQueriesCount()};  // NOLINT(bugprone-unchecked-optional-access)
 	ItemsProcessors itemsProcessors;
-	itemsProcessors.reserve(joinQueriesCount);
-	queryResultsContexts.reserve(joinQueriesCount);
+	itemsProcessors.reserve(q.JoinQueries().size());
 	for (size_t i = 0; i < q.JoinQueries().size(); ++i) {
 		itemsProcessors.emplace_back(buildItemsProcessor(nsid, q, i, result, locks, func, queryResultsContexts, isModifyQuery, rdxCtx, 1));
 	}
@@ -533,88 +527,120 @@ ItemsProcessors ItemsProcessor::BuildForQuery(int nsid, ConstQueryImpl q, LocalQ
 	return itemsProcessors;
 }
 
-void ItemsProcessor::selectFromRightNs(LocalQueryResults& joinItemR, ConstQueryImpl query, FloatVectorsHolderMap* floatVectorsHolder,
-									   bool& found, bool& matchedAtLeastOnce) {
+bool ItemsProcessor::isOnConditionPreselectEnabled() const noexcept {
+	assertrx_dbg(rightNs_);
+	const auto& cfg = rightNs_->config();
+	return cfg.maxPreselectSize != 0 || !fp::IsZero(cfg.maxPreselectPart);
+}
+
+bool ItemsProcessor::selectForOnCondition(Query& query, LocalQueryResults& qr, Explain& explain, int mainQueryMaxIterations,
+										  FloatVectorsHolderMap* floatVectorsHolder, const RdxContext& rdxCtx) {
+	assertrx_dbg(rightNs_);
+	const auto& cfg = rightNs_->config();
+	int64_t limit = cfg.maxPreselectSize;
+	if (limit == 0 || !fp::IsZero(cfg.maxPreselectPart)) {
+		const auto relativeLimit =
+			std::max(cfg.minPreselectSize, static_cast<int64_t>(static_cast<double>(rightNs_->itemsCount()) * cfg.maxPreselectPart));
+		limit = limit == 0 ? relativeLimit : std::min(relativeLimit, limit);
+	}
+	if (limit < 0 || limit >= std::numeric_limits<unsigned>::max()) {
+		limit = std::numeric_limits<unsigned>::max() - 1;
+	}
+	// With no filters, DISTINCT on a scalar primary key has exactly one value per live row.
+	auto queryImpl = Impl(query);
+	const auto& aggs = queryImpl.Aggregations();
+	const auto* iterators = std::get_if<SelectIteratorContainer>(&PreSelectResults().payload);
+	if (iterators && iterators->Empty() && queryImpl.Entries().Empty() && childItemsProcessors_.empty() &&
+		queryImpl.GetSortingEntries().empty() && rightNs_->itemsCount() > size_t(limit) && aggs.size() == 1 &&
+		aggs.front().Type() == AggDistinct && aggs.front().Fields().size() == 1) {
+		const auto idx = rightNs_->tryGetNonCompositeIndexByName(aggs.front().Fields().front());
+		if (idx && rightNs_->indexes()[*idx]->Opts().IsPK()) {
+			return false;
+		}
+	}
+	// One extra match lets the select loop detect that the preselect is too large.
+	query.Limit(static_cast<unsigned>(limit) + 1).Offset(QueryEntry::kDefaultOffset);
+	queryImpl.ClearSorting();
+	const auto& sortOrder = PreSelectResults().sortOrder;
+	if (sortOrder.index) {
+		query.Sort(sortOrder.sortingEntry.expression, sortOrder.sortingEntry.desc ? SortOrder::Desc : SortOrder::Asc);
+	}
+
+	JoinSelectCtx ctx{queryImpl, std::nullopt, PreSelectExecuteCtx{preSelect_, mainQueryMaxIterations}, floatVectorsHolder};
+	// Nested JOINs only filter the rows of the right namespace here: their joined items are not put into the results at any depth
+	ctx.nsid = rightNsId_;
+	ctx.joinItemsProcessors = childItemsProcessors_;
+	ctx.explain = &explain;
+	rightNs_->Select(qr, ctx, rdxCtx);
+	return ctx.preSelect.Mode() != PreSelectMode::InsertionRejected;
+}
+
+bool ItemsProcessor::selectFromRightNs(LocalQueryResults& joinItemR, ConstQueryImpl query, FloatVectorsHolderMap* floatVectorsHolder,
+									   SelectExplainSource selectExplainSource) {
 	assertrx_dbg(rightNs_);
 
 	CacheRes joinResLong;
-	if (!skipJoinCache_ && query.JoinQueries().empty()) {
+	if (!skipJoinCache_) {
+		assertrx_dbg(Impl(*joinQuery_).JoinQueries().empty());
 		rightNs_->getFromJoinCache(query, *joinQuery_, joinResLong);
 		rightNs_->getInsideFromJoinCache(joinRes_);
 		if (joinRes_.needPut) {
-			rightNs_->putToJoinCache(joinRes_, preSelectCtx_.ResultPtr());
+			rightNs_->putToJoinCache(joinRes_, preSelect_);
 		}
 	}
 	if (joinResLong.haveData) {
-		found = !joinResLong.it.val.ids->IsEmpty();
-		matchedAtLeastOnce = joinResLong.it.val.matchedAtLeastOnce;
 		rightNs_->FillResult(joinItemR, *joinResLong.it.val.ids);
-	} else {
-		Explain explain;
-		JoinSelectCtx ctx(query, std::nullopt, preSelectCtx_, floatVectorsHolder);
-		setJoinedFieldsCount(result_.Joined(), rightNsId_, childItemsProcessors_.size());
-		ctx.nsid = rightNsId_;
-		ctx.joinItemsProcessors = childItemsProcessors_;
-		ctx.matchedAtLeastOnce = false;
-		ctx.reqMatchedOnceFlag = true;
-		ctx.skipIndexesLookup = true;
-		ctx.functions = &selectFunctions_;
-		ctx.explain = &explain;
-		rightNs_->Select(joinItemR, ctx, rdxCtx_);
-		if (query.NeedExplain()) {
-			explainOneSelect_ = explain.GetJSON();
-		}
+		return joinResLong.it.val.matchedAtLeastOnce;
+	}
 
-		found = joinItemR.Count();
-		matchedAtLeastOnce = ctx.matchedAtLeastOnce;
+	Explain explain;
+	JoinSelectCtx ctx(query, std::nullopt, PreSelectExecuteCtx{preSelect_}, floatVectorsHolder);
+	ctx.nsid = rightNsId_;
+	ctx.joinItemsProcessors = childItemsProcessors_;
+	ctx.reqMatchedOnceFlag = true;
+	ctx.skipIndexesLookup = true;
+	ctx.functions = &selectFunctions_;
+	ctx.explain = &explain;
+	rightNs_->Select(joinItemR, ctx, rdxCtx_);
+	const bool found = !joinItemR.Items().Empty();
+	if (query.NeedExplain() && (found || selectExplainSource_ == SelectExplainSource::None)) {
+		explainSelect_ = explain.GetJSON();
+		selectExplainSource_ = found ? selectExplainSource : SelectExplainSource::WithoutJoinedItems;
 	}
 	if (joinResLong.needPut) {
 		CacheVal val;
 		val.ids = make_intrusive<intrusive_atomic_rc_wrapper<IdSetPlain>>();
-		val.matchedAtLeastOnce = matchedAtLeastOnce;
+		val.matchedAtLeastOnce = ctx.matchedAtLeastOnce;
 		for (const auto& it : joinItemR.Items()) {
 			val.ids->AddUnordered(it.GetItemRef().Id());
 		}
 		rightNs_->putToJoinCache(joinResLong, std::move(val));
 	}
+	return ctx.matchedAtLeastOnce;
 }
 
-void ItemsProcessor::selectFromPreSelectValues(LocalQueryResults& joinItemR, ConstQueryImpl query, bool& found,
-											   bool& matchedAtLeastOnce) const {
+bool ItemsProcessor::selectFromPreSelectValues(LocalQueryResults& joinItemR, ConstQueryImpl query, const PreSelect::Values& values) {
 	size_t matched = 0;
 	const auto& entries = query.Entries();
-	const PreSelect::Values& values = std::get<PreSelect::Values>(PreSelectResults().payload);
 	const auto& pt = values.payloadType;
 	const auto evaluator = QueryConditionsEvaluator::PrepareForEvaluation(entries, pt);
-	if (values.IsRanked()) {
-		for (auto it : values) {
-			const ItemRefRanked& rankedItem = *it.Ranked();
-			const ItemRef& item = rankedItem.NotRanked();
-			const auto& v = item.Value();
-			assertrx_throw(!v.IsFree());
-			if (evaluator.Evaluate(entries, {pt, v})) {
-				if (++matched > query.Limit()) {
-					break;
-				}
-				found = true;
-				joinItemR.AddItemRef(rankedItem.Rank(), item);
-			}
+	for (auto it : values) {
+		const auto& item = it.GetItemRef();
+		const auto& v = item.Value();
+		assertrx_throw(!v.IsFree());
+		if (!evaluator.Evaluate(entries, {pt, v})) {
+			continue;
 		}
-	} else {
-		for (auto it : values) {
-			const ItemRef& item = *it.NotRanked();
-			const auto& v = item.Value();
-			assertrx_throw(!v.IsFree());
-			if (evaluator.Evaluate(entries, {pt, v})) {
-				if (++matched > query.Limit()) {
-					break;
-				}
-				found = true;
-				joinItemR.AddItemRef(item);
-			}
+		if (++matched > query.Limit()) {
+			break;
+		}
+		if (it.IsRanked()) {
+			joinItemR.AddItemRef(it.Ranked()->Rank(), item);
+		} else {
+			joinItemR.AddItemRef(item);
 		}
 	}
-	matchedAtLeastOnce = matched;
+	return matched != 0;
 }
 
 template <typename Cont, typename Fn>
@@ -672,52 +698,6 @@ VariantArray ItemsProcessor::readValuesFromPreSelect(const QueryJoinEntry& entry
 	return readValuesOfRightNsFrom(
 		values, [&values](const auto& it) noexcept { return ConstPayload{values.payloadType, it.GetItemRef().Value()}; }, entry,
 		values.payloadType);
-}
-
-PreSelect::ValuesOptimizationStatus ItemsProcessor::isValuesOptimizationEnabled(ConstQueryImpl jItemQ, const NamespaceImplPtr& jns,
-																				ConstQueryImpl mainQ) {
-	auto status = PreSelect::ValuesOptimizationStatus::Enabled;
-	if (!jItemQ.JoinQueries().empty()) {
-		// PreSelect::Values cannot evaluate JoinQueryEntry, we need other paths to be able
-		// to call SelectIteratorContainer::Process (which already handles JOIN logic).
-		return PreSelect::ValuesOptimizationStatus::DisabledByNestedJoin;
-	}
-	jItemQ.Entries().VisitForEach(
-		[](const AnySubQueryEntry auto&) { assertrx_throw(0); },
-		Skip<JoinQueryEntry, QueryEntriesBracket, AlwaysFalse, AlwaysTrue, MultiDistinctQueryEntry, QueryFunctionEntry, KnnQueryEntry>{},
-		[&status](const QueryArithmeticEntry&) noexcept { status = PreSelect::ValuesOptimizationStatus::DisabledByArithmeticExpression; },
-		[&jns, &status](const QueryEntry& qe) {
-			if (qe.IsFieldIndexed()) {
-				assertrx_throw(jns->indexes().size() > static_cast<size_t>(qe.IndexNo()));
-				const IndexType indexType = jns->indexes()[qe.IndexNo()]->Type();
-				if (IsComposite(indexType)) {
-					status = PreSelect::ValuesOptimizationStatus::DisabledByCompositeIndex;
-				}
-			}
-		},
-		[&jns, &status](const BetweenFieldsQueryEntry& qe) {
-			if (qe.IsLeftFieldIndexed()) {
-				assertrx_throw(jns->indexes().size() > static_cast<size_t>(qe.LeftIdxNo()));
-				const IndexType indexType = jns->indexes()[qe.LeftIdxNo()]->Type();
-				if (IsComposite(indexType)) {
-					status = PreSelect::ValuesOptimizationStatus::DisabledByCompositeIndex;
-				}
-			}
-			if (qe.IsRightFieldIndexed()) {
-				assertrx_throw(jns->indexes().size() > static_cast<size_t>(qe.RightIdxNo()));
-				if (IsComposite(jns->indexes()[qe.RightIdxNo()]->Type())) {
-					status = PreSelect::ValuesOptimizationStatus::DisabledByCompositeIndex;
-				}
-			}
-		});
-	if (status == PreSelect::ValuesOptimizationStatus::Enabled) {
-		for (const auto& se : mainQ.GetSortingEntries()) {
-			if (IsSortedByJoinedField(se.expression, jItemQ.NsName())) {
-				return PreSelect::ValuesOptimizationStatus::DisabledByJoinedFieldSort;	// TODO maybe allow #1410
-			}
-		}
-	}
-	return status;
 }
 
 template std::vector<ItemsProcessor> ItemsProcessor::BuildForQuery<RxSelector::NsLocker<const RdxContext>>(

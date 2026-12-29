@@ -12,6 +12,7 @@
 #include "core/keyvalue/variant.h"
 #include "core/namespace/namespacename.h"
 #include "core/payload/payloadfieldtype.h"
+#include "index_names.h"
 #include "registry.h"
 #include "target_state.h"
 #include "tools/errors.h"
@@ -46,7 +47,7 @@ void Validator::VerifyIndexingConditionIndexRemoval(const IndexDef& indexDef) co
 		if (condition->UsesField(indexDef.Name()) ||
 			(!IsComposite(indexDef.IndexType()) &&
 			 std::any_of(indexDef.JsonPaths().begin(), indexDef.JsonPaths().end(), [this, condition](const std::string& path) {
-				 return condition->IsAffectedBy(IndexedTagsPath{registry_.GetTagsMatcher().path2tag(path)});
+				 return condition->IsAffectedBy(TagsPathWithSubscripts{registry_.GetTagsMatcher().path2tag(path)});
 			 }))) {
 			throw Error(errLogic, "Cannot drop index '{}': it is referenced by indexing_condition of fulltext index '{}' in namespace '{}'",
 						indexDef.Name(), idx->Name(), nsName());
@@ -210,8 +211,7 @@ void Validator::VerifyCompositeIndexConditions(const TargetState& st) const {
 		for (int pos = st.FirstCompositePos(); pos < st.TotalSize(); ++pos) {
 			const auto& fields = st.FieldsAt(pos);
 			const auto usesPath = [&fields](const TagsPath& path) {
-				for (size_t i = 0; i < fields.getTagsPathsLength(); ++i) {
-					const auto& componentPath = fields.getTagsPath(i);
+				for (const auto& componentPath : fields.Paths()) {
 					// A composite FT can read an entire object, including its indexed descendants.
 					if (componentPath.size() <= path.size() && std::equal(componentPath.begin(), componentPath.end(), path.begin())) {
 						return true;
@@ -219,13 +219,12 @@ void Validator::VerifyCompositeIndexConditions(const TargetState& st) const {
 				}
 				return false;
 			};
-			bool referenced = fields.contains(field);
-			if (!referenced && fields.getTagsPathsLength() != 0) {
+			bool referenced = fields.Contains(field);
+			if (!referenced && !fields.Paths().empty()) {
 				if (index.Opts().IsSparse()) {
 					const auto& indexFields = st.FieldsAt(field);
-					for (size_t i = 0; !referenced && i < indexFields.getTagsPathsLength(); ++i) {
-						referenced = usesPath(indexFields.getTagsPath(i));
-					}
+					const auto paths = indexFields.Paths();
+					referenced = std::any_of(paths.begin(), paths.end(), usesPath);
 				} else {
 					const auto& paths = st.GetPayloadType().Field(field).JsonPaths();
 					referenced = std::any_of(paths.begin(), paths.end(),
@@ -434,24 +433,34 @@ void Validator::VerifyUpdateIndex(const IndexDef& indexDef, TagsMatcher& tm, con
 	if (IsComposite(indexDef.IndexType())) {
 		VerifyCompositeIndex(indexDef);
 		// Composite text indexes require fair fields set to validate config
-		auto fields = CreateFieldsSetFromJsonPaths(
-			indexDef, tm, [this](std::string_view name) noexcept { return registry_.TryGetNonCompositeIndexPos(name); });
+		const int replacedIdx = *idxPos;
+		auto fields = CreateFieldsSetFromJsonPaths(indexDef, tm, [this, replacedIdx](std::string_view name) noexcept {
+			const auto pos = registry_.TryGetNonCompositeIndexPos(name);
+			if (pos == replacedIdx) {
+				return std::optional<int>{};
+			}
+			return pos;
+		});
 		const auto newIndex = std::unique_ptr<Index>(
-			Index::New(indexDef, PayloadType{registry_.GetPayloadType()}, std::move(fields), ctx.cacheConfig, ctx.itemsCount));
+			Index::New(indexDef, PayloadType{registry_.GetPayloadType()}, std::move(fields), tm, ctx.cacheConfig, ctx.itemsCount));
 	} else if (indexDefOpts.IsSparse()) {
 		if (indexDef.JsonPaths().size() != 1) [[unlikely]] {
 			throw Error(errParams, "Sparse index must have exactly 1 JSON-path, but {} paths found for '{}'", indexDef.JsonPaths().size(),
 						indexDef.Name());
 		}
 		FieldsSet fields;
-		fields.push_back(indexDef.JsonPaths()[0]);
+		auto tagsPath = tm.path2tag(indexDef.JsonPaths()[0], CanAddField_True);
+		if (tagsPath.empty()) {
+			throw Error(errParams, "Unable to resolve JSON path '{}' for sparse index '{}'", indexDef.JsonPaths()[0], indexDef.Name());
+		}
+		fields.PushBack(std::move(tagsPath));
 		const auto newSparseIndex =
-			Index::New(indexDef, PayloadType{registry_.GetPayloadType()}, std::move(fields), ctx.cacheConfig, ctx.itemsCount);
+			Index::New(indexDef, PayloadType{registry_.GetPayloadType()}, std::move(fields), tm, ctx.cacheConfig, ctx.itemsCount);
 		if (ctx.itemsCount > 0) {
 			verifyConvertSparseType(oldIndex->KeyType(), newSparseIndex->KeyType());
 		}
 	} else {
-		const auto newIndex = std::unique_ptr<Index>(Index::New(indexDef, PayloadType(), FieldsSet(), ctx.cacheConfig, ctx.itemsCount));
+		const auto newIndex = std::unique_ptr<Index>(Index::New(indexDef, PayloadType(), FieldsSet(), tm, ctx.cacheConfig, ctx.itemsCount));
 		PayloadType newPlType = registry_.GetPayloadType();
 		newPlType.Drop(indexDef.Name());
 		newPlType.Add(PayloadFieldType(ctx.nsName.ToLower(), *newIndex, indexDef, ctx.embeddersCache, ctx.enablePerfCounters));

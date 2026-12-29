@@ -8,32 +8,64 @@
 #include "core/cjson/field_extractor_grouping.h"
 #include "core/payload/payloadiface.h"
 #include "tools/errors.h"
+#include "tools/stringstools.h"
 
 namespace reindexer {
 
+namespace equal_position_helpers {
+
+Context::Context(const VariantArray& values, CondType cond, const CollateOpts& collate) : cond_{cond}, cmpString_{collate} {
+	cmpBool_.SetValues(cond, values);
+	cmpInt_.SetValues(cond, values);
+	cmpInt64_.SetValues(cond, values);
+	cmpString_.SetValues(cond, values);
+	cmpDouble_.SetValues(cond, values);
+	cmpFloat_.SetValues(cond, values);
+	cmpUuid_.SetValues(cond, values);
+}
+
+bool Context::Compare(const Variant& v) {
+	return v.Type().EvaluateOneOf([&](KeyValueType::Bool) { return cmpBool_.Compare(cond_, static_cast<bool>(v)); },
+								  [&](KeyValueType::Int) { return cmpInt_.Compare(cond_, static_cast<int>(v)); },
+								  [&](KeyValueType::Int64) { return cmpInt64_.Compare(cond_, static_cast<int64_t>(v)); },
+								  [&](KeyValueType::Double) { return cmpDouble_.Compare(cond_, static_cast<double>(v)); },
+								  [&](KeyValueType::Float) { return cmpFloat_.Compare(cond_, static_cast<float>(v)); },
+								  [&](KeyValueType::String) { return cmpString_.Compare(cond_, static_cast<p_string>(v)); },
+								  [&](KeyValueType::Uuid) { return cmpUuid_.Compare(cond_, Uuid{v}); },
+								  [](concepts::OneOf<KeyValueType::Null, KeyValueType::Undefined, KeyValueType::Composite,
+													 KeyValueType::Tuple, KeyValueType::FloatVector> auto) noexcept { return false; });
+}
+
+size_t Context::ApproximateHeapSize() const noexcept {
+	return cmpBool_.ApproximateHeapSize() + cmpInt_.ApproximateHeapSize() + cmpInt64_.ApproximateHeapSize() +
+		   cmpFloat_.ApproximateHeapSize() + cmpDouble_.ApproximateHeapSize() + cmpString_.ApproximateHeapSize() +
+		   cmpUuid_.ApproximateHeapSize();
+}
+
+static size_t approximateContextsHeapSize(const std::vector<Context>& contexts) noexcept {
+	size_t size = contexts.capacity() * sizeof(Context);
+	for (const auto& context : contexts) {
+		size += context.ApproximateHeapSize();
+	}
+	return size;
+}
+
+}  // namespace equal_position_helpers
+
 void EqualPositionComparator::BindField(const std::string& name, int field, const VariantArray& values, CondType cond,
 										const CollateOpts& collate) {
-	fields_.push_back(field);
+	fields_.PushBack(field);
 	bindField(name, values, cond, collate);
 }
 
-void EqualPositionComparator::BindField(const std::string& name, const FieldsPath& fieldPath, const VariantArray& values, CondType cond) {
-	fields_.push_back(fieldPath);
+void EqualPositionComparator::BindField(const std::string& name, const TagsPath& fieldPath, const VariantArray& values, CondType cond) {
+	fields_.PushBack(fieldPath);
 	bindField(name, values, cond, CollateOpts{});
 }
 
 void EqualPositionComparator::bindField(const std::string& name, const VariantArray& values, CondType cond, const CollateOpts& collate) {
-	Context& ctx = ctx_.emplace_back(collate);
-
-	ctx.cond = cond;
-	ctx.cmpBool.SetValues(cond, values);
-	ctx.cmpInt.SetValues(cond, values);
-	ctx.cmpInt64.SetValues(cond, values);
-	ctx.cmpString.SetValues(cond, values);
-	ctx.cmpDouble.SetValues(cond, values);
-	ctx.cmpFloat.SetValues(cond, values);
-	ctx.cmpUuid.SetValues(cond, values);
-	assertrx_throw(ctx_.size() == fields_.size());
+	ctx_.emplace_back(values, cond, collate);
+	assertrx_throw(ctx_.size() == fields_.Size());
 
 	name_.append(" ").append(name);
 }
@@ -44,16 +76,14 @@ bool EqualPositionComparator::Compare(const PayloadValue& pv, IdType /*rowId*/) 
 	size_t len = INT_MAX;
 
 	h_vector<VariantArray, 2> vals;
-	size_t tagsPathIdx = 0;
-	vals.reserve(fields_.size());
-	for (const auto& field : fields_) {
+	vals.reserve(fields_.Size());
+	for (const auto field : fields_) {
 		auto& v = vals.emplace_back();
-		bool isRegularIndex = field != IndexValueType::SetByJsonPath && field < payloadType_.NumFields();
-		if (isRegularIndex) {
-			pl.Get(field, v);
+		if (const auto* index = field.TryIndex()) {
+			assertrx_throw(*index < payloadType_.NumFields());
+			pl.Get(*index, v);
 		} else {
-			assertrx_throw(tagsPathIdx < fields_.getTagsPathsLength());
-			pl.GetByJsonPath(fields_.getTagsPath(tagsPathIdx++), v, KeyValueType::Undefined{});
+			pl.GetByJsonPath(field.GetPath(), v, KeyValueType::Undefined{});
 		}
 		len = std::min<size_t>(len, v.size());
 	}
@@ -61,9 +91,9 @@ bool EqualPositionComparator::Compare(const PayloadValue& pv, IdType /*rowId*/) 
 	bool res = false;
 	for (size_t i = 0; i < len; ++i) {
 		bool cmpRes = true;
-		for (size_t j = 0; j < fields_.size(); ++j) {
+		for (size_t j = 0; j < fields_.Size(); ++j) {
 			assertrx_throw(i < vals[j].size());
-			if (!compareField(j, vals[j][i])) {
+			if (!ctx_[j].Compare(vals[j][i])) {
 				cmpRes = false;
 				break;
 			}
@@ -78,17 +108,8 @@ bool EqualPositionComparator::Compare(const PayloadValue& pv, IdType /*rowId*/) 
 	return res;
 }
 
-bool EqualPositionComparator::compareField(size_t field, const Variant& v) {
-	return v.Type().EvaluateOneOf(
-		[&](KeyValueType::Bool) { return ctx_[field].cmpBool.Compare(ctx_[field].cond, static_cast<bool>(v)); },
-		[&](KeyValueType::Int) { return ctx_[field].cmpInt.Compare(ctx_[field].cond, static_cast<int>(v)); },
-		[&](KeyValueType::Int64) { return ctx_[field].cmpInt64.Compare(ctx_[field].cond, static_cast<int64_t>(v)); },
-		[&](KeyValueType::Double) { return ctx_[field].cmpDouble.Compare(ctx_[field].cond, static_cast<double>(v)); },
-		[&](KeyValueType::Float) { return ctx_[field].cmpFloat.Compare(ctx_[field].cond, static_cast<float>(v)); },
-		[&](KeyValueType::String) { return ctx_[field].cmpString.Compare(ctx_[field].cond, static_cast<p_string>(v)); },
-		[&](KeyValueType::Uuid) { return ctx_[field].cmpUuid.Compare(ctx_[field].cond, Uuid{v}); },
-		[](concepts::OneOf<KeyValueType::Null, KeyValueType::Undefined, KeyValueType::Composite, KeyValueType::Tuple,
-						   KeyValueType::FloatVector> auto) noexcept { return false; });
+size_t EqualPositionComparator::ApproximateHeapSize() const noexcept {
+	return equal_position_helpers::approximateContextsHeapSize(ctx_) + approximateStringHeapSize(name_);
 }
 
 void GroupingEqualPositionComparator::BindField(const std::string& name, const VariantArray& values, CondType cond,
@@ -107,16 +128,7 @@ void GroupingEqualPositionComparator::BindField(const std::string& name, const V
 		}
 	}
 	filters_.emplace_back(FieldsFilter::FromPath(tagsPath));
-	Context& ctx = ctx_.emplace_back(CollateOpts{});
-
-	ctx.cond = cond;
-	ctx.cmpBool.SetValues(cond, values);
-	ctx.cmpInt.SetValues(cond, values);
-	ctx.cmpInt64.SetValues(cond, values);
-	ctx.cmpString.SetValues(cond, values);
-	ctx.cmpDouble.SetValues(cond, values);
-	ctx.cmpFloat.SetValues(cond, values);
-	ctx.cmpUuid.SetValues(cond, values);
+	ctx_.emplace_back(values, cond, CollateOpts{});
 
 	name_.append(" ").append(name);
 }
@@ -143,7 +155,7 @@ bool GroupingEqualPositionComparator::Compare(const PayloadValue& pv, IdType /*r
 		for (size_t f = 0; f < fieldPaths_.size(); f++) {
 			bool cmpVal = false;
 			for (size_t v = 0; v < eqPosVals.ValuesSize(f, level); v++) {
-				if (compareField(f, eqPosVals.Value(f, level, v))) {
+				if (ctx_[f].Compare(eqPosVals.Value(f, level, v))) {
 					cmpVal = true;
 					break;
 				}
@@ -164,17 +176,17 @@ bool GroupingEqualPositionComparator::Compare(const PayloadValue& pv, IdType /*r
 	return res;
 }
 
-bool GroupingEqualPositionComparator::compareField(size_t field, const Variant& v) {
-	return v.Type().EvaluateOneOf(
-		[&](KeyValueType::Bool) { return ctx_[field].cmpBool.Compare(ctx_[field].cond, static_cast<bool>(v)); },
-		[&](KeyValueType::Int) { return ctx_[field].cmpInt.Compare(ctx_[field].cond, static_cast<int>(v)); },
-		[&](KeyValueType::Int64) { return ctx_[field].cmpInt64.Compare(ctx_[field].cond, static_cast<int64_t>(v)); },
-		[&](KeyValueType::Double) { return ctx_[field].cmpDouble.Compare(ctx_[field].cond, static_cast<double>(v)); },
-		[&](KeyValueType::Float) { return ctx_[field].cmpFloat.Compare(ctx_[field].cond, static_cast<float>(v)); },
-		[&](KeyValueType::String) { return ctx_[field].cmpString.Compare(ctx_[field].cond, static_cast<p_string>(v)); },
-		[&](KeyValueType::Uuid) { return ctx_[field].cmpUuid.Compare(ctx_[field].cond, Uuid{v}); },
-		[](concepts::OneOf<KeyValueType::Null, KeyValueType::Undefined, KeyValueType::Composite, KeyValueType::Tuple,
-						   KeyValueType::FloatVector> auto) noexcept { return false; });
+size_t GroupingEqualPositionComparator::ApproximateHeapSize() const noexcept {
+	size_t size = equal_position_helpers::approximateContextsHeapSize(ctx_) + approximateStringHeapSize(name_) +
+				  fieldPaths_.capacity() * sizeof(FieldPath) + filters_.capacity() * sizeof(FieldsFilter) +
+				  fieldStrs_.size() * sizeof(std::string);
+	for (const auto& path : fieldPaths_) {
+		size += path.heap_size();
+	}
+	for (const auto& str : fieldStrs_) {
+		size += approximateStringHeapSize(str);
+	}
+	return size;
 }
 
 namespace equal_position_helpers {

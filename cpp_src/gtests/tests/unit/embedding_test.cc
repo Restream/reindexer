@@ -1790,9 +1790,14 @@ TEST_F(EmbeddingTest, NegativeActionCreateEmbedding) try {
 	err = item.FromJSON(R"json({"type":"action","action":{"command":"create_embeddings", "namespace":"*", "batch_size":100}})json");
 	ASSERT_TRUE(err.ok()) << err.what();
 
-	err = rt.reindexer->Upsert(reindexer::kConfigNamespace, item);
+	std::vector<Error> completions;
+	auto db = rt.reindexer->WithCompletion([&completions](const Error& e) { completions.emplace_back(e); });
+	err = db.Upsert(reindexer::kConfigNamespace, item);
+	ASSERT_EQ(err.code(), errConflict);
 	ASSERT_EQ(err.what(),
 			  "Vector field '" + kFieldNameIvf + "' must not contain a non-empty data if strict strategy for auto-embedding is configured");
+	ASSERT_EQ(completions.size(), 1u);
+	EXPECT_EQ(completions.front(), err);
 }
 CATCH_AND_ASSERT
 

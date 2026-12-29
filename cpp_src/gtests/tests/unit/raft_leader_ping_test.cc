@@ -7,7 +7,6 @@
 #include "cluster/raftmanager.h"
 #include "cluster/stats/relicationstatscollector.h"
 #include "core/dbconfig.h"
-#include "estl/gift_str.h"
 #include "fmt/format.h"
 #include "gtest/gtest.h"
 #include "gtests/tools.h"

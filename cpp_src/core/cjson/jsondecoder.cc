@@ -39,9 +39,9 @@ void JsonDecoder::decodeJsonObject(Payload& pl, CJsonBuilder& builder, const gas
 		const auto field = tagsMatcher_.tags2field(tagsPath_);
 		if (filter_) {
 			if (field.IsRegularIndex()) {
-				matched = Matched(filter_->contains(field.IndexNumber()));
+				matched = Matched(filter_->Contains(field.IndexNumber()));
 			} else {
-				matched &= filter_->match(tagsPath_);
+				matched &= filter_->Match(tagsPath_);
 			}
 		}
 

@@ -1,7 +1,6 @@
 #pragma once
 
 #include "core/id_type.h"
-#include "core/namespace/namespacestat.h"
 #include "core/payload/payloadvalue.h"
 #include "target_state.h"
 

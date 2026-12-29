@@ -111,7 +111,22 @@ ORDER BY
     country,
     'Los',
     'Fos'
-  ))"}};
+  ))"},
+		{"SELECT * FROM ns1 WHERE ST_DWithin((SELECT rtree FROM ns2 WHERE id = 1), ST_GeomFromText('POINT(0.0 0.0)'), 100.0) AND age = 1",
+		 R"(SELECT
+  *
+FROM
+  ns1
+WHERE
+  ST_DWithin((
+    SELECT
+      rtree
+    FROM
+      ns2
+    WHERE
+      id = 1
+  ), ST_GeomFromText('POINT(0.0 0.0)'), 100.0)
+  AND age = 1)"}};
 
 	for (const auto& testCase : cases) {
 		auto query = reindexer::Query::FromSQL(testCase.oneLineSql);

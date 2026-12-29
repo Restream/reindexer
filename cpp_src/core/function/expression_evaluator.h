@@ -19,7 +19,7 @@ public:
 	ExpressionEvaluator(NamespaceImpl& ns, functions::FunctionInvoker& funcInvoker) noexcept : ns_(ns), functionInvoker_(funcInvoker) {}
 
 	VariantArray Evaluate(const ExpressionAst& ast, IItemValuesExtractor& dataExtractor, std::string_view forField, const NsContext& ctx,
-						  std::span<int> updateIndexBindings);
+						  std::span<UpdateExprFieldBinding> updateFieldBindings);
 
 private:
 	NamespaceImpl& ns_;

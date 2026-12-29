@@ -1,7 +1,10 @@
 #include "tableviewbuilder.h"
 
-#include <wchar.h>
+#include <algorithm>
+#include <cstdlib>
+#include <exception>
 #include <iomanip>
+#include <ostream>
 
 #include "estl/gift_str.h"
 #include "tools/jsontools.h"
@@ -29,12 +32,11 @@ bool ColumnData::PossibleToBreakTheLine() const noexcept {
 		   (gason::JsonTag(type) == gason::JsonTag::ARRAY);
 }
 
-TableCalculator::TableCalculator(std::vector<std::string>&& jsonData, int outputWidth, int columnsOpts)
-	: outputWidth_(outputWidth), opts_(columnsOpts) {
-	calculate(std::move(jsonData));
+TableCalculator::TableCalculator(std::vector<std::string>&& jsonData, int outputWidth, int columnsOpts) : outputWidth_(outputWidth) {
+	calculate(std::move(jsonData), columnsOpts);
 }
 
-void TableCalculator::calculate(std::vector<std::string>&& jsonData) {
+void TableCalculator::calculate(std::vector<std::string>&& jsonData, int columnsOpts) {
 	rows_.reserve(jsonData.size());
 	for (auto&& json : jsonData) {
 		gason::JsonParser parser;
@@ -75,8 +77,8 @@ void TableCalculator::calculate(std::vector<std::string>&& jsonData) {
 	for (auto it = header_.begin(); it != header_.end();) {
 		std::string columnName = *it;
 		ColumnData& columnData = columnsData_[columnName];
-		const bool removeEmptyColumn = (columnData.emptyValues == int(rows_.size())) && (opts_ & ColumnsOpts::kRemoveRareColumns);
-		const bool removeRareColumn = (columnData.entries <= int(rows_.size() / 3)) && (opts_ & ColumnsOpts::kRemoveEmptyColumns);
+		const bool removeEmptyColumn = (columnData.emptyValues == int(rows_.size())) && (columnsOpts & ColumnsOpts::kRemoveRareColumns);
+		const bool removeRareColumn = (columnData.entries <= int(rows_.size() / 3)) && (columnsOpts & ColumnsOpts::kRemoveEmptyColumns);
 		if (removeEmptyColumn || removeRareColumn) {
 			it = header_.erase(it);
 			columnsData_.erase(columnName);
@@ -87,7 +89,7 @@ void TableCalculator::calculate(std::vector<std::string>&& jsonData) {
 		}
 	}
 
-	bool needToRecalculateWidth = (currentLength > outputWidth_);
+	const bool needToRecalculateWidth = (currentLength > outputWidth_);
 
 	int currPos = 0;
 	size_t columnIdx = 0;
@@ -119,13 +121,12 @@ void TableCalculator::calculate(std::vector<std::string>&& jsonData) {
 	}
 }
 
-void TableViewBuilder::Build(std::ostream& o, std::vector<std::string>&& jsonData, const std::function<bool(void)>& isCanceled,
-							 int columnsOpts) {
+void TableViewBuilder::Build(std::ostream& o, std::vector<std::string>&& jsonData, int outputWidth,
+							 const std::function<bool(void)>& isCanceled, int columnsOpts) {
 	if (isCanceled()) {
 		return;
 	}
-	TerminalSize terminalSize = reindexer::getTerminalSize();
-	TableCalculator tableCalculator(std::move(jsonData), terminalSize.width, columnsOpts);
+	TableCalculator tableCalculator(std::move(jsonData), outputWidth, columnsOpts);
 	BuildHeader(o, tableCalculator, isCanceled);
 	BuildTable(o, tableCalculator, isCanceled);
 }

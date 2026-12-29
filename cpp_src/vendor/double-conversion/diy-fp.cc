@@ -26,6 +26,7 @@
 // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include "vendor/double-conversion/diy-fp.h"
+// NOLINTNEXTLINE(misc-include-cleaner)
 #include "vendor/double-conversion/utils.h"
 
 namespace double_conversion {

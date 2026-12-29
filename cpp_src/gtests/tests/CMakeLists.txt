@@ -12,6 +12,7 @@ option(GTEST_SKIP_ASAN_MEMORY_HEAVY "Skips tests with high memory consumation in
 set(FT_TESTS_OPTIMIZATION_VARIANTS "auto" CACHE STRING "Select fulltext tests variants")
 set_property(CACHE FT_TESTS_OPTIMIZATION_VARIANTS PROPERTY STRINGS auto all cpu-optimized memory-optimized)
 set(GTEST_WORKERS "6" CACHE STRING "Number of workers for gtest_parallel")
+set(GTEST_OPTIMIZATION_LEVEL "" CACHE STRING "C++ test optimization level for GCC and Clang (empty for automatic selection)")
 
 include_directories(fixtures mocks)
 include_directories(${REINDEXER_SOURCE_PATH})
@@ -71,6 +72,24 @@ set(GTESTS_COMMON_TOOLS_SRCS ${REINDEXER_SOURCE_PATH}/gtests/tools.cc)
 add_executable(${TARGET} ${SRCS} ${GTESTS_COMMON_TOOLS_SRCS})
 add_executable(${FUZZING_TARGET} ${FUZZING_SRCS} ${GTESTS_COMMON_TOOLS_SRCS})
 
+if(NOT GTEST_OPTIMIZATION_LEVEL STREQUAL "")
+    target_compile_options(${TARGET} PRIVATE
+        $<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang>:-O${GTEST_OPTIMIZATION_LEVEL}>)
+elseif(NOT WITH_GCOV AND NOT WITH_STDLIB_DEBUG)
+    if(WITH_ASAN OR WITH_TSAN OR WITH_UBSAN)
+        set(GTEST_OPTIMIZATION_FLAG -O1)
+    else()
+        set(GTEST_OPTIMIZATION_FLAG -O2)
+    endif()
+    target_compile_options(${TARGET} PRIVATE
+        $<$<AND:$<COMPILE_LANG_AND_ID:CXX,GNU,Clang>,$<CONFIG:Release,RelWithDebInfo>>:${GTEST_OPTIMIZATION_FLAG}>)
+endif()
+
+option(RX_BUILD_FUZZING "Include the C++ fuzzing executable in the default build" ON)
+if(NOT RX_BUILD_FUZZING)
+    set_property(TARGET ${FUZZING_TARGET} PROPERTY EXCLUDE_FROM_ALL TRUE)
+endif()
+
 # Enable export to provide readable stacktraces
 set_property(TARGET ${TARGET} PROPERTY ENABLE_EXPORTS 1)
 set_property(TARGET ${FUZZING_TARGET} PROPERTY ENABLE_EXPORTS 1)
@@ -94,7 +113,7 @@ endif()
 
 set(GTEST_TIMEOUT 1200)
 if (WITH_ASAN OR WITH_TSAN OR WITH_STDLIB_DEBUG OR WITH_UBSAN)
-    set(GTEST_TIMEOUT 2400)
+    set(GTEST_TIMEOUT 3000)
 endif()
 
 if(GTEST_SKIP_ASAN_MEMORY_HEAVY)
@@ -123,8 +142,10 @@ endif()
 add_definitions(-DREINDEXER_TESTS_DATA_PATH="${REINDEXER_SOURCE_PATH}/gtests/tests_data")
 
 # The ABI tests load the stub at run time. The generator expression gives the path but creates no build dependency, hence the explicit one.
-target_compile_definitions(${TARGET} PRIVATE RX_EMBEDDING_STUB_PATH="$<TARGET_FILE:embedding_stub>")
-add_dependencies(${TARGET} embedding_stub)
+# The model registry tests attach their own copy through RX_CUSTOM_EMBEDDING_LIB_NAME.
+target_compile_definitions(${TARGET} PRIVATE RX_EMBEDDING_STUB_PATH="$<TARGET_FILE:embedding_stub>"
+                                             RX_EMBEDDING_REGISTRY_STUB_PATH="$<TARGET_FILE:embedding_stub_registry>")
+add_dependencies(${TARGET} embedding_stub embedding_stub_registry)
 if (ENABLE_SERVER_AS_PROCESS_IN_TEST)
     if (CMAKE_SYSTEM_NAME MATCHES "Linux")
         add_definitions(-DREINDEXER_WITH_SC_AS_PROCESS)

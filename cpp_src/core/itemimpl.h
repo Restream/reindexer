@@ -13,14 +13,14 @@ namespace reindexer {
 
 class MsgPackDecoder;
 class Namespace;
-class RdxContext;
 class Recoder;
 class Schema;
-class FloatVectorsGetter;
 struct FloatVectorsIndexesValues;
+class ItemEditor;
 
 class [[nodiscard]] ItemImpl : public ItemImplRawData {
 	friend class Item;
+	friend class ItemEditor;
 
 public:
 	ItemImpl();
@@ -36,17 +36,6 @@ public:
 	ItemImpl(ItemImpl&&) noexcept;
 	ItemImpl& operator=(ItemImpl&&) noexcept;
 	ItemImpl& operator=(const ItemImpl&) = delete;
-
-	void ModifyField(std::string_view jsonPath, const VariantArray& keys, FieldModifyMode mode);
-	void ModifyField(const IndexedTagsPath& tagsPath, const VariantArray& keys, FieldModifyMode mode);
-	void SetField(int field, VariantArray&& krs, NeedCreate needCopy = NeedCreate_True);
-	void SetField(std::string_view jsonPath, VariantArray&& keys);
-	void DropField(std::string_view jsonPath);
-	bool IsIndexFieldSet(int index) const {
-		assertrx_throw(index > 0);
-		assertrx_throw(index < kMaxIndexes);
-		return objectScalarIndexes_.test(index);
-	}
 
 	Variant GetField(int field, unsigned arrayIndex = 0);
 	void GetField(int field, VariantArray&);
@@ -77,10 +66,10 @@ public:
 	Error GetProtobuf(WrSerializer& wrser);
 
 	const PayloadType& Type() const& noexcept { return payloadType_; }
-	PayloadValue& Value() & noexcept { return payloadValue_; }
+	PayloadValue& Value() &;
 	PayloadValue& RealValue() & noexcept { return realValue_; }
-	Payload GetPayload() noexcept { return Payload(payloadType_, payloadValue_); }
-	ConstPayload GetConstPayload() const noexcept { return ConstPayload(payloadType_, payloadValue_); }
+	Payload GetPayload();
+	ConstPayload GetConstPayload() const;
 	std::shared_ptr<const Schema> GetSchema() const noexcept { return schema_; }
 
 	TagsMatcher& tagsMatcher() noexcept { return tagsMatcher_; }
@@ -93,7 +82,6 @@ public:
 	void Clear();
 	void SetNamespace(const std::shared_ptr<Namespace>& ns) noexcept { ns_ = ns; }
 	std::weak_ptr<Namespace> GetNamespace() const noexcept { return ns_; }
-	static void validateModifyArray(const VariantArray& values);
 	void BuildTupleIfEmpty();
 	/**
 	 * @brief Copies vectors' values into ItemImpl::payloadValue.
@@ -101,11 +89,7 @@ public:
 	 * If item is marked 'unsafe', then resulting payload value will contain view, pointing into index structures directly
 	 * and any modification of those indexes may break the references.
 	 */
-	void CopyIndexedVectorsValuesFrom(const FloatVectorsGetter& floatVectorsGettter);
 	void CopyIndexedVectorsValuesFrom(FloatVectorsIndexesValues data);
-
-	void Embed(const RdxContext& ctx);
-	const ScalarIndexesSetT& GetScalarIndexMask() const noexcept { return objectScalarIndexes_; }
 
 private:
 	ItemImpl(PayloadType, PayloadValue, const TagsMatcher&, std::shared_ptr<const Schema>, std::shared_ptr<const FieldsFilter>);
@@ -125,7 +109,6 @@ private:
 	bool unsafe_ = false;
 	std::weak_ptr<Namespace> ns_;
 	std::shared_ptr<const FieldsFilter> fieldsFilter_;
-	// The mask will not be updated in some cases when calling SetObject
 	ScalarIndexesSetT objectScalarIndexes_;
 };
 

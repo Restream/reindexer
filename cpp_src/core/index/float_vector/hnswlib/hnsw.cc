@@ -1,4 +1,5 @@
 #include "hnsw.h"
+// NOLINTNEXTLINE(misc-include-cleaner)
 #include "core/index/float_vector/hnswlib/hnswalg.h"
 
 namespace hnswlib {

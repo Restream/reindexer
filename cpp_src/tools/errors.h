@@ -3,7 +3,6 @@
 #include <iosfwd>
 #include <string>
 #include <string_view>
-#include <version>
 #include "core/type_consts.h"
 #include "estl/defines.h"
 #include "estl/intrusive_ptr.h"
@@ -13,8 +12,11 @@
 #include "fmt/format.h"
 #elif defined(REINDEX_WITH_EXTERNAL_FMT)
 #include <fmt/format.h>
-#elif defined(__cpp_lib_format)
+#else
+#include <version>
+#if defined(__cpp_lib_format)
 #include <format>
+#endif	// __cpp_lib_format
 #endif	// REINDEX_CORE_BUILD
 
 namespace reindexer {

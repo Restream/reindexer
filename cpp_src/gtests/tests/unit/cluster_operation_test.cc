@@ -1,6 +1,11 @@
+#include <future>
+#include "auth_tools.h"	 // Make the test DSN comparisons visible before NodeStats deduces noexcept.
+
+#include "async_repl_tools.h"
 #include "cluster/consts.h"
 #include "cluster_operation_api.h"
 #include "core/cjson/jsonbuilder.h"
+#include "core/system_ns_names.h"
 #include "estl/mutex.h"
 #include "gtests/tests/gtest_cout.h"
 #include "gtests/tools.h"
@@ -595,6 +600,425 @@ TEST_F(ClusterOperationApi, InitialLeaderSync) {
 		}
 	}));
 
+	loop.run();
+}
+
+static void OpenEmbeddingNamespace(BaseApi& api, std::string_view nsName) {
+	FloatVectorIndexOpts::EmbedderOpts embedder;
+	embedder.strategy = FloatVectorIndexOpts::EmbedderOpts::Strategy::EmptyOnly;
+	embedder.endpointUrl = "http://127.0.0.1:8000";
+	embedder.fields = {"text"};
+	FloatVectorIndexOpts::EmbeddingOpts embedding;
+	embedding.upsertEmbedder = std::move(embedder);
+	auto opts = FloatVectorIndexOpts{}.SetDimension(2).SetEmbedding(std::move(embedding));
+	api.OpenNamespace(nsName);
+	api.AddIndex(nsName, {"id", "hash", "int", IndexOpts{}.PK()});
+	api.AddIndex(nsName, {"text", "hash", "string", IndexOpts{}});
+	api.AddIndex(nsName, {"vec", "vec_bf", "float_vector", IndexOpts{}.SetFloatVector(IndexVectorBruteforce, std::move(opts))});
+}
+
+TEST_F(ClusterOperationApi, CreateEmbeddingsWildcardOnFollower) {
+	// Check that wildcard create_embeddings updates only local namespaces on a RAFT follower.
+#if !RX_WITH_BUILTIN_ANN_INDEXES
+	GTEST_SKIP() << "Requires the vec_bf index";
+#endif
+	net::ev::dynamic_loop loop;
+	const auto ports = GetDefaults();
+	loop.spawn(exceptionWrapper([&] {
+		constexpr size_t kClusterSize = 3;
+		const std::string kClusterNs = "cluster_embeddings";
+		constexpr std::string_view kLocalNs = "local_embeddings";
+		Cluster cluster(loop, 0, kClusterSize, ports, {kClusterNs});
+		const int leader = cluster.AwaitLeader(kMaxElectionsTime);
+		ASSERT_NE(leader, -1);
+		const auto leaderNode = cluster.GetNode(leader);
+		const auto follower = cluster.GetNode((leader + 1) % kClusterSize);
+
+		// Prepopulated vectors let EmptyOnly skip HTTP requests. The transaction still advances the LSN.
+		constexpr std::string_view kItem = R"({"id":1,"text":"test","vec":[1,2]})";
+		ASSERT_NO_FATAL_FAILURE(OpenEmbeddingNamespace(leaderNode->api, kClusterNs));
+		leaderNode->api.UpsertJSON(kClusterNs, kItem);
+		cluster.WaitSync(kClusterNs);
+		ASSERT_NO_FATAL_FAILURE(OpenEmbeddingNamespace(follower->api, kLocalNs));
+		follower->api.UpsertJSON(kLocalNs, kItem);
+
+		const auto clusterLsn = follower->GetState(kClusterNs).lsn;
+		ASSERT_FALSE(clusterLsn.isEmpty());
+		for (const auto action : {R"({"type":"action","action":{"command":"create_embeddings","namespace":"*"}})",
+								  R"({"type":"action","action":{"command":"create_embeddings"}})"}) {
+			SCOPED_TRACE(action);
+			const auto localLsn = follower->GetState(kLocalNs).lsn;
+			ASSERT_FALSE(localLsn.isEmpty());
+			follower->api.UpsertJSON(kConfigNamespace, action);
+			EXPECT_GT(follower->GetState(kLocalNs).lsn.Counter(), localLsn.Counter());
+			EXPECT_EQ(follower->GetState(kClusterNs).lsn, clusterLsn);
+			EXPECT_EQ(leaderNode->GetState(kClusterNs).lsn, clusterLsn);
+		}
+
+		const auto err = TryUpsertJSON(follower->api, kConfigNamespace,
+									   R"({"type":"action","action":{"command":"create_embeddings","namespace":"cluster_embeddings"}})");
+		EXPECT_EQ(err.code(), errWrongReplicationData) << err.what();
+	}));
+	loop.run();
+}
+
+static void RestartAsCandidate(ClusterOperationApi::Cluster& cluster, int nodeId) {
+	cluster.StopServers(0, cluster.Size());
+
+	// Start only the outdated node so it cannot win the election yet.
+	ASSERT_TRUE(cluster.StartServer(nodeId));
+	auto& raftClient = cluster.GetClient(nodeId);
+	ASSERT_NO_FATAL_FAILURE(AwaitCondition(
+		ClusterOperationApi::kMaxElectionsTime,
+		[&] {
+			cluster::RaftInfo info;
+			return raftClient.GetRaftInfo(info).ok() && info.role == cluster::RaftInfo::Role::Candidate;
+		},
+		[] { return "The restarted node did not become a candidate"; }));
+}
+
+TEST_F(ClusterOperationApi, CreateEmbeddingsDuringInitialLeaderSync) {
+	// Check that create_embeddings reads the revision restored by the new leader's initial WAL sync.
+#if !RX_WITH_BUILTIN_ANN_INDEXES
+	GTEST_SKIP() << "Requires the vec_bf index";
+#endif
+	net::ev::dynamic_loop loop;
+	const auto ports = GetDefaults();
+	loop.spawn(exceptionWrapper([&] {
+		constexpr size_t kClusterSize = 3;
+		const std::string kNs = "embeddings";
+		Cluster cluster(loop, 0, kClusterSize, ports, {kNs});
+		const int leader = cluster.AwaitLeader(kMaxElectionsTime);
+		ASSERT_NE(leader, -1);
+		const int outdated = (leader + 1) % kClusterSize;
+		const int syncSource = (leader + 2) % kClusterSize;
+
+		// Prepopulate the vectors so the EmptyOnly embedder skips HTTP requests.
+		{
+			auto& api = cluster.GetNode(leader)->api;
+			ASSERT_NO_FATAL_FAILURE(OpenEmbeddingNamespace(api, kNs));
+			api.UpsertJSON(kNs, R"({"id":1,"text":"test","vec":[1,2],"revision":1})");
+			// This unchanged document preserves the starting LSN for WAL sync after restart.
+			api.UpsertJSON(kNs, R"({"id":2,"text":"other","vec":[2,1],"revision":1})");
+		}
+		cluster.WaitSync(kNs);
+
+		// Let the future leader miss the update to revision 2.
+		ASSERT_TRUE(cluster.StopServer(outdated));
+		cluster.GetNode(leader)->api.UpsertJSON(kNs, R"({"id":1,"text":"test","vec":[1,2],"revision":2})");
+		cluster.WaitSync(kNs);
+		ASSERT_NO_FATAL_FAILURE(RestartAsCandidate(cluster, outdated));
+		auto candidate = cluster.GetNode(outdated);
+		ASSERT_EQ(candidate->api.Select(Query(kNs).Where("id", CondEq, 1).Where("revision", CondEq, 1)).Count(), 1);
+
+		// Submit the action on a separate connection so we can query #config while it waits.
+		BaseApi actionApi(
+			client::ReindexerConfig{.NetTimeout = kMaxElectionsTime + kMaxSyncTime, .RequestDedicatedThread = true, .ReplToken = {}});
+		auto err = actionApi.reindexer->Connect(candidate->kRPCDsn);
+		ASSERT_TRUE(err.ok()) << err.what();
+		const auto action = fmt::format(R"({{"type":"action","action":{{"command":"create_embeddings","namespace":"{}"}}}})", kNs);
+		auto result = std::async(std::launch::async, [&] { return TryUpsertJSON(actionApi, kConfigNamespace, action); });
+
+		// Wait for the server to store the action in #config before restoring quorum.
+		const auto query = Query(kConfigNamespace)
+							   .Where("type", CondEq, "action")
+							   .Where("action.command", CondEq, "create_embeddings")
+							   .Where("action.namespace", CondEq, kNs);
+		AwaitCondition(
+			kMaxElectionsTime, [&] { return candidate->api.Select(query).Count() == 1; },
+			[] { return "create_embeddings did not reach #config"; });
+		EXPECT_EQ(result.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
+
+		// Elect the outdated node and let it catch up from the replica with revision 2.
+		err = cluster.GetClient(outdated).SetDesiredLeaderId(outdated);
+		EXPECT_TRUE(err.ok()) << err.what();
+		ASSERT_TRUE(cluster.StartServer(syncSource));
+		ASSERT_EQ(cluster.AwaitLeader(kMaxElectionsTime), outdated);
+		err = result.get();
+		ASSERT_TRUE(err.ok()) << err.what();
+
+		// A force sync would replace the namespace and could mask the stale read by restarting the action.
+		const auto initialSync = candidate->GetReplicationStats(cluster::kClusterReplStatsType).initialSync;
+		EXPECT_GT(initialSync.walSyncs.count, 0);
+		EXPECT_EQ(initialSync.forceSyncs.count, 0);
+
+		// Verify on every node that the new leader rewrote revision 2.
+		ASSERT_TRUE(cluster.StartServer(leader));
+		cluster.WaitSync(kNs);
+		const auto updated = Query(kNs).Where("id", CondEq, 1).Where("revision", CondEq, 2);
+		for (size_t id = 0; id < kClusterSize; ++id) {
+			SCOPED_TRACE(id);
+			BaseApi::QueryResultsType results(kResultsWithItemID);
+			cluster.GetNode(id)->api.Select(updated, results);
+			ASSERT_EQ(results.Count(), 1);
+			const auto lsn = results.begin().GetLSN();
+			EXPECT_FALSE(lsn.isEmpty());
+			EXPECT_EQ(lsn.Server(), outdated);
+		}
+	}));
+	loop.run();
+}
+
+TEST_F(ClusterOperationApi, CopyingTxDuringInitialLeaderSync) {
+	// Check that a copying transaction waits for the new leader's initial WAL sync and then applies to the restored data.
+	net::ev::dynamic_loop loop;
+	const auto ports = GetDefaults();
+	loop.spawn(exceptionWrapper([&] {
+		constexpr size_t kClusterSize = 3;
+		constexpr int kLastId = 512;
+		const std::string kNs = "copying_tx_sync";
+		Cluster cluster(loop, 0, kClusterSize, ports, {kNs});
+		const int leader = cluster.AwaitLeader(kMaxElectionsTime);
+		ASSERT_NE(leader, -1);
+		const int outdated = (leader + 1) % kClusterSize;
+		const int syncSource = (leader + 2) % kClusterSize;
+
+		// Create the namespace and keep a common WAL prefix for later catch-up.
+		{
+			auto& api = cluster.GetNode(leader)->api;
+			api.OpenNamespace(kNs);
+			api.AddIndex(kNs, {"id", "hash", "int", IndexOpts{}.PK()});
+			api.UpsertJSON(kNs, R"({"id":0,"revision":1})");
+			// Keep the last common LSN in the WAL when the first document is updated.
+			api.UpsertJSON(kNs, R"({"id":1,"revision":1})");
+		}
+		cluster.WaitSync(kNs);
+
+		// Let the future leader miss the new writes, including the update to revision 2.
+		ASSERT_TRUE(cluster.StopServer(outdated));
+		{
+			// Apply the missed writes with plain upserts, and leave revision 2 last so the client transaction matches it only after WAL
+			// sync.
+			auto& api = cluster.GetNode(leader)->api;
+			for (int id = 2; id <= kLastId; ++id) {
+				api.UpsertJSON(kNs, fmt::format(R"({{"id":{},"revision":1}})", id));
+			}
+			api.UpsertJSON(kNs, R"({"id":0,"revision":2})");
+		}
+		cluster.WaitSync(kNs);
+
+		ASSERT_NO_FATAL_FAILURE(RestartAsCandidate(cluster, outdated));
+		const auto candidate = cluster.GetNode(outdated);
+
+		// Enable copying and confirm the candidate still has the stale revision.
+		ASSERT_NO_FATAL_FAILURE(candidate->SetTxAlwaysCopySize(1, kNs));
+		cluster.EnablePerfStats(outdated);
+		const auto stale = Query(kNs).Where("id", CondEq, 0).Where("revision", CondEq, 1);
+		ASSERT_EQ(candidate->api.Select(stale).Count(), 1);
+
+		// Queue the copying transaction before restoring quorum so commit races the initial WAL sync.
+		BaseApi writer(
+			client::ReindexerConfig{.NetTimeout = kMaxElectionsTime + kMaxSyncTime, .RequestDedicatedThread = true, .ReplToken = {}});
+		auto err = writer.reindexer->Connect(candidate->kRPCDsn);
+		ASSERT_TRUE(err.ok()) << err.what();
+		auto committed = std::async(std::launch::async, [&]() -> size_t {
+			auto tx = writer.NewTransaction(kNs);
+			if (!tx.Status().ok()) {
+				return 0;
+			}
+			const auto status = tx.Modify(Query(kNs).Where("id", CondEq, 0).Where("revision", CondEq, 2).Set("revision", 3));
+			EXPECT_TRUE(status.ok()) << status.what();
+			return status.ok() ? writer.CommitTransaction(tx).Count() : 0;
+		});
+
+		// Elect the outdated node and wait until the transaction commits on the restored revision.
+		err = cluster.GetClient(outdated).SetDesiredLeaderId(outdated);
+		EXPECT_TRUE(err.ok()) << err.what();
+		ASSERT_TRUE(cluster.StartServer(syncSource));
+		ASSERT_EQ(cluster.AwaitLeader(kMaxElectionsTime), outdated);
+		ASSERT_EQ(committed.get(), 1) << "The transaction must update the revision restored from the WAL";
+
+		// WAL sync must restore the missed records; a force sync could hide a stale copy.
+		const auto initialSync = candidate->GetReplicationStats(cluster::kClusterReplStatsType).initialSync;
+		EXPECT_GT(initialSync.walSyncs.count, 0);
+		EXPECT_EQ(initialSync.forceSyncs.count, 0);
+		const auto copied = Query(kPerfStatsNamespace).Where("name", CondEq, kNs).Where("transactions.total_copy_count", CondEq, 1);
+		EXPECT_EQ(candidate->api.Select(copied).Count(), 1);
+
+		// Verify on every node that the missed records survived and revision 3 was applied.
+		ASSERT_TRUE(cluster.StartServer(leader));
+		cluster.WaitSync(kNs);
+		const auto updated = Query(kNs).Where("id", CondEq, 0).Where("revision", CondEq, 3);
+		const auto preserved = Query(kNs).Where("id", CondGe, 1).Where("id", CondLe, kLastId).Where("revision", CondEq, 1);
+		for (size_t id = 0; id < kClusterSize; ++id) {
+			SCOPED_TRACE(id);
+			auto& api = cluster.GetNode(id)->api;
+			EXPECT_EQ(api.Select(updated).Count(), 1);
+			EXPECT_EQ(api.Select(preserved).Count(), kLastId);
+		}
+	}));
+	loop.run();
+}
+
+TEST_F(ClusterOperationApi, ReelectLaggingLeaderUnderLoad) {
+	// Check that re-electing a lagging leader preserves all writes acknowledged while it was a follower.
+	net::ev::dynamic_loop loop;
+	const auto ports = GetDefaults();
+	loop.spawn(exceptionWrapper([&] {
+		constexpr int kClusterSize = 3;
+		constexpr std::string_view kNs = "reelection";
+		constexpr int kInitialRows = 3000;
+		constexpr int kRounds = 3;
+		constexpr int kTransactions = 64;
+		Cluster cluster(loop, 0, kClusterSize, ports);
+		const int a = cluster.AwaitLeader(kMaxElectionsTime);
+		ASSERT_NE(a, -1);
+		const int b = (a + 1) % kClusterSize;
+		const int c = (a + 2) % kClusterSize;
+
+		// Seed all replicas, then slow down transaction replay on A by copying the namespace for every transaction.
+		cluster.InitNs(a, kNs);
+		cluster.FillDataTx(a, kNs, 0, kInitialRows);
+		cluster.WaitSync(kNs);
+		cluster.GetNode(a)->SetTxAlwaysCopySize(1, kNs);
+
+		auto checkConfirmed = [&](int lastId) {
+			cluster.WaitSync(kNs);
+			// All writes succeeded and id is an integer primary key, so every ID in this range must be present.
+			const auto query = Query(kNs).Where(kIdField, CondRange, {0, lastId});
+			for (size_t node = 0; node < cluster.Size(); ++node) {
+				SCOPED_TRACE(node);
+				ASSERT_EQ(cluster.GetNode(node)->api.Select(query).Count(), size_t(lastId + 1));
+			}
+		};
+
+		int nextId = kInitialRows;
+		int lagging = 0;
+		for (int round = 0; round < kRounds; ++round) {
+			SCOPED_TRACE(round);
+
+			// Switch to B and use small transactions to make A fall behind.
+			int leader = a;
+			ASSERT_NO_FATAL_FAILURE(cluster.ChangeLeader(leader, b));
+			for (int i = 0; i < kTransactions; ++i) {
+				ASSERT_NO_FATAL_FAILURE(cluster.FillDataTx(b, kNs, nextId++, 1));
+			}
+
+			// Write the marker through C so both B (leader) and C (emitter) must apply it before acknowledging it.
+			const int marker = nextId++;
+			ASSERT_NO_FATAL_FAILURE(cluster.AddRow(c, kNs, marker));
+			const auto query = Query(kNs).Where(kIdField, CondEq, marker);
+			auto checkQuorum = [&] {
+				for (int node : {b, c}) {
+					SCOPED_TRACE(node);
+					client::QueryResults qr;
+					ASSERT_NO_FATAL_FAILURE(cluster.GetNode(node)->api.Select(query, qr));
+					ASSERT_EQ(qr.Count(), 1) << "Missing confirmed id " << marker;
+				}
+			};
+			ASSERT_NO_FATAL_FAILURE(checkQuorum());
+
+			// Re-elect A immediately. The marker must stay on B and C until A catches up.
+			ASSERT_NO_FATAL_FAILURE(cluster.GetNode(b)->SetClusterLeader(a));
+			const auto deadline = std::chrono::steady_clock::now() + kMaxElectionsTime + kMaxSyncTime;
+			bool behind = false;
+			for (;;) {
+				ASSERT_NO_FATAL_FAILURE(checkQuorum());
+				cluster::RaftInfo info;
+				const auto err = cluster.GetClient(a).GetRaftInfo(info);
+				ASSERT_TRUE(err.ok()) << err.what();
+				if (info.role == cluster::RaftInfo::Role::Leader) {
+					client::QueryResults local;
+					ASSERT_NO_FATAL_FAILURE(cluster.GetNode(a)->api.Select(query, local));
+					if (local.Count() == 1) {
+						break;
+					}
+					behind = true;
+				}
+				ASSERT_LT(std::chrono::steady_clock::now(), deadline);
+				loop.sleep(std::chrono::milliseconds(1));
+			}
+			lagging += behind;
+			ASSERT_NO_FATAL_FAILURE(checkConfirmed(marker));
+		}
+		TestCout() << "A was missing the confirmed marker after " << lagging << " of " << kRounds << " re-elections" << std::endl;
+
+		// Verify that every node has both the new write on A and all earlier writes.
+		ASSERT_NO_FATAL_FAILURE(cluster.AddRow(a, kNs, nextId));
+		checkConfirmed(nextId);
+	}));
+	loop.run();
+}
+
+TEST_F(ClusterOperationApi, EarlyWriteDuringInitialLeaderSync) {
+	// Check that a write to a ready namespace survives a change of sync source during initial leader sync.
+	net::ev::dynamic_loop loop;
+	const auto ports = GetDefaults();
+	loop.spawn(exceptionWrapper([&] {
+		constexpr int kClusterSize = 3;
+		constexpr std::string_view kReady = "ready";
+		constexpr std::string_view kBehind = "behind";
+		constexpr int kRows = 4000;
+		Cluster cluster(loop, 0, kClusterSize, ports);
+		const int source = cluster.AwaitLeader(kMaxElectionsTime);
+		ASSERT_NE(source, -1);
+		const int candidate = (source + 1) % kClusterSize;
+		const int other = (source + 2) % kClusterSize;
+
+		// Start with both namespaces in sync on all three nodes.
+		for (auto ns : {kReady, kBehind}) {
+			cluster.InitNs(source, ns);
+			cluster.AddRow(source, ns, 0);
+			cluster.WaitSync(ns);
+		}
+
+		// Let the future leader miss enough writes to 'behind' to require a full snapshot. Leave 'ready' up to date.
+		ASSERT_TRUE(cluster.StopServer(candidate));
+		for (int id : {source, other}) {
+			cluster.GetNode(id)->SetWALSize(100, kBehind);
+		}
+		cluster.FillDataTx(source, kBehind, 1, kRows);
+		cluster.WaitSync(kBehind);
+		const auto latest = cluster.GetNode(source)->GetState(kBehind);
+		ASSERT_NO_FATAL_FAILURE(RestartAsCandidate(cluster, candidate));
+		const auto node = cluster.GetNode(candidate);
+		auto& raft = cluster.GetClient(candidate);
+
+		// Submit the write on a separate connection so we can read from the new leader while the client waits.
+		BaseApi writer(
+			client::ReindexerConfig{.NetTimeout = kMaxElectionsTime + kMaxSyncTime, .RequestDedicatedThread = true, .ReplToken = {}});
+		auto err = writer.reindexer->Connect(node->kRPCDsn);
+		ASSERT_TRUE(err.ok()) << err.what();
+		err = raft.SetDesiredLeaderId(candidate);
+		ASSERT_TRUE(err.ok()) << err.what();
+		auto write = std::async(std::launch::async, [&] { return TryUpsertJSON(writer, kReady, R"({"id":1})"); });
+		ASSERT_TRUE(cluster.StartServer(source));
+
+		// The write must be visible locally while 'behind' is still stale and the client is waiting for acknowledgement.
+		const auto early = Query(kReady).Where(kIdField, CondEq, 1);
+		const auto deadline = std::chrono::steady_clock::now() + kMaxElectionsTime;
+		while (node->api.Select(early).Count() == 0) {
+			ASSERT_LT(std::chrono::steady_clock::now(), deadline);
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		}
+		cluster::RaftInfo info;
+		err = raft.GetRaftInfo(info);
+		ASSERT_TRUE(err.ok()) << err.what();
+		ASSERT_EQ(info.role, cluster::RaftInfo::Role::Leader);
+		EXPECT_EQ(write.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
+		const auto lastRow = Query(kBehind).Where(kIdField, CondEq, kRows);
+		ASSERT_EQ(node->api.Select(lastRow).Count(), 0);
+
+		// Bring up the other replica first to keep quorum when we stop the original sync source.
+		ASSERT_TRUE(cluster.StartServer(other));
+		ASSERT_TRUE(cluster.StopServer(source));
+		err = write.get();
+		ASSERT_TRUE(err.ok()) << err.what();
+		ASSERT_EQ(node->api.Select(lastRow).Count(), 1);
+		ASSERT_EQ(cluster.AwaitLeader(kMaxElectionsTime), candidate);
+
+		// Verify the early write and the restored snapshot on all three nodes.
+		ASSERT_TRUE(cluster.StartServer(source));
+		cluster.WaitSync(kReady);
+		cluster.WaitSync(kBehind, latest.lsn);
+		for (size_t id = 0; id < cluster.Size(); ++id) {
+			SCOPED_TRACE(id);
+			const auto replica = cluster.GetNode(id);
+			EXPECT_EQ(replica->api.Select(early).Count(), 1);
+			EXPECT_EQ(replica->api.Select(Query(kBehind)).Count(), kRows + 1);
+			EXPECT_EQ(replica->GetState(kBehind).checksum, latest.checksum);
+		}
+	}));
 	loop.run();
 }
 

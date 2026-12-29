@@ -50,6 +50,7 @@ import sys
 import tempfile
 import threading
 import traceback
+import zlib
 
 try:
   import yaml
@@ -58,6 +59,31 @@ except ImportError:
 
 
 DEFAULT_CLANG_TIDY_IGNORE=".clang-tidy-ignore"
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+# Third-party trees. HeaderFilterRegex already hides diagnostics from
+# cpp_src/vendor when a .cc is the main file; as main files those headers
+# would be reported, so the header pass does not enter these directories.
+# .clang-tidy-ignore still applies on top of this.
+SKIP_HEADER_DIRS = {'vendor', 'vendor_subdirs'}
+HEADER_SUFFIXES = ('.h', '.hpp', '.hh', '.hxx')
+
+
+def collect_header_files(paths):
+  """Headers under directory arguments. Compile flags are inferred by clang-tidy
+  from a translation unit in the same directory (or a parent) via -p.
+  """
+  found = []
+  for path in paths:
+    if not os.path.isdir(path):
+      continue
+    for dirpath, dirnames, filenames in os.walk(path):
+      dirnames[:] = [d for d in dirnames if d not in SKIP_HEADER_DIRS]
+      for name in filenames:
+        if name.endswith(HEADER_SUFFIXES):
+          found.append(os.path.abspath(os.path.join(dirpath, name)))
+  return found
 
 
 def filter_files(ignore_config, files):
@@ -112,6 +138,12 @@ def make_absolute(f, directory):
   if os.path.isabs(f):
     return f
   return os.path.normpath(os.path.join(directory, f))
+
+
+def file_shard(filename, count):
+  """Return a one-based shard independent of checkout path and Python hash seed."""
+  path = os.path.relpath(filename, PROJECT_ROOT).replace(os.sep, '/')
+  return zlib.crc32(path.encode('utf-8')) % count + 1
 
 
 def get_tidy_invocation(f, clang_tidy_binary, checks, tmpdir, build_path,
@@ -279,6 +311,12 @@ def main():
                       'headers to output diagnostics from. Diagnostics from '
                       'the main file of each translation unit are always '
                       'displayed.')
+  parser.add_argument('-headers', action='store_true',
+                      help='Check header files under the given directories '
+                      'instead of translation units from the compilation '
+                      'database. Skips vendor and vendor_subdirs. Combine '
+                      'with -checks=-*,misc-include-cleaner: that check only '
+                      'reports the main file, so headers are otherwise skipped.')
   parser.add_argument('-line-filter', default=None,
                       help='List of files with line ranges to filter the'
                       'warnings.')
@@ -288,6 +326,9 @@ def main():
                         'which can be applied with clang-apply-replacements.')
   parser.add_argument('-j', type=int, default=0,
                       help='number of tidy instances to be run in parallel.')
+  parser.add_argument('-shard', type=int, nargs=2, metavar=('INDEX', 'COUNT'),
+                      default=(1, 1),
+                      help='Check only shard INDEX of COUNT (1-based).')
   parser.add_argument('files', nargs='*', default=['.*'],
                       help='files to be processed (regex on path)')
   parser.add_argument('-fix', action='store_true', help='apply fix-its')
@@ -317,6 +358,9 @@ def main():
                       action='append', default=[],
                       help='Load the specified plugin in clang-tidy.')
   args = parser.parse_args()
+  shard_index, shard_count = args.shard
+  if not 1 <= shard_index <= shard_count:
+    parser.error('-shard requires 1 <= INDEX <= COUNT')
 
   db_path = 'compile_commands.json'
 
@@ -357,9 +401,18 @@ def main():
     sys.exit(1)
 
   # Load the database and extract all files.
+  # The header pass does not use this list (headers are not entries), but
+  # clang-tidy still needs compile_commands.json to infer flags via -p.
   database = json.load(open(os.path.join(build_path, db_path)))
-  files = set([make_absolute(entry['file'], entry['directory'])
-           for entry in database])
+  if args.headers:
+    files = set(collect_header_files(args.files))
+    if not files:
+      print('Error: -headers found no headers. Pass directories to scan, '
+            'for example cpp_src.', file=sys.stderr)
+      sys.exit(1)
+  else:
+    files = set([make_absolute(entry['file'], entry['directory'])
+             for entry in database])
   files, excluded = filter_files(args.ignore, files)
   if excluded:
     print("Excluding the following files:\n" + "\n".join(excluded) + "\n")
@@ -370,6 +423,23 @@ def main():
 
   # Build up a big regexy filter from all command line arguments.
   file_name_re = re.compile('|'.join(args.files))
+  files = [name for name in files if file_name_re.search(name)]
+  # A shard can be empty, but a missing input set must not pass CI.
+  if not files and (args.headers or shard_count > 1):
+    if tmpdir:
+      shutil.rmtree(tmpdir)
+    mode = '-headers' if args.headers else 'source filter'
+    print('Error: %s matched no files.' % mode, file=sys.stderr)
+    sys.exit(1)
+
+  if shard_count > 1:
+    total = len(files)
+    files = [name for name in files if file_shard(name, shard_count) == shard_index]
+    print('Shard %d/%d checking %d of %d %s.' %
+          (shard_index, shard_count, len(files), total,
+           'headers' if args.headers else 'translation units'), flush=True)
+  elif args.headers:
+    print('Checking %d header files.' % len(files))
 
   return_code = 0
   try:
@@ -387,8 +457,7 @@ def main():
 
     # Fill the queue with files.
     for name in files:
-      if file_name_re.search(name):
-        task_queue.put(name)
+      task_queue.put(name)
 
     # Wait for all threads to be done.
     task_queue.join()

@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include "core/definitions/namespacedef.h"
+#include "core/embedding/put_session.h"
 #include "core/query/query.h"
 #include "core/queryresults/queryresults.h"
 #include "core/rdxcontext.h"
@@ -33,6 +34,10 @@ namespace sharding {
 struct ShardingControlRequestData;
 struct ShardingControlResponseData;
 }  // namespace sharding
+
+namespace embedding {
+struct ModelStatus;
+}  // namespace embedding
 
 // NOLINTBEGIN(performance-unnecessary-value-param) // TODO: Temprorary comment to avoid false-positive on warning on moved params
 
@@ -71,6 +76,8 @@ public:
 	/// @param opts - Connect options. May contain any of <br>
 	/// ConnectOpts::AllowNamespaceErrors() - true: Ignore errors during existing NS's load; false: Return error occurred during NS's load
 	/// ConnectOpts::OpenNamespaces() - true: Need to open all the namespaces; false: Don't open namespaces
+	/// ConnectOpts::AllowEmbedderErrors() - true: Ignore load errors of embedder models, such a model gets the Error state and can be
+	/// deleted; false: Return an error that names each failed model, or the failure of the model registry in a database with models
 	Error Connect(const std::string& dsn, ConnectOpts opts = ConnectOpts()) noexcept;
 
 	/// Open or create namespace
@@ -407,6 +414,20 @@ public:
 	/// Cancelation context doesn't affect this call
 	/// @param observer - Observer interface, which will be unsubscribed updates
 	Error UnsubscribeUpdates(IEventsObserver& observer) noexcept;
+
+	/// Starts an upload and reserves the model name. Embedders are node-local. The timeout also applies to Append().
+	/// WithActivityTracer() keeps the upload visible in #activitystats until it ends.
+	/// @param name - Name of the model; the case is ignored
+	/// @param contentLength - Size of the whole model container, in bytes
+	/// @return An upload session. Check Status() before sending data. The session may outlive the database.
+	embedding::PutSession BeginPutEmbedder(std::string_view name, uint64_t contentLength) noexcept;
+	/// Deletes an embedder model. Inferences that are running already finish on it
+	/// @param name - Name of the model; the case is ignored
+	Error DeleteEmbedder(std::string_view name) noexcept;
+	/// Lists the embedder models of this database with their states
+	/// Cancelation context doesn't affect this call
+	/// @param models - Receives the models in name order
+	Error GetEmbedders(std::vector<embedding::ModelStatus>& models) noexcept;
 
 private:
 	Reindexer(ShardingProxy* impl, InternalRdxContext&& ctx) noexcept : impl_(impl), owner_(false), ctx_(std::move(ctx)) {}

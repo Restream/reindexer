@@ -19,9 +19,10 @@ void TransactionImpl::Modify(Item&& item, ItemModifyMode mode, lsn_t lsn) {
 	}
 
 	try {
+		ItemImpl& itemImpl = item.getImpl();
 		lazyInit(item);
 
-		data_->UpdateTagsMatcherIfNecessary(*item.impl_);
+		data_->UpdateTagsMatcherIfNecessary(itemImpl);
 		if (auto* proxiedTx = std::get_if<ProxiedTxPtr>(&tx_); proxiedTx && *proxiedTx) {
 			(*proxiedTx)->Modify(std::move(item), mode, lsn);
 			return;

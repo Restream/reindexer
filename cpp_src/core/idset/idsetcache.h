@@ -56,13 +56,7 @@ public:
 		return *this;
 	}
 
-	size_t Size() const noexcept {
-		size_t size = sizeof(IdSetCacheKey) + keys_->size() * sizeof(Variant);
-		for (const Variant& key : *keys_) {
-			size += key.HeldHeapSize();
-		}
-		return size;
-	}
+	size_t HeapSize() const noexcept { return hkeys_.HeldHeapSize(); }
 	SortType Sort() const noexcept { return sort_; }
 
 	template <typename T>
@@ -90,7 +84,7 @@ private:
 struct [[nodiscard]] IdSetCacheVal {
 	IdSetCacheVal() noexcept = default;
 	IdSetCacheVal(IdSetPlain::Ptr&& i) noexcept : ids(std::move(i)) {}
-	size_t Size() const noexcept { return ids ? (sizeof(*ids.get()) + ids->HeapSize()) : 0; }
+	size_t ApproximateHeapSize() const noexcept { return IdSetHeapSize(ids); }
 	bool IsInitialized() const noexcept { return bool(ids); }
 	void Dump(std::ostream& os) const {
 		if (ids) {

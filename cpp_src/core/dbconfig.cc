@@ -307,7 +307,7 @@ void DBConfigProvider::unsetHandler(int id) {
 	replicationConfigDataHandlers_.erase(id);
 }
 
-const fast_hash_map<std::string, EmbedderConfigData, hash_str, equal_str, less_str>& DBConfigProvider::GetEmbeddersConfig() const {
+fast_hash_map<std::string, EmbedderConfigData, hash_str, equal_str, less_str> DBConfigProvider::GetEmbeddersConfig() const {
 	shared_lock<shared_timed_mutex> lk(mtx_);
 	return embeddersData_;
 }
@@ -803,6 +803,7 @@ Error NamespaceConfigData::FromJSON(const gason::JsonNode& v) {
 	err = tryReadOptionalJsonValue(&errorString, v, "max_iterations_idset_preresult"sv, maxIterationsIdSetPreSelect, 0);
 	err = tryReadOptionalJsonValue(&errorString, v, "index_updates_counting_mode"sv, idxUpdatesCountingMode);
 	err = tryReadOptionalJsonValue(&errorString, v, "sync_storage_flush_limit"sv, syncStorageFlushLimit, 0);
+	err = tryReadOptionalJsonValue(&errorString, v, "storage_flush_chunk_size_bytes"sv, storageFlushChunkSizeBytes, 0);
 	err = tryReadOptionalJsonValue(&errorString, v, "ann_storage_cache_build_timeout_ms"sv, annStorageCacheBuildTimeout, 0);
 	(void)err;	// ignored; Errors will be handled with errorString
 
@@ -846,6 +847,7 @@ void NamespaceConfigData::GetJSON(JsonBuilder& jb) const {
 	jb.Put("max_iterations_idset_preresult"sv, maxIterationsIdSetPreSelect);
 	jb.Put("index_updates_counting_mode"sv, idxUpdatesCountingMode);
 	jb.Put("sync_storage_flush_limit"sv, syncStorageFlushLimit);
+	jb.Put("storage_flush_chunk_size_bytes"sv, storageFlushChunkSizeBytes);
 	jb.Put("ann_storage_cache_build_timeout_ms"sv, annStorageCacheBuildTimeout);
 
 	auto c = jb.Object("cache"sv);

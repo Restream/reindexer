@@ -107,7 +107,7 @@ void FieldsComparator::SetLeftField(const FieldsSet& fset, KeyValueType type, Is
 	collateOpts_ = &cOpts;
 	if (type.Is<KeyValueType::Composite>()) {
 		ctx_.clear();
-		ctx_.resize(fset.size());
+		ctx_.resize(fset.Size());
 		setCompositeField<true>(fset);
 	} else {
 		setField(ctx_[0].lCtx_, fset, type, isArray);
@@ -119,7 +119,7 @@ void FieldsComparator::SetRightField(const FieldsSet& fset, KeyValueType type, I
 	assertrx_throw(leftFieldSet_);
 	validateFieldsSizes(fset);
 	if (type.Is<KeyValueType::Composite>()) {
-		if (ctx_.size() != fset.size()) [[unlikely]] {
+		if (ctx_.size() != fset.Size()) [[unlikely]] {
 			throw Error{errQueryExec, "Attempt to compare composite indexes with different size: {}", name_};
 		}
 		setCompositeField<false>(fset);
@@ -131,23 +131,23 @@ void FieldsComparator::SetRightField(const FieldsSet& fset, KeyValueType type, I
 
 void FieldsComparator::validateFieldsSizes(const FieldsSet& newFields) {
 	assertrx_dbg(leftFieldSet_);
-	if (ctx_.size() != newFields.size() && (ctx_.size() == 1 || newFields.size() == 1)) [[unlikely]] {
+	if (ctx_.size() != newFields.Size() && (ctx_.size() == 1 || newFields.Size() == 1)) [[unlikely]] {
 		throw Error{errQueryExec, "Multifield composite index cannot be compared with single field: {}", name_};
 	}
 }
 
 void FieldsComparator::setField(const FieldsSet& fields, FieldContext& fctx) {
-	assertrx_dbg(fields.size() == 1);
-	assertrx_dbg(fields[0] == IndexValueType::SetByJsonPath);
-	setField(fields.getTagsPath(0), fctx);
+	assertrx_dbg(fields.Size() == 1);
+	assertrx_dbg(fields.Paths().size() == 1);
+	setField(fields.Paths().front(), fctx);
 }
 
 void FieldsComparator::setField(FieldContext& fctx, FieldsSet fset, KeyValueType type, IsArray isArray) {
 	fctx.fields_ = std::move(fset);
 	fctx.type_ = type;
 	fctx.isArray_ = isArray;
-	if (fctx.fields_.getTagsPathsLength() == 0) {
-		const auto ft{payloadType_->Field(fctx.fields_[0])};
+	if (fctx.fields_.Paths().empty()) {
+		const auto ft{payloadType_->Field(fctx.fields_[0].GetIndex())};
 		fctx.offset_ = ft.Offset();
 		fctx.sizeof_ = ft.ElemSizeof();
 	}
@@ -160,8 +160,8 @@ bool FieldsComparator::compare(const LArr& lhs, const RArr& rhs) const {
 	const CollateOpts& collateOpts = collateOpts_ ? *collateOpts_ : kDefaultCollateOpts;
 	switch (condition_) {
 		case CondRange:
-			if (rhs.size() < 2 || rhs[0].Type().template Is<KeyValueType::Null>() || rhs[1].Type().template Is<KeyValueType::Null>()) {
-				throw Error{errQueryExec, "For condition range second field should be an array of 2 values"};
+			if (rhs.size() != 2 || rhs[0].Type().template Is<KeyValueType::Null>() || rhs[1].Type().template Is<KeyValueType::Null>()) {
+				return false;
 			}
 			for (const Variant& v : lhs) {
 				if constexpr (needCompareTypes) {
@@ -301,12 +301,14 @@ bool FieldsComparator::compare(const LArr& lhs, const RArr& rhs) const {
 
 bool FieldsComparator::compare(const PayloadValue& item, const Context& ctx) const {
 	bool result;
-	if (ctx.lCtx_.fields_.getTagsPathsLength() > 0) {
+	if (!ctx.lCtx_.fields_.Paths().empty()) {
 		VariantArray lhs;
-		ConstPayload(payloadType_, item).GetByJsonPath(ctx.lCtx_.fields_.getTagsPath(0), lhs, ctx.lCtx_.type_);
-		if (ctx.rCtx_.fields_.getTagsPathsLength() > 0) {
+		const auto& leftPath = ctx.lCtx_.fields_.Paths().front();
+		ConstPayload(payloadType_, item).GetByJsonPath(leftPath, lhs, ctx.lCtx_.type_);
+		if (!ctx.rCtx_.fields_.Paths().empty()) {
 			VariantArray rhs;
-			ConstPayload(payloadType_, item).GetByJsonPath(ctx.rCtx_.fields_.getTagsPath(0), rhs, ctx.rCtx_.type_);
+			const auto& rightPath = ctx.rCtx_.fields_.Paths().front();
+			ConstPayload(payloadType_, item).GetByJsonPath(rightPath, rhs, ctx.rCtx_.type_);
 			result = compare(lhs, rhs);
 		} else if (ctx.rCtx_.isArray_) {
 			const auto rArr = payload_access::readArrayMeta(item.Ptr(), ctx.rCtx_.offset_);
@@ -314,9 +316,10 @@ bool FieldsComparator::compare(const PayloadValue& item, const Context& ctx) con
 		} else {
 			result = compare(lhs, ArrayAdapter(item.Ptr() + ctx.rCtx_.offset_, 1, ctx.rCtx_.sizeof_, ctx.rCtx_.type_));
 		}
-	} else if (ctx.rCtx_.fields_.getTagsPathsLength() > 0) {
+	} else if (!ctx.rCtx_.fields_.Paths().empty()) {
 		VariantArray rhs;
-		ConstPayload(payloadType_, item).GetByJsonPath(ctx.rCtx_.fields_.getTagsPath(0), rhs, ctx.rCtx_.type_);
+		const auto& rightPath = ctx.rCtx_.fields_.Paths().front();
+		ConstPayload(payloadType_, item).GetByJsonPath(rightPath, rhs, ctx.rCtx_.type_);
 		if (ctx.lCtx_.isArray_) {
 			const auto lArr = payload_access::readArrayMeta(item.Ptr(), ctx.lCtx_.offset_);
 			result = compare(ArrayAdapter(item.Ptr() + lArr.offset, lArr.len, ctx.lCtx_.sizeof_, ctx.lCtx_.type_), rhs);
@@ -365,21 +368,20 @@ void FieldsComparator::validateTypes(KeyValueType lType, KeyValueType rType) con
 
 template <bool left>
 void FieldsComparator::setCompositeField(const FieldsSet& fields) {
-	size_t tagsPathIdx = 0;
-	for (size_t i = 0; i < fields.size(); ++i) {
-		const bool isRegularIndex = fields[i] != IndexValueType::SetByJsonPath && fields[i] < payloadType_.NumFields();
-		if (isRegularIndex) {
+	for (size_t i = 0; const auto field : fields) {
+		if (const auto* index = field.TryIndex()) {
+			assertrx_dbg(*index < payloadType_.NumFields());
 			FieldsSet f;
-			f.push_back(fields[i]);
-			const auto ft{payloadType_.Field(fields[i])};
+			f.PushBack(*index);
+			const auto ft{payloadType_.Field(*index)};
 			setField(left ? ctx_[i].lCtx_ : ctx_[i].rCtx_, std::move(f), ft.Type(), ft.IsArray());
 			if constexpr (!left) {
 				validateTypes(ctx_[i].lCtx_.type_, ctx_[i].rCtx_.type_);
 			}
 		} else {
-			assertrx_dbg(tagsPathIdx < fields.getTagsPathsLength());
-			setField(fields.getTagsPath(tagsPathIdx++), left ? ctx_[i].lCtx_ : ctx_[i].rCtx_);
+			setField(field.GetPath(), left ? ctx_[i].lCtx_ : ctx_[i].rCtx_);
 		}
+		++i;
 	}
 }
 

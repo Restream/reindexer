@@ -1,7 +1,6 @@
 #pragma once
 
 #include <cstdint>
-#include <span>
 #include <type_traits>
 #include "core/cjson/tagsmatcher.h"
 #include "core/definitions/collateopts.h"
@@ -130,16 +129,17 @@ public:
 	// Get element(s) by json path
 	void GetByJsonPath(std::string_view jsonPath, const TagsMatcher& tagsMatcher, VariantArray&, KeyValueType expectedType) const;
 	void GetByJsonPath(const TagsPath& jsonPath, VariantArray&, KeyValueType expectedType) const;
-	void GetByJsonPath(const IndexedTagsPath& jsonPath, VariantArray&, KeyValueType expectedType) const;
+	void GetByJsonPath(const TagsPathWithSubscripts& jsonPath, VariantArray&, KeyValueType expectedType) const;
 	void GetByFieldsSet(const FieldsSet&, VariantArray&, KeyValueType expectedType,
 						const h_vector<KeyValueType, 4>& expectedCompositeTypes) const;
 	size_t GetFieldSize(const FieldsSet& fields) const;
 	size_t GetFieldSize(std::string_view jsonPath, const TagsMatcher& tagsMatcher) const;
 	Variant GetComposite(const FieldsSet&, const h_vector<KeyValueType, 4>& expectedTypes) const;
-	void GetIndexedArrayParams(const IndexedTagsPath& jsonPath, int field, bool isFloatVectorIndex, int& offset, int& size) const;
-	VariantArray GetIndexedArrayData(const IndexedTagsPath& jsonPath, int field, bool isFloatVectorIndex, int& offset, int& size) const;
+	void GetIndexedArrayParams(const TagsPathWithSubscripts& jsonPath, int field, bool isFloatVectorIndex, int& offset, int& size) const;
+	VariantArray GetIndexedArrayData(const TagsPathWithSubscripts& jsonPath, int field, bool isFloatVectorIndex, int& offset,
+									 int& size) const;
 	// very heavy, parse cjson
-	bool ContainsMultidimensionalArray(const FieldsFilter&) const;
+	bool ContainsMultidimensionalArray(TagsPathView) const;
 
 	// Get fields count
 	int NumFields() const noexcept { return t_.NumFields(); }
@@ -152,7 +152,7 @@ public:
 	const T* Value() const noexcept { return v_; }
 
 	// Serialize field values
-	void SerializeFields(WrSerializer& ser, const FieldsSet& fields) const;
+	void SerializeFields(WrSerializer& ser, const FieldsSet& fields, const TagsMatcher&) const;
 
 	// Get hash by fields mask (does not support float vectors)
 	size_t GetHash(const FieldsSet& fields) const;
@@ -163,8 +163,7 @@ public:
 
 	// Compare single field (indexed or non-indexed)
 	template <WithString, NotComparable, NullsHandling>
-	ComparationResult CompareField(const T& other, int field, const FieldsSet& fields, size_t& tagPathIdx,
-								   const CollateOpts& collateOpts) const;
+	ComparationResult CompareField(const T& other, FieldsSet::Field, const CollateOpts& collateOpts) const;
 	// Compare 2 objects by field mask
 	template <WithString withString, NotComparable notComparable, NullsHandling nullsHandling>
 	ComparationResult Compare(const T& other, const FieldsSet& fields, const CollateOpts& collateOpts = CollateOpts()) const {
@@ -174,17 +173,16 @@ public:
 	template <WithString withString, NotComparable notComparable, NullsHandling nullsHandling>
 	ComparationResult Compare(const T& other, const FieldsSet& fields, size_t& firstDifferentFieldIdx,
 							  const h_vector<const CollateOpts*, 1>& collateOpts) const {
-		size_t tagPathIdx = 0;
 		const bool commonOpts = (collateOpts.size() == 1);
 
-		for (size_t i = 0; i < fields.size(); ++i) {
+		for (size_t i = 0; const auto entry : fields) {
 			const CollateOpts* opts(commonOpts ? collateOpts[0] : collateOpts[i]);
-			const auto cmpRes =
-				CompareField<withString, notComparable, nullsHandling>(other, fields[i], fields, tagPathIdx, opts ? *opts : CollateOpts());
+			const auto cmpRes = CompareField<withString, notComparable, nullsHandling>(other, entry, opts ? *opts : CollateOpts());
 			if (cmpRes != ComparationResult::Eq) {
 				firstDifferentFieldIdx = i;
 				return cmpRes;
 			}
+			++i;
 		}
 		return ComparationResult::Eq;
 	}

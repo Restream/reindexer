@@ -2,7 +2,7 @@
 #include "function_parser.h"
 
 #include "core/cjson/jsonbuilder.h"
-#include "core/formatters/tokenizer_range.h"
+#include "core/formatters/tokenizer_range_fmt.h"
 #include "core/item_tree/data_extractor.h"
 #include "core/namespace/namespaceimpl.h"
 #include "estl/tokenizer.h"
@@ -164,27 +164,6 @@ size_t FlatArrayLen::Evaluate(const IItemValuesExtractor& de, const PayloadType&
 	return de.GetFieldSize(fieldName);
 }
 
-void FlatArrayLen::VerifyCondition(CondType condition) {
-	switch (condition) {
-		case CondGt:
-		case CondGe:
-		case CondLt:
-		case CondLe:
-		case CondRange:
-		case CondSet:
-		case CondEq:
-			return;
-		case CondAny:
-		case CondEmpty:
-		case CondLike:
-		case CondDWithin:
-		case CondKnn:
-		case CondAllSet:
-			break;
-	}
-	throw Error(errQueryExec, "Condition {} is not supported by flat_array_len()", CondTypeToStrShort(condition));
-}
-
 Now::Now(ParsedFunction&& parsedFunction) : Function(FunctionNow) {
 	if (!parsedFunction.funcArgs.empty() && !parsedFunction.funcArgs[0].empty()) {
 		std::string_view timeUnit{parsedFunction.funcArgs[0]};
@@ -236,11 +215,7 @@ Serial::Serial(ParsedFunction&& parsedFunction) : Serial(std::move(parsedFunctio
 
 template <typename UpdatesContainer>
 int64_t Serial::Evaluate(NamespaceImpl& ns, UpdatesContainer& replUpdates, const NsContext& ctx) const {
-	std::string_view fieldName{comparisonField_};
-	if (const auto indexField = ns.tryGetIndexByNameOrJsonPath(comparisonField_)) {
-		fieldName = ns.indexes()[*indexField]->Name();
-	}
-	return ns.GetSerial(fieldName, comparisonField_, replUpdates, ctx);
+	return ns.getSerial(comparisonField_, replUpdates, ctx);
 }
 
 FunctionVariant Create(ParsedFunction&& parsedFunction) {

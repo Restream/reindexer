@@ -1,10 +1,11 @@
 #pragma once
 
-#include <condition_variable>
 #include <functional>
-#include <mutex>
 #include <utility>
 
+#include "estl/condition_variable.h"
+#include "estl/lock.h"
+#include "estl/mutex.h"
 #include "estl/thread_annotation_attributes.h"
 
 namespace reindexer {
@@ -15,19 +16,19 @@ public:
 	class [[nodiscard]] Completion {
 	public:
 		void wait() noexcept {
-			std::unique_lock lck{m_};
+			unique_lock lck{m_};
 			cv_.wait(lck, [this]() RX_REQUIRES(m_) { return completed_; });
 		}
 
 		void complete() noexcept {
-			std::lock_guard lck{m_};
+			lock_guard lck{m_};
 			completed_ = true;
 			cv_.notify_one();
 		}
 
 	private:
-		std::mutex m_;
-		std::condition_variable cv_;
+		mutex m_;
+		condition_variable cv_;
 		bool completed_ RX_GUARDED_BY(m_) = false;
 	};
 

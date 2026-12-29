@@ -4,7 +4,6 @@
 #include "composite_fields.h"
 #include "core/cjson/cjsontools.h"
 #include "core/cjson/uuid_recoders.h"
-#include "core/formatters/namespacesname_fmt.h"
 #include "core/index/float_vector/float_vector_index.h"
 #include "core/index/index.h"
 #include "core/index/indexfastupdate.h"
@@ -12,10 +11,10 @@
 #include "core/index/ttlindex.h"
 #include "core/itemimpl.h"
 #include "core/namespace/ann_storage_cache_helper.h"
-#include "core/namespace/float_vector_data_access.h"
 #include "core/namespace/migrations/pk_migration_service.h"
 #include "core/namespace/namespaceimpl.h"
 #include "core/payload/payloadfieldtype.h"
+#include "index_names.h"
 #include "tools/logger.h"
 #include "tools/scope_guard.h"
 #include "tools/stringstools.h"
@@ -108,8 +107,8 @@ void TransactionDDL::updateIndexWithConditions(const IndexDef& indexDef) {
 	Validator{registry_}.VerifyUpdateIndex(indexDef, st.GetTagsMatcher(), ns_.indexUpdateContext());
 	const int pos = registry_.GetIndexPos(indexDef.Name());
 	const auto previous = registry_.GetIndexDefinition(indexDef.Name());
-	auto newIndex =
-		Index::New(indexDef, PayloadType{st.GetPayloadType()}, FieldsSet{st.FieldsAt(pos)}, ns_.config_.cacheConfig, ns_.itemsCount());
+	auto newIndex = Index::New(indexDef, PayloadType{st.GetPayloadType()}, FieldsSet{st.FieldsAt(pos)}, st.GetTagsMatcher(),
+							   ns_.config_.cacheConfig, ns_.itemsCount());
 	ApplyIndexingConditionToIndex(*newIndex, indexDef, st);
 	st.Replace(pos, std::move(newIndex));
 	const auto affected = verifyIndexingConditions(st, indexDef, &previous);
@@ -263,7 +262,7 @@ int TransactionDDL::prepareDrop(TargetState& st, const Operation& op, PayloadFie
 	}
 
 	for (int i = st.FirstCompositePos(), total = st.TotalSize(); i < total; ++i) {
-		if (st.FieldsAt(i).contains(pos)) [[unlikely]] {
+		if (st.FieldsAt(i).Contains(pos)) [[unlikely]] {
 			throw Error(errLogic, "Cannot remove index '{}': it's a part of a composite index '{}'", indexDef.Name(), st.At(i).Name());
 		}
 	}
@@ -291,8 +290,8 @@ TransactionDDL::AddedIndex TransactionDDL::prepareAdd(TargetState& st, const Ind
 		Validator{registry_}.VerifyCompositeIndex(indexDef);
 		auto fields = CreateFieldsSetFromJsonPaths(indexDef, st.GetTagsMatcher(),
 												   [&st](std::string_view name) noexcept { return st.TryGetNonCompositeIndexPos(name); });
-		auto newIndex = Index::New(indexDef, PayloadType{st.GetPayloadType()}, std::move(fields), ns_.config_.cacheConfig, ns_.itemsCount(),
-								   LogCreation_True);
+		auto newIndex = Index::New(indexDef, PayloadType{st.GetPayloadType()}, std::move(fields), st.GetTagsMatcher(),
+								   ns_.config_.cacheConfig, ns_.itemsCount(), LogCreation_True);
 		ApplyIndexingConditionToIndex(*newIndex, indexDef, st);
 		const int pos = st.TotalSize();
 		st.Insert(pos, std::move(newIndex), indexName, std::nullopt);
@@ -306,12 +305,11 @@ TransactionDDL::AddedIndex TransactionDDL::prepareAdd(TargetState& st, const Ind
 						ns_.name_, indexName);
 		}
 		FieldsSet fields;
-		fields.push_back(jsonPaths[0]);
 		TagsPath tagsPath = st.GetTagsMatcher().path2tag(jsonPaths[0], CanAddField_True);
 		assertrx(!tagsPath.empty());
-		fields.push_back(std::move(tagsPath));
-		auto newIndex = Index::New(indexDef, PayloadType{st.GetPayloadType()}, std::move(fields), ns_.config_.cacheConfig, ns_.itemsCount(),
-								   LogCreation_True);
+		fields.PushBack(std::move(tagsPath));
+		auto newIndex = Index::New(indexDef, PayloadType{st.GetPayloadType()}, std::move(fields), st.GetTagsMatcher(),
+								   ns_.config_.cacheConfig, ns_.itemsCount(), LogCreation_True);
 		ApplyIndexingConditionToIndex(*newIndex, indexDef, st);
 		st.GetTagsMatcher().addSparseIndex(*newIndex);
 		const int pos = st.FirstSparsePos();
@@ -324,7 +322,8 @@ TransactionDDL::AddedIndex TransactionDDL::prepareAdd(TargetState& st, const Ind
 		throw Error(errConflict, "Cannot add index '{}.{}'. Too many non-composite indexes. {} non-composite indexes are allowed only",
 					ns_.name_, indexName, kMaxIndexes - 1);
 	}
-	auto newIndex = Index::New(indexDef, PayloadType(), FieldsSet(), ns_.config_.cacheConfig, ns_.itemsCount(), LogCreation_True);
+	auto newIndex =
+		Index::New(indexDef, PayloadType(), FieldsSet(), st.GetTagsMatcher(), ns_.config_.cacheConfig, ns_.itemsCount(), LogCreation_True);
 	ApplyIndexingConditionToIndex(*newIndex, indexDef, st);
 	PayloadFieldType payloadField(ns_.name_.ToLower(), *newIndex, indexDef, ns_.embeddersCache_, ns_.enablePerfCounters_);
 	newIndex->SetFields(FieldsSet{idxNo});
@@ -344,27 +343,25 @@ void TransactionDDL::prepareComposites(TargetState& st, const PayloadFieldsChang
 		const auto& curFields = st.FieldsAt(pos);
 		if (change.addedPos >= 0) {
 			// The added index may have covered a JSON-path, which the composite index refers to
-			size_t jsonPathIdx = 0;
-			for (int field : curFields) {
-				if (field == IndexValueType::SetByJsonPath) {
-					const auto& jsonPath = curFields.getJsonPath(jsonPathIdx);
-					if (const auto idx = st.TryGetNonCompositeIndexPos(jsonPath)) {
-						field = *idx;
-					} else {
-						fields.push_back(curFields.getTagsPath(jsonPathIdx));
-						fields.push_back(jsonPath);
-					}
-					++jsonPathIdx;
+			for (const auto entry : curFields) {
+				if (const auto* field = entry.TryIndex()) {
+					fields.PushBack(*field);
+					continue;
 				}
-				fields.push_back(field);
+				const auto& path = entry.GetPath();
+				const auto pathName = st.GetTagsMatcher().Path2Name(path);
+				if (const auto field = st.TryGetNonCompositeIndexPos(pathName)) {
+					fields.PushBack(*field);
+				} else {
+					fields.PushBack(path);
+				}
 			}
-			assertrx(fields.getJsonPathsLength() == fields.getTagsPathsLength());
 		} else {
 			fields = curFields;
 		}
 
-		auto newIndex =
-			Index::New(indexDef, PayloadType{st.GetPayloadType()}, std::move(fields), ns_.config_.cacheConfig, ns_.itemsCount());
+		auto newIndex = Index::New(indexDef, PayloadType{st.GetPayloadType()}, std::move(fields), st.GetTagsMatcher(),
+								   ns_.config_.cacheConfig, ns_.itemsCount());
 		ApplyIndexingConditionToIndex(*newIndex, indexDef, st);
 		st.Replace(pos, std::move(newIndex));
 	}
@@ -398,20 +395,20 @@ void TransactionDDL::prepareIndexingConditions(TargetState& st, const std::vecto
 			if (itemsRecoded_ && current.Opts().IsSparse() && !textChanged) {
 				// An overlapping schema conversion can also change text read from CJSON.
 				const ConstPayload oldPayload{registry_.GetPayloadType(), ns_.items_[rowId]};
-				oldPayload.GetByJsonPath(current.Fields().getTagsPath(0), oldKeys, current.KeyType());
-				newPayload.GetByJsonPath(st.FieldsAt(pos).getTagsPath(0), newKeys, current.KeyType());
+				oldPayload.GetByJsonPath(current.Fields().Paths().front(), oldKeys, current.KeyType());
+				newPayload.GetByJsonPath(st.FieldsAt(pos).Paths().front(), newKeys, current.KeyType());
 				textChanged = oldKeys != newKeys;
 			}
 		}
 		std::unique_ptr<Index> prepared;
 		if (textChanged) {
 			const IndexDef indexDef{current.Name(), {}, current.Type(), current.Opts(), 0, current.IndexingConditionStr()};
-			prepared = Index::New(indexDef, PayloadType{st.GetPayloadType()}, FieldsSet{st.FieldsAt(pos)}, ns_.config_.cacheConfig,
-								  ns_.itemsCount());
+			prepared = Index::New(indexDef, PayloadType{st.GetPayloadType()}, FieldsSet{st.FieldsAt(pos)}, st.GetTagsMatcher(),
+								  ns_.config_.cacheConfig, ns_.itemsCount());
 			prepared->SetIndexingCondition(std::move(*condition), current.IndexingConditionStr());
 			VariantArray result;
 			for (const auto& [rowId, pv] : newItems_) {
-				ConstPayload{st.GetPayloadType(), pv}.GetByJsonPath(prepared->Fields().getTagsPath(0), newKeys, prepared->KeyType());
+				ConstPayload{st.GetPayloadType(), pv}.GetByJsonPath(prepared->Fields().Paths().front(), newKeys, prepared->KeyType());
 				bool clearCache{false};
 				prepared->Upsert(result, newKeys, rowId, verdicts[rowId.ToNumber()], clearCache);
 			}
@@ -515,7 +512,7 @@ void TransactionDDL::prepareItems(TargetState& st, const PayloadFieldsChange& ch
 		Payload oldValue(oldPlType, plCurr);
 		ItemImpl oldItem(oldPlType, plCurr, oldTagsMatcher);
 		oldItem.Unsafe(true);
-		oldItem.CopyIndexedVectorsValuesFrom(ns_.floatVectorsGetterFn(rowId, oldPkFields));
+		oldItem.CopyIndexedVectorsValuesFrom(ns_.getIndexedVectorValues(rowId, oldPlType, plCurr, oldTagsMatcher, oldPkFields));
 		if (recoder) {
 			recoder->Prepare(rowId);
 		}

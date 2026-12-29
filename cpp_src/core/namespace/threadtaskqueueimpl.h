@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <functional>
 #include "sparse-map/sparse_hash.h"
 
 namespace reindexer {

@@ -1,5 +1,7 @@
-#include "core/query/query_impl.h"
+#include <set>
 #include "distinct_api.h"
+#include "gmock/gmock.h"
+#include "tools/serilize/wrserializer.h"
 
 namespace reindexer_tests {
 
@@ -24,6 +26,9 @@ TEST_F(DistinctApi, Serialize) {
 }
 
 TEST_F(DistinctApi, Verify) {
+	rt.AddIndex(default_namespace, {"vi1", "hash", "int", reindexer::IndexOpts{}});
+	rt.AddIndex(default_namespace, {"vi2", "hash", "string", reindexer::IndexOpts{}});
+
 	auto insertItem = [&](std::string_view json) {
 		Item item = NewItem(default_namespace);
 		Error err = item.FromJSON(json);
@@ -73,6 +78,73 @@ TEST_F(DistinctApi, Verify) {
 		Verify(res, std::move(q), *rt.reindexer);
 	};
 	verifyIndex();
+}
+
+TEST_F(DistinctApi, ArrayDistinct) {
+	rt.AddIndex(default_namespace, {"idx", "hash", "int", reindexer::IndexOpts{}.Array()});
+
+	// clang-format off
+	const std::vector<std::string_view> docs = {
+		R"j({"id":0, "idx":[0, 10]})j",
+		R"j({"id":1, "idx":[10, 0]})j",
+		R"j({"id":2, "idx":[1, 11]})j",
+		R"j({"id":3, "idx":[0,10]})j",
+		R"j({"id":4, "idx":[0]})j",
+		R"j({"id":5, "idx":[]})j",
+		R"j({"id":6, "idx":[10]})j",
+		R"j({"id":7, "idx":[77]})j",
+		R"j({"id":8, "idx":[1, 10, 45]})j",
+		R"j({"id":9, "idx":[99]})j",
+		R"j({"id":10, "idx":[100]})j"
+	};
+	// clang-format on
+
+	for (auto& doc : docs) {
+		rt.UpsertJSON(default_namespace, doc);
+	}
+
+	struct [[nodiscard]] Case {
+		const std::string_view name;
+		const Query query;
+		const std::set<int> expectedIDs;
+		const std::string_view expectedAggString;
+	};
+	const std::vector<Case> cases = {
+		Case{.name = "no limit, no offset",
+			 .query = reindexer::Query(default_namespace).Distinct("idx"),
+			 .expectedIDs = {0, 2, 7, 8, 9, 10},
+			 .expectedAggString = R"j(.*"distincts":\["11","1","77","99","100","10","45","0"\].*)j"},
+		Case{.name = "no limit, with offset",
+			 .query = reindexer::Query(default_namespace).Distinct("idx").Offset(2),
+			 .expectedIDs = {7, 8, 9, 10},
+			 .expectedAggString = R"j(.*"distincts":\["77","1","99","100","10","45"\].*)j"},
+		Case{.name = "with limit, no offset",
+			 .query = reindexer::Query(default_namespace).Distinct("idx").Limit(4),
+			 .expectedIDs = {0, 2, 7, 8},
+			 .expectedAggString = R"j(.*"distincts":\["11","1","77","10","45","0"\].*)j"},
+		Case{.name = "with limit, with offset",
+			 .query = reindexer::Query(default_namespace).Distinct("idx").Offset(1).Limit(2),
+			 .expectedIDs = {2, 7},
+			 .expectedAggString = R"j(.*"distincts":\["11","1","77"\].*)j"},
+	};
+
+	for (auto& c : cases) {
+		SCOPED_TRACE(c.name);
+		auto expectedIDs = c.expectedIDs;
+		auto qr = rt.Select(c.query);
+		for (auto& it : qr) {
+			auto item = it.GetItem();
+			if (!expectedIDs.erase(item["id"].As<int>())) {
+				EXPECT_TRUE(false) << "Unexpected item: " << item.GetJSON();
+			}
+		}
+		for (auto& exp : expectedIDs) {
+			EXPECT_TRUE(false) << "Missing item: " << docs[exp];
+		}
+		reindexer::WrSerializer ser;
+		qr.GetAggregationResults()[0].GetJSON(ser);
+		EXPECT_THAT(ser.Slice(), testing::MatchesRegex(c.expectedAggString)) << ser.Slice();
+	}
 }
 
 }  // namespace reindexer_tests

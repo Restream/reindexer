@@ -1,6 +1,7 @@
 #pragma once
 
-#ifdef _MSC_VER
+// Apple pthreads lack pthread_mutex_timedlock.
+#if defined(_MSC_VER) || defined(__APPLE__)
 #define REINDEX_USE_STD_TIMED_MUTEX 1
 #elif __cplusplus >= 201402
 // refuse to use std::timed_mutex - it's much slower, than pthread_rwlock implementaion on systems without VDSO
@@ -9,12 +10,6 @@
 #else
 #define REINDEX_USE_STD_TIMED_MUTEX 0
 #endif
-
-#ifdef __APPLE__
-#define PTHREAD_TIMED_LOCK_AVAILABLE 0
-#else  // __APPLE__
-#define PTHREAD_TIMED_LOCK_AVAILABLE 1
-#endif	// __APPLE__
 
 #include <chrono>
 #include "thread_annotation_attributes.h"
@@ -176,7 +171,6 @@ class [[nodiscard]] RX_CAPABILITY("mutex") timed_mutex : RX_MUTEX_ACCESS __timed
 	template <class Rep, class Period>
 	bool try_lock_until(const std::chrono::time_point<Rep, Period>& absTime) {
 		int __ret;
-#if PTHREAD_TIMED_LOCK_AVAILABLE
 		auto __sec = std::chrono::time_point_cast<std::chrono::seconds>(absTime);
 		auto __nsec = std::chrono::duration_cast<std::chrono::nanoseconds>(absTime - __sec);
 		struct timespec __ts = {static_cast<time_t>(__sec.time_since_epoch().count()), static_cast<long>(__nsec.count())};
@@ -187,10 +181,6 @@ class [[nodiscard]] RX_CAPABILITY("mutex") timed_mutex : RX_MUTEX_ACCESS __timed
 		if (ETIMEDOUT == __ret || EDEADLK == __ret) {
 			return false;
 		}
-#else	// PTHREAD_TIMED_LOCK_AVAILABLE
-		(void)absTime;
-		__ret = pthread_mutex_lock(static_cast<pthread_mutex_t*>(native_handle()));
-#endif	// PTHREAD_TIMED_LOCK_AVAILABLE
 		assertrx(__ret == 0);
 		return true;
 	}

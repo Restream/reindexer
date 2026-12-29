@@ -60,6 +60,8 @@ private:
 
 	PayloadType payloadType_;
 	FieldsSet fields_;
+	// Points into the shared implementation owned by payloadType_.
+	const PayloadFieldType* singleField_ = nullptr;
 	std::optional<double> result_ = std::nullopt;
 	int hitCount_ = 0;
 	AggType aggType_;
@@ -70,22 +72,18 @@ private:
 	std::unique_ptr<Facets> facets_;
 
 	std::vector<DistinctHelpers::DataType> distinctDataVector_;
-	bool isValid_ = true;
 
 	void getData(const PayloadValue& item, std::vector<DistinctHelpers::DataType>& data, size_t& maxIndex) {
 		data.resize(0);
-		data.reserve(fields_.size());
+		data.reserve(fields_.Size());
 		ConstPayload pv{payloadType_, item};
 		maxIndex = 0;
-		size_t tagPathIndx = 0;
-		for (size_t i = 0; i < fields_.size(); i++) {
+		for (const auto field : fields_) {
 			VariantArray b;
-			if (fields_[i] == IndexValueType::SetByJsonPath) {
-				const TagsPath& tagsPath = fields_.getTagsPath(tagPathIndx);
-				tagPathIndx++;
-				pv.GetByJsonPath(tagsPath, b, KeyValueType::Undefined{});
+			if (const auto* index = field.TryIndex()) {
+				pv.Get(*index, b);
 			} else {
-				pv.Get(fields_[i], b);
+				pv.GetByJsonPath(field.GetPath(), b, KeyValueType::Undefined{});
 			}
 			maxIndex = std::max(maxIndex, size_t(b.size()));
 			data.emplace_back(std::move(b), IsArray(b.IsArrayValue()));
@@ -97,6 +95,7 @@ private:
 					  DistinctHelpers::LessDistinctVector<DistinctHelpers::IsCompositeSupported::Yes>>;
 	std::optional<HashSetVariantRelax> distincts_;
 	const bool compositeIndexFields_;
+	bool isValid_ = true;
 };
 
 }  // namespace reindexer

@@ -2,7 +2,7 @@ package bindings
 
 const CInt32Max = int(^uint32(0) >> 1)
 
-const ReindexerVersion = "v5.19.0"
+const ReindexerVersion = "v5.20.0"
 
 // public go consts from type_consts.h and reindexer_ctypes.h
 const (
@@ -104,6 +104,7 @@ const (
 	ExpressionTypeValues     = 1
 	ExpressionTypeExpression = 2
 	ExpressionTypeSubQuery   = 3
+	ExpressionTypeArithmetic = 4
 
 	KnnQueryTypeBase       = 0
 	KnnQueryTypeBruteForce = 1
@@ -177,6 +178,7 @@ const (
 	ConnectOptOpenNamespaces       = 1
 	ConnectOptAllowNamespaceErrors = 1 << 1
 	ConnectOptWarnVersion          = 1 << 4
+	ConnectOptAllowEmbedderErrors  = 1 << 6
 
 	BindingCapabilityQrIdleTimeouts        = 1
 	BindingCapabilityResultsWithShardIDs   = 1 << 1

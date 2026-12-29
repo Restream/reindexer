@@ -35,7 +35,7 @@ public:
 	private:
 		void step(TagIndex tag) {
 			std::visit(overloaded{[](const TagsPath*) {},
-								  [&](const IndexedTagsPath* path) {
+								  [&](const TagsPathWithSubscripts* path) {
 									  if (filter_.match_ && filter_.position_ < path->size()) {
 										  const auto& pathNode = (*path)[filter_.position_];
 										  if (pathNode.IsTagIndex()) {
@@ -64,8 +64,8 @@ public:
 									  ++filter_.position_;
 									  ++step_;
 								  },
-								  [&](const IndexedTagsPath* pathPtr) {
-									  const IndexedTagsPath& path = *pathPtr;
+								  [&](const TagsPathWithSubscripts* pathPtr) {
+									  const TagsPathWithSubscripts& path = *pathPtr;
 									  const size_t pathSize = path.size();
 									  if (filter_.match_ && filter_.position_ < path.size()) {
 										  size_t i = filter_.position_;
@@ -91,7 +91,7 @@ public:
 		bool wasMatch_;
 	};
 
-	PathFilter(const concepts::OneOf<TagsPath, IndexedTagsPath> auto& path) : path_{&path} {}
+	PathFilter(const concepts::OneOf<TagsPath, TagsPathWithSubscripts> auto& path) : path_{&path} {}
 	// NOLINTNEXTLINE (bugprone-exception-escape)
 	bool Match() const noexcept {
 		return match_ && std::visit([this](const auto& path) { return position_ >= path->size(); }, path_);
@@ -106,7 +106,7 @@ public:
 			return TagIndex::All();
 		}
 		return std::visit(overloaded{[](const TagsPath*) { return TagIndex::All(); },
-									 [&](const IndexedTagsPath* path) {
+									 [&](const TagsPathWithSubscripts* path) {
 										 if (position_ >= path->size() || !(*path)[position_].IsTagIndex()) {
 											 return TagIndex::All();
 										 }
@@ -118,7 +118,7 @@ public:
 	void Dump(Os&) const;
 
 private:
-	std::variant<const TagsPath*, const IndexedTagsPath*> path_;
+	std::variant<const TagsPath*, const TagsPathWithSubscripts*> path_;
 	size_t position_{0};
 	bool match_{true};
 };

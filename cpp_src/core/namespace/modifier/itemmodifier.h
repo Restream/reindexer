@@ -1,6 +1,5 @@
 #pragma once
 
-#include <array>
 #include <bitset>
 #include <optional>
 #include <string>
@@ -52,7 +51,7 @@ private:
 	public:
 		struct [[nodiscard]] BoundExpression {
 			std::shared_ptr<const ExpressionAst> ast;
-			std::vector<int> indexBindings;
+			std::vector<UpdateExprFieldBinding> fieldBindings;
 		};
 
 		/// Does not change namespace's tagsmatcher
@@ -60,8 +59,8 @@ private:
 		/// Adds new field into the namespace's tagsmatcher, if it does not exist
 		void Init(NamespaceImpl& ns, CompositeFlags& affectedComposites);
 		const UpdateEntry& Details() const noexcept { return entry_; }
-		const IndexedTagsPath& Tagspath() const noexcept { return tagsPath_; }
-		const IndexedTagsPath& TagspathWithLastIndex() const noexcept {
+		const TagsPathWithSubscripts& Tagspath() const noexcept { return tagsPath_; }
+		const TagsPathWithSubscripts& TagspathWithLastIndex() const noexcept {
 			return tagsPathWithLastIndex_ ? *tagsPathWithLastIndex_ : tagsPath_;
 		}
 		std::optional<TagIndex> ArrayIndex() const noexcept { return arrayIndex_; }
@@ -83,10 +82,10 @@ private:
 			unsigned tailIndexesInPath = 0;
 		};
 
-		PathData preprocIndexedTagsPath(const TagsMatcher& tm, const IndexedTagsPath& tp);
+		PathData preprocIndexedTagsPath(const TagsMatcher& tm, const TagsPathWithSubscripts& tp);
 		bool initFromSimpleIndexName(std::string_view name, const NamespaceImpl& ns);
 		bool initFromSimpleJsonPath(std::string_view name, const NamespaceImpl& ns);
-		bool initFromIndexedIndexName(const NamespaceImpl& ns, const PathData& pathData, const IndexedTagsPath& indexedTagsPath);
+		bool initFromIndexedIndexName(const NamespaceImpl& ns, const PathData& pathData, const TagsPathWithSubscripts& indexedTagsPath);
 		void initFromIndexedPath(std::string_view name, const NamespaceImpl& ns, TagsMatcher& tm);
 		static TagsPath getTagsPathByIndexField(int& field, const NamespaceImpl& ns);
 		void bindExpression(const NamespaceImpl& ns);
@@ -95,8 +94,8 @@ private:
 
 		const UpdateEntry& entry_;
 		std::optional<BoundExpression> expression_;
-		IndexedTagsPath tagsPath_;
-		std::optional<IndexedTagsPath> tagsPathWithLastIndex_;
+		TagsPathWithSubscripts tagsPath_;
+		std::optional<TagsPathWithSubscripts> tagsPathWithLastIndex_;
 		int fieldIndex_{IndexValueType::SetByJsonPath};
 		std::optional<TagIndex> arrayIndex_;
 		bool isIndex_{false};
@@ -146,8 +145,8 @@ private:
 	void reconcileIndexingConditions(IdType itemId, const IndexingVerdicts& before, const IndexingVerdicts& after,
 									 IndexesCacheCleaner& indexesCacheCleaner, StringsHolder& strHolder);
 
-	void updateEmbedding(IdType itemId, const RdxContext& rdxContext, TreeNode& root, ConstPayload& oldPayload,
-						 IndexesCacheCleaner& indexesCacheCleaner, StringsHolder& strHolder);
+	void collectEmbeddingChanges(TreeNode& root, ConstPayload& oldPayload);
+	void prepareEmbedding(IdType itemId, const RdxContext& rdxContext, TreeNode& root, ConstPayload& oldPayload);
 
 	bool isPayloadModify(Payload& pl);
 	void directPayloadModify(Payload& pl, IdType itemId, const IndexingVerdicts& verdicts, IndexesCacheCleaner& indexesCacheCleaner,
@@ -164,8 +163,9 @@ private:
 
 	void processNodeSet(TreeNode& node, TreeNode& root, VariantArray& values, ConstPayload& cpl, IdType itemId);
 
-	void updateIndexes(TreeNode& root, ConstPayload& cpl, IdType itemId, const IndexingVerdicts& verdicts,
-					   IndexesCacheCleaner& indexesCacheCleaner, StringsHolder& strHolder);
+	void prepareIndexChanges(TreeNode& root, ConstPayload& oldPayload);
+	void applyIndexChanges(IdType itemId, const IndexingVerdicts& verdicts, IndexesCacheCleaner& indexesCacheCleaner,
+						   StringsHolder& strHolder, Payload* directPayload);
 	void updateIndex(IdType itemId, int index, const VariantArray& oldKeys, const VariantArray& newKeys, VariantArray& res,
 					 MatchesCondition matches, IndexesCacheCleaner& indexesCacheCleaner, StringsHolder& strHolder);
 	void saveUpdatedFloatVector(int index, const VariantArray& values);
@@ -191,7 +191,7 @@ private:
 	const functions::PrecomputedValues& precomputedValues_;
 
 	NodeFactory creator_;
-	std::array<IndexedArrayData, kMaxIndexes> arrayBuf_{};	//{} - init to false
+	std::vector<IndexedArrayData> arrayBuf_;
 	ItemsTreeContext ci_;
 	WrSerializer wrser_;
 };

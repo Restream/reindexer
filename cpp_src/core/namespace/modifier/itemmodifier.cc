@@ -10,6 +10,7 @@
 #include "core/cjson/tagsmatcher.h"
 #include "core/cjson/tagspath.h"
 #include "core/embedding/embedder.h"
+#include "core/embedding/upsert_embedding.h"
 #include "core/enums.h"
 #include "core/function/expression_evaluator.h"
 #include "core/function/function_invoker.h"
@@ -23,7 +24,6 @@
 #include "core/key_value_type.h"
 #include "core/keyvalue/float_vector.h"
 #include "core/keyvalue/variant.h"
-#include "core/namespace/float_vector_data_access.h"
 #include "core/namespace/namespaceimpl.h"
 #include "core/namespace/stringsholder.h"
 #include "core/payload/payloadiface.h"
@@ -46,7 +46,7 @@ void ItemModifier::FieldData::bindExpression(const NamespaceImpl& ns) {
 		return;
 	}
 	BoundExpression bound{ast, {}};
-	auto& bindings = bound.indexBindings;
+	auto& bindings = bound.fieldBindings;
 	bindings.reserve(ast->FieldNames().size());
 	for (const auto& name : ast->FieldNames()) {
 		const auto indexNo = ns.tryGetIndexByName(name);
@@ -59,17 +59,22 @@ void ItemModifier::FieldData::bindExpression(const NamespaceImpl& ns) {
 				throw Error(errParams, "Float vector indexes are not supported in UPDATE expressions: {}", name);
 			}
 		}
-		bindings.emplace_back(indexNo.value_or(IndexValueType::NotSet));
+		if (indexNo) {
+			bindings.emplace_back(*indexNo);
+		} else {
+			bindings.emplace_back(ns.tagsMatcher().path2indexedtag(name));
+		}
 	}
 	expression_.emplace(std::move(bound));
 }
 
-ItemModifier::FieldData::PathData ItemModifier::FieldData::preprocIndexedTagsPath(const TagsMatcher& tm, const IndexedTagsPath& tagsPath) {
+ItemModifier::FieldData::PathData ItemModifier::FieldData::preprocIndexedTagsPath(const TagsMatcher& tm,
+																				  const TagsPathWithSubscripts& tagsPath) {
 	PathData pd;
 	for (size_t i = 0; i < tagsPath.size(); ++i) {
 		const auto& tag = tagsPath[i];
 		if (tag.IsTagName()) {
-			if (!pd.jsonPath.empty()) {
+			if (!pd.tagsPath.empty()) {
 				pd.jsonPath += '.';
 			}
 			const TagName tagName = tag.GetTagName();
@@ -93,15 +98,13 @@ bool ItemModifier::FieldData::initFromSimpleIndexName(std::string_view name, con
 	isIndex_ = true;
 	auto tagsPathIndex = getTagsPathByIndexField(fieldIndex_, ns);
 
-	const std::string jsonPathIndex = ns.tagsMatcher().Path2Name(tagsPathIndex);
-
-	if (ns.indexes()[fieldIndex_]->Opts().IsArray() && tagsPathIndex.size() > 1 && name != jsonPathIndex) {
+	if (ns.indexes()[fieldIndex_]->Opts().IsArray() && tagsPathIndex.size() > 1 && name != ns.tagsMatcher().Path2Name(tagsPathIndex)) {
 		throw Error(errParams,
 					"Unable to update index '{}' by name, because array structure "
 					"is ambiguous. Use JSON-path('{}') instead of index name",
 					name, ns.tagsMatcher().Path2Name(tagsPathIndex));
 	}
-	tagsPath_ = IndexedTagsPath(tagsPathIndex);
+	tagsPath_ = TagsPathWithSubscripts(tagsPathIndex);
 	if (IsComposite(ns.indexes()[fieldIndex_]->Type())) {
 		isIndex_ = false;
 		fieldIndex_ = SetByJsonPath;
@@ -119,12 +122,12 @@ bool ItemModifier::FieldData::initFromSimpleJsonPath(std::string_view name, cons
 }
 
 bool ItemModifier::FieldData::initFromIndexedIndexName(const NamespaceImpl& ns, const PathData& pathData,
-													   const IndexedTagsPath& indexedTagsPath) {
+													   const TagsPathWithSubscripts& indexedTagsPath) {
 	// Handle 'idx_name[1]' for cases, when index name does not equal to jsonpath
 	if (auto fieldIndex = ns.tryGetIndexByName(pathData.jsonPath)) {
 		auto tmpTagsPath = getTagsPathByIndexField(*fieldIndex, ns);
 		if ((tmpTagsPath.size() == 1) && (pathData.tailIndexesInPath == pathData.indexesCountInPath)) {
-			IndexedTagsPath tmpIndexedTagsPath(tmpTagsPath);
+			TagsPathWithSubscripts tmpIndexedTagsPath(tmpTagsPath);
 			for (auto tagIt = (indexedTagsPath.end() - pathData.tailIndexesInPath); tagIt != indexedTagsPath.end(); ++tagIt) {
 				tmpIndexedTagsPath.emplace_back(*tagIt);
 			}
@@ -147,7 +150,7 @@ bool ItemModifier::FieldData::initFromIndexedIndexName(const NamespaceImpl& ns, 
 }
 
 void ItemModifier::FieldData::initFromIndexedPath(std::string_view name, const NamespaceImpl& ns, TagsMatcher& tm) {
-	IndexedTagsPath indexedTagsPath = tm.path2indexedtag(name, CanAddField_True);
+	TagsPathWithSubscripts indexedTagsPath = tm.path2indexedtag(name, CanAddField_True);
 	auto pathData = preprocIndexedTagsPath(tm, indexedTagsPath);
 
 	if (!initFromIndexedIndexName(ns, pathData, indexedTagsPath)) {
@@ -188,7 +191,7 @@ TagsPath ItemModifier::FieldData::getTagsPathByIndexField(int& field, const Name
 	TagsPath tagsPath;
 	const auto& idx = *ns.indexes()[field];
 	auto totalJsonPaths = (idx.Opts().IsSparse() || static_cast<int>(field) >= ns.payloadType().NumFields())
-							  ? idx.Fields().size()
+							  ? idx.Fields().Size()
 							  : ns.payloadType().Field(field).JsonPaths().size();
 
 	if (totalJsonPaths != 1) [[unlikely]] {
@@ -197,10 +200,11 @@ TagsPath ItemModifier::FieldData::getTagsPathByIndexField(int& field, const Name
 	}
 
 	const auto& fields{idx.Fields()};
-	if (fields[0] == IndexValueType::SetByJsonPath) {
-		tagsPath = fields.getTagsPath(0);
+	const auto fieldEntry = fields[0];
+	if (const auto* path = fieldEntry.TryPath()) {
+		tagsPath = *path;
 	} else {
-		field = fields[0];	// 'Composite' index with single subindex
+		field = fieldEntry.GetIndex();	// 'Composite' index with single subindex
 		const auto& jsonPath = ns.payloadType().Field(field).JsonPaths()[0];
 		tagsPath = ns.tagsMatcher().path2tag(jsonPath);
 		if (tagsPath.empty()) [[unlikely]] {
@@ -235,17 +239,14 @@ void ItemModifier::FieldData::appendAffectedIndexes(const NamespaceImpl& ns, Com
 		const auto& fields = ns.indexes()[i]->Fields();
 		const auto idxId = i - firstCompositePos;
 
-		for (const auto f : fields) {
-			if (f == IndexValueType::SetByJsonPath) {
-				continue;
-			}
-			if (affected.test(f)) {
+		for (const auto field : fields) {
+			if (const auto* fieldIdx = field.TryIndex(); fieldIdx && affected.test(*fieldIdx)) {
 				affectedComposites[idxId] = true;
 				break;
 			}
 		}
 		// A JSON-path component may index an entire object, including its indexed descendants.
-		if (!affectedComposites[idxId] && fields.getTagsPathsLength() && fields.match(Tagspath())) {
+		if (!affectedComposites[idxId] && !fields.Paths().empty() && fields.Match(Tagspath())) {
 			affectedComposites[idxId] = true;
 		}
 	}
@@ -341,14 +342,16 @@ void ItemModifier::EmbedderHelper::Init() {
 			for (const auto& field : embedder->Fields()) {
 				const auto idx = ns_.tryGetIndexByName(field);
 				if (!idx) [[unlikely]] {
-					throw Error{errConflict, "Configuration 'embedding:upsert_embedder' configured with invalid base field name '{}'",
-								field};
+					throw Error{errConflict,
+								"Configuration 'embedding:upsert_embedder' references an unknown base field '{}' "
+								"in namespace '{}'",
+								field, ns_.name_};
 				}
 				if (*idx >= ns_.indexes().firstSparsePos()) [[unlikely]] {
-					throw Error(errParams,
-								"Auto embedding not supported for composite and sparce indexes."
-								"Field '{}' for embedding is invalid in namespace {}.",
-								field, ns_.name_);
+					throw Error{errParams,
+								"Auto embedding is not supported for composite or sparse indexes: "
+								"field '{}' of namespace '{}' resolves to an incompatible index",
+								field, ns_.name_};
 				}
 				addToIndex(*idx, fieldIndex, autoEmbeddingIndexesList_);
 				addToIndex(fieldIndex, *idx, vectorIndexesList_);
@@ -473,11 +476,6 @@ bool ItemModifier::isPayloadModify(Payload& pl) {
 
 void ItemModifier::directPayloadModify(Payload& pl, IdType itemId, const IndexingVerdicts& verdicts,
 									   IndexesCacheCleaner& indexesCacheCleaner, StringsHolder& strHolder) {
-	if (affectedCompositePK_) {
-		saveVectorsBeforePkChange(itemId);
-	}
-	deleteItemFromComposite(itemId, indexesCacheCleaner);
-
 	for (FieldData& field : fieldsToModify_) {
 		int index = field.Index();
 		VariantArray keys;
@@ -493,43 +491,16 @@ void ItemModifier::directPayloadModify(Payload& pl, IdType itemId, const Indexin
 		IntermediateIndexesData::IndexNodeData newData;
 		newData.Vals = values;
 		indexData_.SetNewIndexData(index, std::move(newData), ns_.indexes()[index].get());
-
-		if (index == nonCompositePKIndex_ && !rollbackState_.IsPkModified()) {
-			saveVectorsBeforePkChange(itemId);
-		}
-		VariantArray res;
-		updateIndex(itemId, index, keys, values, res, verdicts[index], indexesCacheCleaner, strHolder);
-		assertrx_throw(res.size() == 1);
-		pl.Set(index, res);
 	}
+
+	const bool pkAffected = affectedCompositePK_ || (nonCompositePKIndex_ >= 0 && indexData_.IsIndexChanged(nonCompositePKIndex_));
+	if (pkAffected) {
+		saveVectorsBeforePkChange(itemId);
+	}
+	deleteItemFromComposite(itemId, indexesCacheCleaner);
+	applyIndexChanges(itemId, verdicts, indexesCacheCleaner, strHolder, &pl);
 	// Insert only on success. On errors, Modify()'s RollbackGuard restores the payload before restoring composite indexes.
 	insertItemIntoComposite(itemId, verdicts, indexesCacheCleaner);
-}
-
-static void writeFloatVectorArrayToTree(TreeNode& node, const VariantArray& values, int floatVectorIndex) {
-	if (node.NeedsTypeChange<ArrayNode>()) {
-		node.ChangeToArray();
-	}
-
-	node.Clear();
-	node.SetIndex(0);
-	node.SetHomogeneousArray(false);
-
-	for (const Variant& value : values) {
-		value.Type().EvaluateOneOf(
-			[&](KeyValueType::FloatVector) {
-				// The index is assigned directly to the FloatVector node.
-				std::ignore = node.AddValue(TagName::Empty(), Variant{value}, floatVectorIndex);
-			},
-			[&](KeyValueType::Tuple) {
-				VariantArray nestedValues = value.As<VariantArray>();
-
-				TreeNode& nestedNode = node.AddArray(TagName::Empty(), nestedValues.size());
-
-				writeFloatVectorArrayToTree(nestedNode, nestedValues, floatVectorIndex);
-			},
-			[&value](auto) { throw Error(errParams, "Unexpected value type '{}' in float vector array", value.Type().Name()); });
-	}
 }
 
 void ItemModifier::processNodeSet(TreeNode& node, TreeNode& root, VariantArray& values, ConstPayload& cpl, IdType itemId) {
@@ -543,100 +514,33 @@ void ItemModifier::processNodeSet(TreeNode& node, TreeNode& root, VariantArray& 
 			indexData_.MarkIndexChanged(nodeIndex);
 		}
 
+		bool asArray = false;
 		if (index.Opts().IsArray()) {
 			convertToFloatVectorArray(static_cast<FloatVectorIndex&>(index).Dimension(), values);
-
-			bool isSingleVector = values.size() == 1 && values[0].Type().Is<KeyValueType::FloatVector>();
-
-			if (isSingleVector) {
-				if (node.NeedsTypeChange<ValueNode>()) {
-					node.ChangeToValue();
-				}
-
-				node.SetIndex(nodeIndex);
-				node.UpdateValue(values.front());
-			} else {
-				writeFloatVectorArrayToTree(node, values, nodeIndex);
-			}
-
-		} else {
-			if (values.IsArrayValue() || values.IsNullValue() || values.empty()) {
-				convertToFloatVector(static_cast<FloatVectorIndex&>(index).Dimension(), values);
-			}
-
-			assertrx_throw(values.size() == 1);
-
-			if (node.NeedsTypeChange<ValueNode>()) {
-				node.ChangeToValue();
-			}
-
-			node.SetIndex(nodeIndex);
-			node.UpdateValue(values.front());
+			asArray = !(values.size() == 1 && values.front().Type().Is<KeyValueType::FloatVector>());
+		} else if (values.IsArrayValue() || values.IsNullValue() || values.empty()) {
+			convertToFloatVector(static_cast<FloatVectorIndex&>(index).Dimension(), values);
 		}
+		SetTreeNodeFloatVectors(node, values, ns_.payloadType().Field(nodeIndex), nodeIndex, asArray);
 	} else {
-		if (values.IsArrayValue()) {
-			int indx = node.GetIndex();
-			if (indx > 0) {
-				if (!ns_.indexes()[nodeIndex]->Opts().IsArray()) {
-					if (values.IsArrayValue()) [[unlikely]] {
-						throw Error(errParams, "It's not possible to Update single index fields with arrays!");
-					}
-				}
-			} else {
-				TagsPath tp = node.GetNodePath();
-				FieldProperties fp = ns_.tagsMatcher().tags2field(tp);
-				if (fp.IsIndexed()) {
-					const auto& sparseIndexData = ns_.tagsMatcher().SparseIndex(fp.SparseNumber());
-					if (const auto indexId = ns_.tryGetIndexByName(sparseIndexData.name)) {
-						if (!ns_.indexes()[*indexId]->Opts().IsArray()) {
-							if (values.IsArrayValue()) [[unlikely]] {
-								throw Error(errParams, "It's not possible to Update single index fields with arrays!");
-							}
-						}
-					}
-				}
-			}
-			node.SaveOldIndexDataForSubtree(indexData_, cpl, root);
-			materializeChangedFloatVectorNodes(root, cpl, itemId);
-			if (node.NeedsTypeChange<ArrayNode>()) {
-				node.ChangeToArray();
-			}
-			node.UpdateArray(values);
-		} else {
-			if (node.GetIndex() > 0 && node.IsType<ObjectNode>()) {	 // The node has just been created
-				VariantArray vals;
-				cpl.Get(node.GetIndex(), vals);
-				indexData_.SaveOldIndexData(node.GetIndex(), std::move(vals));
-			} else {
-				node.SaveOldIndexDataForSubtree(indexData_, cpl, root);
-			}
-			materializeChangedFloatVectorNodes(root, cpl, itemId);
-			if (node.IsType<ObjectNode>()) {  // Save an empty old value for a sparse index
-				if (int sindex = node.IsSparseIndex()) {
-					indexData_.SaveEmptyOldIndexData(sindex);
-				}
-			}
-			if (node.NeedsTypeChange<ValueNode>()) {
-				node.ChangeToValue();
-			}
-			if (values.empty()) {
-				Variant nullValue;
-				node.UpdateValue(nullValue);
-			} else {
-				node.UpdateValue(values.front());
-			}
+		if (node.IsType<ObjectNode>()) {
+			// A new path has no children yet, but other paths or array elements can already contribute keys to its index.
+			node.saveOldIndexData(indexData_, cpl, root);
 		}
+		node.SaveOldIndexDataForSubtree(indexData_, cpl, root);
+		materializeChangedFloatVectorNodes(root, cpl, itemId);
+		SetTreeNodeValue(node, values, ns_.payloadType(), ns_.tagsMatcher());
 	}
 }
 
 void ItemModifier::processFieldModeSet(TreeNode& root, FieldData& field, ConstPayload& cpl, VariantArray& values, IdType itemId) {
 	UpdatePathCursor cursor{root, field.TagspathWithLastIndex(), ci_};
-	TreeNode* node = cursor.Next();
-	if (node == nullptr) {
+	auto [node, status] = cursor.Next();
+	if (status == UpdatePathCursor::Status::PathNotFound) {
 		throw Error(errParams, "Unable to set field '{}': array item specified by the path was not found", field.Name());
 	}
 
-	for (; node != nullptr; node = cursor.Next()) {
+	for (; node != nullptr; node = cursor.Next().node) {
 		processNodeSet(*node, root, values, cpl, itemId);
 	}
 }
@@ -723,38 +627,23 @@ void ItemModifier::processFieldModeSetJson(TreeNode& root, FieldData& field, Con
 
 	UpdatePathCursor cursor{root, field.TagspathWithLastIndex(), ci_};
 	std::vector<TreeNode*> nodes;
-	for (TreeNode* node = cursor.Next(); node != nullptr; node = cursor.Next()) {
+	auto [node, status] = cursor.Next();
+	if (status == UpdatePathCursor::Status::PathNotFound) {
+		throw Error(errParams, "Unable to update field '{}': node specified by the path was not found", field.Name());
+	}
+	for (; node != nullptr; node = cursor.Next().node) {
 		nodes.emplace_back(node);
 	}
 	if (nodes.empty()) {
-		throw Error(errParams, "Unable to update field '{}': node specified by the path was not found", field.Name());
+		return;
 	}
 	materializeAffectedFloatVectorNodes(root, field, cpl, itemId);
 	for (const TreeNode* node : nodes) {
 		node->SaveOldIndexDataForSubtree(indexData_, cpl, root);
 	}
+	const TagsPath path = field.TagspathWithLastIndex().GetTagsPath();
 	for (TreeNode* node : nodes) {
-		if (values.IsArrayValue()) {
-			if (node->NeedsTypeChange<ArrayNode>()) {
-				node->ChangeToArray();
-			}
-			node->Clear();
-			for (const auto& v : values) {
-				TreeNode& arrayElement = node->AddObject(TagName::Empty());
-				TagsPath path = field.TagspathWithLastIndex().GetTagsPath();
-				JsonTreeLoader jsonLoader(arrayElement, root, cpl, ns_.indexRegistry_.GetTagsMatcher(), std::move(path), indexData_);
-				jsonLoader.Load(std::string_view(v));
-			}
-		} else {
-			if (node->NeedsTypeChange<ObjectNode>()) {
-				node->ChangeToObject();
-			}
-			node->Clear();
-			TagsPath path = field.TagspathWithLastIndex().GetTagsPath();
-			JsonTreeLoader jsonLoader(*node, root, cpl, ns_.indexRegistry_.GetTagsMatcher(), std::move(path), indexData_);
-			jsonLoader.Load(std::string_view(values.front()));
-		}
-		node->MarkArraysForNormalization();
+		SetTreeNodeJson(*node, root, cpl, values, ns_.indexRegistry_.GetTagsMatcher(), path, indexData_);
 	}
 }
 
@@ -775,15 +664,7 @@ void ItemModifier::processFieldModeDrop(TreeNode& root, FieldData& field, ConstP
 		n->SaveOldIndexDataForSubtree(indexData_, cpl, root);
 	}
 	materializeChangedFloatVectorNodes(root, cpl, itemId);
-	for (TreeNode* n : nodes) {
-		if (n->Parent()->IsType<ObjectNode>()) {
-			n->Parent()->Drop(TagName(n->ParentIndex()));
-		} else if (n->Parent()->IsType<ArrayNode>()) {
-			n->Parent()->Drop(n->ParentIndex());
-		} else {
-			assertrx_throw(false);
-		}
-	}
+	DropTreeNodes(nodes);
 }
 
 void ItemModifier::cjsonTreeModify(Payload& pl, IdType itemId, const IndexingVerdicts& verdicts, IndexesCacheCleaner& indexesCacheCleaner,
@@ -812,7 +693,7 @@ void ItemModifier::cjsonTreeModify(Payload& pl, IdType itemId, const IndexingVer
 		if (field.Details().IsExpression()) {
 			assertrx(field.Details().Values().size() > 0);
 			auto& expression = field.Expression();
-			values = ev.Evaluate(*expression.ast, de, field.Name(), ctx, expression.indexBindings);
+			values = ev.Evaluate(*expression.ast, de, field.Name(), ctx, expression.fieldBindings);
 		} else {
 			values = field.Details().Values();
 		}
@@ -845,47 +726,80 @@ void ItemModifier::cjsonTreeModify(Payload& pl, IdType itemId, const IndexingVer
 	root.NormalizeMarkedArrays();
 
 	materializeChangedFloatVectorIndexes(cpl, itemId);
-	updateIndexes(root, cpl, itemId, verdicts, indexesCacheCleaner, strHolder);
-
-	updateEmbedding(itemId, ctx.rdxContext, root, cpl, indexesCacheCleaner, strHolder);
+	collectEmbeddingChanges(root, cpl);
+	prepareEmbedding(itemId, ctx.rdxContext, root, cpl);
+	prepareIndexChanges(root, cpl);
 
 	deleteItemFromComposite(itemId, indexesCacheCleaner);
+	applyIndexChanges(itemId, verdicts, indexesCacheCleaner, strHolder, nullptr);
 	updatePayload(pl, root, itemId, indexesCacheCleaner, strHolder, cjsonV);
 	// Insert only on success. On errors, Modify()'s RollbackGuard restores the payload before restoring composite indexes.
 	insertItemIntoComposite(itemId, verdicts, indexesCacheCleaner);
 }
 
-void ItemModifier::updateIndexes(TreeNode& root, ConstPayload& cpl, IdType itemId, const IndexingVerdicts& verdicts,
-								 IndexesCacheCleaner& indexesCacheCleaner, StringsHolder& strHolder) {
+void ItemModifier::collectEmbeddingChanges(TreeNode& root, ConstPayload& oldPayload) {
+	for (int i = 1; i < ns_.payloadType().NumFields(); ++i) {
+		if (!indexData_.IsIndexChanged(i)) {
+			continue;
+		}
+		const auto& vectorIndexes = embedderHelper_.GetVectorIndexForAutoEmbeddingField(i);
+		if (vectorIndexes.empty()) {
+			continue;
+		}
+		indexData_.SetNewIndexData(
+			i, GetIndexData<IntermediateIndexesData::IndexNodeData>(root, *ns_.indexes()[i], ns_.tagsMatcher(), oldPayload),
+			ns_.indexes()[i].get());
+		// Embedders read the staged tree. Give them the converted index value that the payload will receive.
+		if (indexData_.IsNewDataNode(i)) {
+			const auto& nodes = indexData_.IndexDataNodeNew(i);
+			const auto& values = indexData_.IndexDataValueNew(i);
+			assertrx(nodes.size() == values.size());
+			for (size_t k = 0; k < nodes.size(); ++k) {
+				nodes[k]->GetValueNode().SetValue(values[k]);
+			}
+		}
+		VariantArray oldValues;
+		oldPayload.Get(i, oldValues);
+		if (oldValues != indexData_.IndexDataValueNew(i)) {
+			embedderHelper_.AddVectorIndexToModify(vectorIndexes);
+		}
+	}
+}
+
+void ItemModifier::prepareIndexChanges(TreeNode& root, ConstPayload& oldPayload) {
 	for (int i = 0; i < ns_.indexes().totalSize(); i++) {
 		if (indexData_.IsIndexChanged(i)) {
-			auto newData = GetIndexData<IntermediateIndexesData::IndexNodeData>(root, *ns_.indexes()[i], ns_.tagsMatcher(), cpl);
-			if (ns_.indexes()[i]->Type() == IndexRTree && newData.Vals.IsArrayValue() && !newData.Vals.empty() &&
-				newData.Vals.size() != 2) {
-				throw Error(errParams, "Can't convert array of {} elements to Point", newData.Vals.size());
-			}
-			indexData_.SetNewIndexData(i, std::move(newData), ns_.indexes()[i].get());
+			indexData_.SetNewIndexData(
+				i, GetIndexData<IntermediateIndexesData::IndexNodeData>(root, *ns_.indexes()[i], ns_.tagsMatcher(), oldPayload),
+				ns_.indexes()[i].get());
 			saveUpdatedFloatVector(i, indexData_.IndexDataValueNew(i));
-			if (i < ns_.payloadType().NumFields()) {
-				const auto& vectorIndex = embedderHelper_.GetVectorIndexForAutoEmbeddingField(i);
-				if (!vectorIndex.empty()) {
-					VariantArray fldData;
-					cpl.Get(i, fldData);
-					if (fldData != indexData_.IndexDataValueNew(i)) {
-						embedderHelper_.AddVectorIndexToModify(vectorIndex);
-					}
-				}
+			const VariantArray& values = indexData_.IndexDataValueNew(i);
+			if (ns_.indexes()[i]->Type() == IndexRTree && values.IsArrayValue() && !values.empty() && values.size() != 2) {
+				throw Error(errParams, "Can't convert array of {} elements to Point", values.size());
 			}
+
 			VariantArray& keys = indexData_.IndexDataValue(i);
 			if (ns_.indexes()[i]->Opts().IsSparse()) {
 				for (auto& v : keys) {
 					std::ignore = v.convert(ns_.indexes()[i]->KeyType());
 				}
 			}
+		}
+	}
+}
 
+void ItemModifier::applyIndexChanges(IdType itemId, const IndexingVerdicts& verdicts, IndexesCacheCleaner& indexesCacheCleaner,
+									 StringsHolder& strHolder, Payload* directPayload) {
+	for (int i = 1; i < ns_.indexes().totalSize(); ++i) {
+		if (indexData_.IsIndexChanged(i)) {
 			VariantArray res;
-			updateIndex(itemId, i, keys, indexData_.IndexDataValueNew(i), res, verdicts[i], indexesCacheCleaner, strHolder);
-			if (indexData_.IsNewDataNode(i)) {
+			updateIndex(itemId, i, indexData_.IndexDataValue(i), indexData_.IndexDataValueNew(i), res, verdicts[i], indexesCacheCleaner,
+						strHolder);
+			// The index may return a canonical value. Keep it in the representation used by this update path.
+			if (directPayload) {
+				assertrx_throw(res.size() == 1);
+				directPayload->Set(i, res);
+			} else if (indexData_.IsNewDataNode(i)) {
 				auto& nodes = indexData_.IndexDataNodeNew(i);
 				assertrx(nodes.size() == res.size());
 				for (size_t k = 0; k < nodes.size(); k++) {
@@ -985,8 +899,8 @@ void ItemModifier::reconcileIndexingConditions(IdType itemId, const IndexingVerd
 			VariantArray keys;
 			VariantArray oldKeys;
 			if (index.Opts().IsSparse()) {
-				pl.GetByJsonPath(index.Fields().getTagsPath(0), keys, index.KeyType());
-				oldPayload.GetByJsonPath(index.Fields().getTagsPath(0), oldKeys, index.KeyType());
+				pl.GetByJsonPath(index.Fields().Paths().front(), keys, index.KeyType());
+				oldPayload.GetByJsonPath(index.Fields().Paths().front(), oldKeys, index.KeyType());
 			} else {
 				pl.Get(pos, keys);
 				oldPayload.Get(pos, oldKeys);
@@ -1005,8 +919,7 @@ void ItemModifier::reconcileIndexingConditions(IdType itemId, const IndexingVerd
 
 void ItemModifier::saveVectorsBeforePkChange(IdType itemId) {
 	// Quantized vectors may need to be read from storage under the old primary key.
-	const PayloadValue& pv = ns_.items_[itemId];
-	vectorsBeforePkChange_ = ns_.floatVectorsGetterFn(itemId)(ns_.payloadType(), pv, ns_.tagsMatcher());
+	vectorsBeforePkChange_ = ns_.getIndexedVectorValues(itemId);
 }
 
 void ItemModifier::saveUpdatedFloatVector(int index, const VariantArray& values) {
@@ -1068,10 +981,9 @@ void ItemModifier::insertItemIntoComposite(IdType itemId, const IndexingVerdicts
 void ItemModifier::updateIndex(IdType itemId, int index, const VariantArray& oldKeys, const VariantArray& newKeys, VariantArray& res,
 							   MatchesCondition matches, IndexesCacheCleaner& indexesCacheCleaner, StringsHolder& strHolder) {
 	Index& idx = *ns_.indexes()[index];
+
 	if (idx.Opts().GetCollateMode() == CollateUTF8) {
-		for (const Variant& key : newKeys) {
-			key.EnsureUTF8();
-		}
+		newKeys.EnsureUTF8();
 	}
 	VariantArray insertedKeys{newKeys};
 	bool clearCache = false;
@@ -1089,11 +1001,9 @@ void ItemModifier::updateIndex(IdType itemId, int index, const VariantArray& old
 	}
 }
 
-void ItemModifier::updateEmbedding(IdType itemId, const RdxContext& rdxContext, TreeNode& root, ConstPayload& oldPayload,
-								   IndexesCacheCleaner& indexesCacheCleaner, StringsHolder& strHolder) {
-	std::vector<std::pair<std::string, VariantArray>> source;
-
+void ItemModifier::prepareEmbedding(IdType itemId, const RdxContext& rdxContext, TreeNode& root, ConstPayload& oldPayload) {
 	const auto& vectorIndexToModify = embedderHelper_.GetVectorIndexesToModify();
+	UpsertEmbeddingBuffers buffers;
 
 	for (auto index : vectorIndexToModify) {
 		if (embedderHelper_.TestSkipVectorIndex(index)) {
@@ -1101,66 +1011,42 @@ void ItemModifier::updateEmbedding(IdType itemId, const RdxContext& rdxContext, 
 		}
 		const auto& embedder = *ns_.payloadType().Field(index).UpsertEmbedder();
 
-		source.resize(0);
-
-		for (const auto& fld : embedder.Fields()) {
-			VariantArray data;
-			if (const auto fieldIndex = ns_.tryGetIndexByName(fld)) {
+		// ToDo in real life, work with several embedded devices requires asynchrony. Now we support only one
+		auto getSource = [&](std::string_view sourceField) {
+			if (const auto fieldIndex = ns_.tryGetIndexByName(sourceField)) {
 				const Index& sourceIndex = *ns_.indexes()[*fieldIndex];
-				data = GetIndexData<VariantArray>(root, sourceIndex, ns_.tagsMatcher(), oldPayload);
-
+				auto data = GetIndexData<VariantArray>(root, sourceIndex, ns_.tagsMatcher(), oldPayload);
 				if (data.empty() && !sourceIndex.Opts().IsArray() && !sourceIndex.Opts().IsSparse()) {
 					data.emplace_back(PayloadFieldValue::GetDefaultValue(sourceIndex.KeyType()));
 				}
-			} else {
-				data = GetDataByPath(fld, root, ns_.tagsMatcher());
+				return data;
 			}
-			source.emplace_back(fld, std::move(data));
-		}
-
-		// ToDo in real life, work with several embedded devices requires asynchrony. Now we support only one
-		h_vector<FloatVector, 1> products;
-		embedder.Calculate(rdxContext, std::span{&source, 1}, products);
-		if (products.size() != 1 && !ns_.payloadType().Field(index).IsArray()) {
-			throw Error(errLogic, "Unable to set vector values with incorrect embedding result");
-		}
-
-		VariantArray keys;
-		keys.reserve(products.size());
-		for (auto& p : products) {
-			keys.emplace_back(std::move(p));
-		}
-		products.clear<false>();
+			return GetDataByPath(ns_.tagsMatcher().path2indexedtag(sourceField), root);
+		};
+		VariantArray keys = CalculateUpsertEmbedding(embedder, rdxContext, ns_.payloadType().Field(index).IsArray(), getSource, buffers);
 
 		materializeFloatVectorIndex(root, oldPayload, itemId, index);
 
 		VariantArray oldKeys;
 		oldPayload.Get(index, oldKeys);
-		VariantArray savedOldKeys = oldKeys;
-		indexData_.SaveOldIndexData(index, std::move(savedOldKeys));
-		IntermediateIndexesData::IndexNodeData newData;
-		newData.Vals = keys;
-		indexData_.SetNewIndexData(index, std::move(newData), ns_.indexes()[index].get());
-		saveUpdatedFloatVector(index, keys);
-
-		VariantArray res;
-		updateIndex(itemId, index, oldKeys, keys, res, MatchesCondition_True, indexesCacheCleaner, strHolder);
+		indexData_.SaveOldIndexData(index, std::move(oldKeys));
 		TreeNode* node = GetRootVectorIndexNode(root, *ns_.indexes()[index], index, ns_.tagsMatcher());
 		if (ns_.payloadType().Field(index).IsArray()) {
-			if (res.empty()) {
+			if (keys.empty()) {
 				node->Clear();
 				node->SetIndex(index);
 			} else {
 				node->Clear();
 				node->SetIndex(0);
-				for (auto& r : res) {
+
+				for (auto& r : keys) {
 					std::ignore = node->AddValue(TagName::Empty(), std::move(r), index);
 				}
 			}
 		} else {
 			node->SetIndex(index);
 			if (node->IsType<ValueNode>()) {
-				node->GetValueNode().SetValue(res[0]);
+				node->GetValueNode().SetValue(std::move(keys[0]));
 			} else {
 				throw Error(errLogic, "incorrect node type");
 			}

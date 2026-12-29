@@ -23,64 +23,78 @@ intrusive_ptr<T> static_ctx_pointer_cast(const intrusive_ptr<U>& r) noexcept {
 	return intrusive_ptr<T>(static_cast<T*>(r.get()));
 }
 
-template <typename VariantType, typename T, std::size_t index = 0>
-constexpr std::size_t variant_index() {
-	static_assert(std::variant_size_v<VariantType> > index, "Type not found in variant");
-	if constexpr (std::is_same_v<std::variant_alternative_t<index, VariantType>, T>) {
-		return index;
-	} else {
-		return variant_index<VariantType, T, index + 1>();
-	}
-}
-
 enum class [[nodiscard]] FtCtxType { kFtCtx = 1, kFtArea = 2, kFtAreaDebug = 3, kNotSet = 4 };
 
 using FtFuncVariant = std::variant<FuncNone, Snippet, Highlight, SnippetN, DebugRank>;
-enum class [[nodiscard]] FtFuncType : uint8_t {
-	None = variant_index<FtFuncVariant, FuncNone>(),
-	Snippet = variant_index<FtFuncVariant, Snippet>(),
-	Highlight = variant_index<FtFuncVariant, Highlight>(),
-	SnippetN = variant_index<FtFuncVariant, SnippetN>(),
-	DebugRank = variant_index<FtFuncVariant, DebugRank>(),
-};
-
 struct [[nodiscard]] FtCtxData : public intrusive_atomic_rc_base {
-	FtCtxData(FtCtxType t, RanksHolder::Ptr r) noexcept : ranks(std::move(r)), type(t) { assertrx_dbg(ranks); }
+	explicit FtCtxData(FtCtxType t) : ranks(make_intrusive<RanksHolder>()), type(t) {}
 	~FtCtxData() override = default;
 	typedef intrusive_ptr<FtCtxData> Ptr;
+	static Ptr Create(FtCtxType t);
+	std::optional<size_t> SizeForCache(int /*maxTotalAreas*/) const noexcept { return sizeof(*this) + ranks->MemorySize(); }
+	void CommitAreas() noexcept {}
 	RanksHolder::Ptr ranks;
 	std::optional<RHashMap<IdType, size_t>> holders;
-	std::string extraWordSymbols;
-	FtCtxType type;
+	const FtCtxType type;
 	intrusive_ptr<const ISplitter> splitter;
 };
 
 template <typename AreaType>
 struct [[nodiscard]] FtCtxAreaData : public FtCtxData {
-	FtCtxAreaData(FtCtxType t, RanksHolder::Ptr r) noexcept : FtCtxData(t, std::move(r)) {}
+	explicit FtCtxAreaData(FtCtxType t) : FtCtxData(t) { holders.emplace(); }
+	std::optional<size_t> SizeForCache(int maxTotalAreas) const noexcept {
+		if (!holders.has_value()) {
+			return std::nullopt;
+		}
+		const auto& rows = *holders;
+		if (maxTotalAreas >= 0) {
+			size_t remaining = static_cast<size_t>(maxTotalAreas);
+			for (const auto& row : rows) {
+				const size_t count = area[row.second].GetAreasCount();
+				if (count > remaining) {
+					return std::nullopt;
+				}
+				remaining -= count;
+			}
+		}
+		size_t size = sizeof(*this) + ranks->MemorySize() + area.capacity() * sizeof(AreasInDocument<AreaType>);
+#ifdef REINDEX_FT_EXTRA_DEBUG
+		size += rows.bucket_count() * sizeof(void*) + rows.size() * (sizeof(*rows.begin()) + 2 * sizeof(void*));
+#else
+		size += rows.allocated_mem_size();
+#endif
+		for (const auto& doc : area) {
+			size += doc.HeapSize();
+		}
+		return size;
+	}
+	void CommitAreas() {
+		for (auto& doc : area) {
+			if (!doc.IsCommitted()) {
+				doc.Commit();
+			}
+		}
+	}
 	std::vector<AreasInDocument<AreaType>> area;
 };
 
-class [[nodiscard]] FtCtx : public intrusive_atomic_rc_base {
-public:
-	typedef intrusive_ptr<FtCtx> Ptr;
-	FtCtx(FtCtxType t, RanksHolder::Ptr r) {
-		switch (t) {
-			case FtCtxType::kFtCtx:
-				data_ = make_intrusive<FtCtxData>(t, std::move(r));
-				break;
-			case FtCtxType::kFtArea:
-				data_ = make_intrusive<FtCtxAreaData<Area>>(t, std::move(r));
-				data_->holders.emplace();
-				break;
-			case FtCtxType::kFtAreaDebug:
-				data_ = make_intrusive<FtCtxAreaData<AreaDebug>>(t, std::move(r));
-				data_->holders.emplace();
-				break;
-			case FtCtxType::kNotSet:
-				throw_as_assert;
-		}
+inline FtCtxData::Ptr FtCtxData::Create(FtCtxType t) {
+	switch (t) {
+		case FtCtxType::kFtCtx:
+			return make_intrusive<FtCtxData>(t);
+		case FtCtxType::kFtArea:
+			return make_intrusive<FtCtxAreaData<Area>>(t);
+		case FtCtxType::kFtAreaDebug:
+			return make_intrusive<FtCtxAreaData<AreaDebug>>(t);
+		case FtCtxType::kNotSet:
+		default:
+			throw_as_assert;
 	}
+}
+
+class [[nodiscard]] FtCtx {
+public:
+	explicit FtCtx(FtCtxData::Ptr data) noexcept : data_(std::move(data)) {}
 
 	void Add(IdType, RankT rank) { data_->ranks->Add(rank); }
 
@@ -121,34 +135,31 @@ public:
 	RanksHolder& Ranks() & noexcept { return *data_->ranks; }
 	const RanksHolder& Ranks() const& noexcept { return *data_->ranks; }
 	auto Ranks() const&& = delete;
-	RanksHolder::Ptr RanksPtr() const noexcept { return data_->ranks; }
 
 	void SetSplitter(intrusive_ptr<const ISplitter> s) noexcept { data_->splitter = std::move(s); }
 
 	const FtCtxData::Ptr& GetData() const& noexcept { return data_; }
 	auto GetData() && = delete;
-	void SetData(FtCtxData::Ptr data) noexcept { data_ = std::move(data); }
 
 	FtCtxType Type() const noexcept { return data_->type; }
 
-	void AddFunction(const std::string& name, FtFuncType functionIndx) {
-		auto it = std::find_if(functions_.begin(), functions_.end(), [&name](const FuncData& data) { return data.name == name; });
-		auto& ref = (it == functions_.end()) ? functions_.emplace_back(std::string(name)) : *it;
-		ref.types[static_cast<unsigned>(functionIndx)] = true;
+	template <typename Visitor>
+	void VisitData(Visitor&& visitor) {
+		switch (Type()) {
+			case FtCtxType::kFtCtx:
+				return visitor(*data_);
+			case FtCtxType::kFtArea:
+				return visitor(static_cast<FtCtxAreaData<Area>&>(*data_));
+			case FtCtxType::kFtAreaDebug:
+				return visitor(static_cast<FtCtxAreaData<AreaDebug>&>(*data_));
+			case FtCtxType::kNotSet:
+			default:
+				throw_as_assert;
+		}
 	}
 
 private:
 	FtCtxData::Ptr data_;
-	struct [[nodiscard]] FuncData {
-		using TypesArrayT = std::array<bool, std::variant_size_v<FtFuncVariant>>;
-
-		explicit FuncData(std::string&& _name) noexcept : name(std::move(_name)) {}
-
-		std::string name;
-
-		TypesArrayT types = {};
-	};
-	h_vector<FuncData, 2> functions_;
 };
 
 }  // namespace reindexer

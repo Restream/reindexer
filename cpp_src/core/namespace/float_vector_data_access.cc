@@ -3,7 +3,6 @@
 #include "core/keyvalue/float_vector.h"
 #include "core/namespace/asyncstorage.h"
 #include "core/namespace/item_storage_writer.h"
-#include "core/namespace/namespaceimpl.h"
 #include "core/payload/payloadiface.h"
 #include "core/rdxcontext.h"
 
@@ -97,7 +96,7 @@ void FloatVectorExtractor::loadItem(const PayloadValue& item) {
 	assertrx_throw(asyncStorage_.IsValid());
 	ConstPayload pl(payloadType_, item);
 
-	const auto key = ItemStorageWriter::EncodeKey(pl, pkFields_, pkSer_);
+	const auto key = ItemStorageWriter::EncodeKey(pl, pkFields_, tm_, pkSer_);
 	if (auto err = asyncStorage_.Read(StorageOpts{}, key, storageItem_); !err.ok()) {
 		throw Error(err.code(), "Error while searching for an item with pk='{}' in the storage: {}", key, err.what());
 	}
@@ -140,19 +139,6 @@ IdType FloatVectorIndexRawDataInserter::operator()(Variant&& key, uint32_t arrId
 	assertrx_dbg(arrIdx < vectors.size());
 	std::memcpy(targetVec, vectors[arrIdx].RawData(), vecSizeBytes_);
 	return rowId;
-}
-
-FloatVectorsIndexesValues FloatVectorsGetter::operator()(const PayloadType& pt, const PayloadValue& pv, const TagsMatcher& tm) const {
-	auto vectorIndexes = ns_.getVectorIndexes(pt);
-	FloatVectorsIndexesValues res;
-	res.reserve(vectorIndexes.size());
-
-	ConstPayload pl{pt, pv};
-	for (auto& data : vectorIndexes) {
-		res.emplace_back(std::move(data), ns_.getFloatVectorArray(rowId_, pl.GetFieldLen(data.ptField), *data.ptr, &pt, &tm, oldPkFields_));
-	}
-
-	return res;
 }
 
 }  // namespace reindexer

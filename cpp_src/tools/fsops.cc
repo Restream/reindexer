@@ -3,6 +3,11 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+
+#include <algorithm>
+#include <limits>
 
 #include "errors.h"
 #include "estl/lock.h"
@@ -125,6 +130,163 @@ int64_t WriteFile(const std::string& path, std::string_view content) noexcept {
 	fflush(f);
 	fclose(f);
 	return static_cast<int64_t>((written > 0) ? content.size() : written);
+}
+
+int CreateExclusive(const std::string& path) noexcept {
+#ifndef _WIN32
+	return ::open(path.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0644);
+#else	// _WIN32
+	return ::_open(path.c_str(), _O_CREAT | _O_EXCL | _O_WRONLY | _O_BINARY | _O_NOINHERIT, _S_IREAD | _S_IWRITE);
+#endif	// _WIN32
+}
+
+int Preallocate(int fd, uint64_t size) noexcept {
+	// The branches below treat a non-empty file differently, so only an empty one is accepted.
+#ifndef _WIN32
+	struct stat st;
+	if (::fstat(fd, &st) < 0) {
+		return -1;
+	}
+#else	// _WIN32
+	struct _stat64 st;
+	if (::_fstat64(fd, &st) < 0) {
+		return -1;
+	}
+#endif	// _WIN32
+	if (st.st_size != 0) {
+		errno = EINVAL;
+		return -1;
+	}
+	if (size == 0) {
+		return 0;
+	}
+#if defined(__linux__)
+	if (size > uint64_t(std::numeric_limits<off_t>::max())) {
+		errno = EFBIG;
+		return -1;
+	}
+	int res = 0;
+	do {
+		res = ::fallocate(fd, 0, 0, off_t(size));
+	} while (res < 0 && errno == EINTR);
+	if (res < 0 && errno == ENOSYS) {
+		errno = EOPNOTSUPP;
+	}
+	return res;
+#elif defined(__APPLE__)
+	if (size > uint64_t(std::numeric_limits<off_t>::max())) {
+		errno = EFBIG;
+		return -1;
+	}
+	fstore_t store = {};
+	store.fst_flags = F_ALLOCATECONTIG | F_ALLOCATEALL;
+	store.fst_posmode = F_PEOFPOSMODE;
+	store.fst_offset = 0;
+	store.fst_length = off_t(size);
+	if (::fcntl(fd, F_PREALLOCATE, &store) < 0) {
+		// A contiguous range is only a preference.
+		store.fst_flags = F_ALLOCATEALL;
+		if (::fcntl(fd, F_PREALLOCATE, &store) < 0) {
+			if (errno == ENOTSUP) {
+				errno = EOPNOTSUPP;
+			}
+			return -1;
+		}
+	}
+	// The space is allocated past the end of the file; the size keeps it after the file is closed.
+	return ::ftruncate(fd, off_t(size));
+#elif defined(_WIN32)
+	if (size > uint64_t(std::numeric_limits<LONGLONG>::max())) {
+		errno = EFBIG;
+		return -1;
+	}
+	const HANDLE handle = reinterpret_cast<HANDLE>(::_get_osfhandle(fd));
+	if (handle == INVALID_HANDLE_VALUE) {
+		errno = EBADF;
+		return -1;
+	}
+	LARGE_INTEGER end;
+	end.QuadPart = LONGLONG(size);
+	LARGE_INTEGER start;
+	start.QuadPart = 0;
+	// The pointer goes back to the start, where the writes begin.
+	if (!SetFilePointerEx(handle, end, nullptr, FILE_BEGIN) || !SetEndOfFile(handle) ||
+		!SetFilePointerEx(handle, start, nullptr, FILE_BEGIN)) {
+		const DWORD err = GetLastError();
+		if (err == ERROR_DISK_FULL || err == ERROR_HANDLE_DISK_FULL) {
+			errno = ENOSPC;
+			return -1;
+		}
+		return failWithWin32Error(err);
+	}
+	return 0;
+#else
+	errno = EOPNOTSUPP;
+	return -1;
+#endif
+}
+
+int WriteAll(int fd, std::string_view data) noexcept {
+	while (!data.empty()) {
+		// macOS refuses to write more than INT_MAX bytes at once, and _write on Windows takes an unsigned int.
+		const size_t chunk = std::min(data.size(), size_t(std::numeric_limits<int>::max()));
+#ifndef _WIN32
+		const ssize_t written = ::write(fd, data.data(), chunk);
+#else	// _WIN32
+		const int written = ::_write(fd, data.data(), unsigned(chunk));
+#endif	// _WIN32
+		if (written < 0) {
+			if (errno == EINTR) {
+				continue;
+			}
+			return -1;
+		}
+		data.remove_prefix(size_t(written));
+	}
+	return 0;
+}
+
+int CloseFile(int fd) noexcept {
+#ifndef _WIN32
+	return ::close(fd);
+#else	// _WIN32
+	return ::_close(fd);
+#endif	// _WIN32
+}
+
+int SyncFile(int fd) noexcept {
+#ifdef __APPLE__
+	// fsync on macOS leaves the data in the cache of the drive. Some filesystems do not support F_FULLFSYNC, then fsync is used.
+	if (::fcntl(fd, F_FULLFSYNC) == 0) {
+		return 0;
+	}
+#endif	// __APPLE__
+#ifndef _WIN32
+	int res = 0;
+	do {
+		res = ::fsync(fd);
+	} while (res < 0 && errno == EINTR);
+	return res;
+#else	// _WIN32
+	return _commit(fd);
+#endif	// _WIN32
+}
+
+int SyncDir([[maybe_unused]] const std::string& path) noexcept {
+#ifndef _WIN32
+	const int fd = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (fd < 0) {
+		return -1;
+	}
+	const int res = SyncFile(fd);
+	const int errnoSv = errno;
+	::close(fd);
+	errno = errnoSv;
+	return res;
+#else	// _WIN32
+	// Windows has no supported way to flush a directory.
+	return 0;
+#endif	// _WIN32
 }
 
 int ReadDir(const std::string& path, std::vector<DirEntry>& content) noexcept {

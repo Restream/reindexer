@@ -11,7 +11,6 @@
 #include "core/payload/payloadiface.h"
 #include "core/query/queryconditions_evaluator.h"
 #include "core/query/queryentry.h"
-#include "core/type_consts.h"
 #include "estl/expected.h"
 #include "estl/h_vector.h"
 
@@ -42,18 +41,18 @@ public:
 
 	[[nodiscard]] bool Empty() const noexcept { return !evaluator_.has_value(); }
 	[[nodiscard]] bool Evaluate(const ConstPayload& pl) const;
-	[[nodiscard]] bool IsAffectedBy(const IndexedTagsPath& path) const noexcept;
+	[[nodiscard]] bool IsAffectedBy(const TagsPathWithSubscripts& path) const noexcept;
 	[[nodiscard]] bool UsesField(std::string_view fieldOrIndexName) const noexcept;
 
 private:
 	template <typename State>
 	static Expected<IndexingCondition> parse(std::string_view sql, State& state) noexcept;
-	void collectReferences(const PayloadType&, const TagsMatcher&);
+	void collectReferences(const ns_indexes::TargetState&);
 
 	QueryEntries entries_;
 	std::optional<QueryConditionsEvaluator> evaluator_;
 	std::vector<std::string> referencedFieldNames_;
-	std::vector<IndexedTagsPath> referencedTagsPaths_;
+	std::vector<TagsPathWithSubscripts> referencedTagsPaths_;
 };
 
 // A snapshot of condition results taken before indexes or payload references are modified.

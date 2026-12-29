@@ -100,7 +100,9 @@ void HybridTest::SetUp() {
 																						.SetNCentroids(kMaxElements / 50)
 																						.SetMetric(reindexer::VectorMetric::L2)),
 								   0}});
+}
 
+void HybridTest::fill() {
 	for (size_t i = 0; i < kMaxElements; ++i) {
 		auto item = newItem(i);
 		rt.Upsert(kNsName, item);
@@ -109,6 +111,7 @@ void HybridTest::SetUp() {
 
 template <HybridTest::IsArray isArray>
 void HybridTest::TestQueries() {
+	fill();
 	static std::array<float, kDimension<isArray>> buf;
 
 	for (const auto& knnField : knnFields_) {
@@ -246,6 +249,7 @@ std::string HybridTest::rndReranker() const {
 
 template <HybridTest::IsArray isArray>
 void HybridTest::TestMerge() {
+	fill();
 	check(makeHybridQuery<isArray>().Merge(makeHybridQuery<isArray>()));
 	check(makeHybridQuery<isArray>().Limit(10).Merge(makeHybridQuery<isArray>()));
 	check(makeHybridQuery<isArray>().Offset(10).Merge(makeHybridQuery<isArray>()));
@@ -328,6 +332,12 @@ TEST_F(HybridTest, MergeScalar) { TestMerge<Scalar>(); }
 TEST_F(HybridTest, StreamingKnnForbidden) {
 	static std::array<float, kDimension<Scalar>> buf;
 	rndFloatVector(buf);
+	auto item = rt.NewItem(kNsName);
+	item[kFieldNameId] = 0;
+	item[kFieldNameFt] = "trampampam streaming";
+	item[kFieldNameIP] = reindexer::ConstFloatVectorView{buf};
+	rt.Upsert(kNsName, item);
+
 	checkFailed(reindexer::Query{kNsName}
 					.Where(kFieldNameFt, CondEq, "trampampam streaming")
 					.WhereKNN(kFieldNameIP, reindexer::ConstFloatVectorView{buf}, reindexer::HnswSearchParams{}.Ef(200)),

@@ -67,6 +67,9 @@ public:
 								   const RdxContext& ctx);
 	Error SetTagsMatcher(std::string_view nsName, TagsMatcher&& tm, const RdxContext& ctx);
 	Error DumpIndex(std::ostream& os, std::string_view nsName, std::string_view index, const RdxContext& ctx);
+	embedding::PutSession BeginPutEmbedder(std::string_view name, uint64_t contentLength, const RdxContext& ctx) noexcept;
+	Error DeleteEmbedder(std::string_view name, const RdxContext& ctx) noexcept;
+	Error GetEmbedders(std::vector<embedding::ModelStatus>& models) noexcept;
 
 	Error ClusterControlRequest(const ClusterControlRequestData& request, ClusterControlResponseData& response);
 	Error SuggestLeader(const cluster::NodeData& suggestion, cluster::NodeData& response);

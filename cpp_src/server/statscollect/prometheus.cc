@@ -24,6 +24,20 @@ void Prometheus::Attach(http::Router& router) {
 						  .Name("reindexer_storage_ok")
 						  .Help("Shows if storage is enabled and writable (value 1 means, that everything is fine)")
 						  .Register(registry_);
+	storageAsyncBatchesBytes_ =
+		&BuildGauge().Name("reindexer_storage_async_batches_bytes").Help("Estimated bytes in pending storage batches").Register(registry_);
+	storageAsyncUpdatesCount_ =
+		&BuildGauge().Name("reindexer_storage_async_updates_count").Help("Pending storage updates").Register(registry_);
+	storageFlushLastSecOps_ =
+		&BuildGauge().Name("reindexer_storage_flush_last_sec_ops").Help("Storage flushes in the last completed second").Register(registry_);
+	storageFlushLastSecAvgLatencyUs_ = &BuildGauge()
+											.Name("reindexer_storage_flush_last_sec_avg_latency_us")
+											.Help("Average storage flush latency in microseconds in the last completed second")
+											.Register(registry_);
+	storageFlushedUpdatesLastSecCount_ = &BuildGauge()
+											  .Name("reindexer_storage_flushed_updates_last_sec_count")
+											  .Help("Storage updates flushed in the last completed second")
+											  .Register(registry_);
 	rxInfo_ = &BuildGauge().Name("reindexer_info").Help("Generic reindexer info").Register(registry_);
 	fillRxInfo();
 

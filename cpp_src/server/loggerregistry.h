@@ -4,7 +4,6 @@
 #include <shared_mutex>
 #include "config.h"
 #include "loggerwrapper.h"
-#include "tools/stringstools.h"
 
 namespace spdlog::sinks {
 

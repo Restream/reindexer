@@ -85,6 +85,7 @@ public:
 		: pt_(std::move(pt)), ctx_(ctx), planningBudget_(std::numeric_limits<int>::max()) {}
 
 	void SortByCost(int expectedIterations);
+	size_t ApproximateHeapSize() const;
 	bool HasIdsets() const;
 	// Check NOT or comparator must not be 1st
 	void CheckFirstQuery();

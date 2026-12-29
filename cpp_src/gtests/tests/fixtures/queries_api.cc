@@ -1228,6 +1228,23 @@ void QueriesApi::CheckStandardQueries(SortOrder sortOrder, const std::string& so
 											.Limit(3),
 										kFieldNameId, CondEq, kFieldNameId));
 
+		ExecuteAndVerify(Query(default_namespace)
+							 .Join(InnerJoin, Query(joinNs))
+							 .OpenBracket()
+							 .On(kFieldNameYear, CondEq, kFieldNameYear)
+							 .On(kFieldNameAge, CondEq, kFieldNameAge)
+							 .CloseBracket()
+							 .Offset(1 + rand() % 10));
+
+		ExecuteAndVerify(Query(default_namespace)
+							 .Join(InnerJoin, Query(joinNs).Where(kFieldNameYear, CondRange, {2000, 2049}))
+							 .OpenBracket()
+							 .On(kFieldNameYear, CondEq, kFieldNameYear)
+							 .On(kFieldNameAge, CondSet, kFieldNameAge)
+							 .CloseBracket()
+							 .Sort(kFieldNameYear, sortOrder)
+							 .Offset(1 + rand() % 10));
+
 		ExecuteAndVerify(TestQuery(default_namespace)
 							 .Distinct(distinct)
 							 .Join(InnerJoin, Query(joinNs).Where(kFieldNameYear, CondGt, 2000 + rand() % 210))

@@ -11,7 +11,6 @@ namespace spdlog {
 namespace details {
 struct null_mutex {
     void lock() const {}
-    void lock_shared() const {}
     void unlock() const {}
 };
 

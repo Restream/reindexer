@@ -213,7 +213,9 @@ protected:
 					reindexer::VariantArray values;
 					ExecuteAndVerify(Impl(queryImpl.SubQueries()[sqe.QueryIndex()]), rx, values);
 					if (sqe.GetSubqueryType() == reindexer::SubQueryFieldEntry::SubQueryType::Left) {
-						expectSubqueryValuesCount(sqe.Condition(), values);
+						if (sqe.Condition() != CondRange) {
+							expectSubqueryValuesCount(sqe.Condition(), values);
+						}
 						std::ignore = queryImpl.ReplaceQueryEntry<reindexer::QueryArithmeticEntry>(i, std::move(values), sqe.Condition(),
 																								   std::string{sqe.FieldName()});
 					} else {
@@ -359,8 +361,8 @@ protected:
 					const auto joinedItemsCount{jItemIt.GetItemsCount()};
 					EXPECT_EQ(joinedItemsCount, 1);
 					auto joinItem = jItemIt.Begin().ToQueryResults(jItemItCtx)[0].GetItem();
-					auto fieldName = sortingEntry.expression.substr(sortingEntry.expression.find_first_of('.'));
-					sortedValue = joinItem[fieldName];
+					const auto& joinedIndex = sortExpr.Get<reindexer::SortExprFuncs::JoinedIndex>(0);
+					sortedValue = joinItem[joinedIndex.column];
 				} else {
 					sortedValue = reindexer::Variant{calculateSortExpression(sortExpr.cbegin(), sortExpr.cend(), itemr, qr)};
 				}
@@ -408,13 +410,13 @@ protected:
 			}
 		}
 
-		// Check non found items, to not match conditions
-
-		// If query has limit and offset, skip verification
-		if (queryImpl.HasOffset() || queryImpl.HasLimit()) {
+		// Without LIMIT or aggregations, only OFFSET can exclude matching rows from the result.
+		const bool hasAggregations = !queryImpl.Aggregations().empty();
+		if (queryImpl.HasLimit() || (queryImpl.HasOffset() && hasAggregations)) {
 			return;
 		}
 
+		size_t matches = qr.Count();
 		for (auto& insertedItem : insertedItems_[queryImpl.NsName()]) {
 			if (pks.find(insertedItem.first) != pks.end()) {
 				continue;
@@ -433,12 +435,21 @@ protected:
 			}
 
 			if (conditionsSatisfied) {
+				if (!hasAggregations) {
+					++matches;
+					continue;
+				}
 				bool hasErr = checkDistincts(insertedItem.second, Impl(query), distincts, reindexer::Invert_True);
 				EXPECT_FALSE(hasErr) << "Item match conditions (found " << qr.Count()
 									 << " items), but not found: " << insertedItem.second.GetJSON() << std::endl
 									 << "query:" << query.GetSQL() << std::endl
 									 << "explain: " << qr.GetExplainResults() << std::endl;
 			}
+		}
+
+		if (!hasAggregations) {
+			const auto expectedCount = matches - std::min<size_t>(matches, queryImpl.Offset());
+			EXPECT_EQ(qr.Count(), expectedCount) << query.GetSQL();
 		}
 
 		auto aggResults = qr.GetAggregationResults();
@@ -832,12 +843,6 @@ private:
 						int64_t nowNsec) {
 		EXPECT_GT(item.NumFields(), 0);
 		const auto type{qentry.Function().Type()};
-		if (type == FunctionFlatArrayLen) {
-			EXPECT_GT(qentry.Fields(), 0);
-			const size_t fieldSize = item.GetFieldSize(qentry.FieldData(0).FieldName());
-			return reindexer::QueryEntries::CheckIfSatisfyCondition(
-				reindexer::VariantArray{reindexer::Variant{static_cast<int64_t>(fieldSize)}}, qentry.Condition(), qentry.Values());
-		}
 		if (type == FunctionNow) {
 			const auto& nowFn = std::get<reindexer::functions::Now>(qentry.FunctionVariant());
 			const reindexer::VariantArray nowValues{
@@ -878,6 +883,11 @@ private:
 												  : evalArithmeticExpr(qentry.RightExpr(), item, indexesFields, nowNsec);
 		if (left.empty() || right.empty()) {
 			return false;
+		}
+		if (qentry.GetLeftKind() == reindexer::QueryArithmeticEntry::LeftKind::Values &&
+			qentry.GetRightKind() == reindexer::QueryArithmeticEntry::RightKind::Field) {
+			return reindexer::QueryEntries::CheckIfSatisfyCondition(left, qentry.Condition(), right,
+																	indexesCollates[qentry.RightField().FieldName()]);
 		}
 		return reindexer::QueryEntries::CheckIfSatisfyCondition(left, qentry.Condition(), right);
 	}
@@ -1296,7 +1306,9 @@ private:
 					return false;
 				}
 				case CondRange:
-					assert(keys.size() > 1);
+					if (keys.size() != 2 || keys[0].IsNullValue() || keys[1].IsNullValue()) {
+						return false;
+					}
 					return (compare<betweenFields>(value, keys[0], opts, fieldType) & reindexer::ComparationResult::Ge) &&
 						   (compare<betweenFields>(value, keys[1], opts, fieldType) & reindexer::ComparationResult::Le);
 				case CondEq:

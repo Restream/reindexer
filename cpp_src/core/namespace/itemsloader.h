@@ -5,6 +5,7 @@
 #include "core/itemimpl.h"
 #include "estl/condition_variable.h"
 #include "estl/mutex.h"
+#include "indexes/indexes_storage.h"
 #include "namespaceimpl.h"
 
 namespace reindexer {
@@ -106,8 +107,8 @@ private:
 	void loadCachedANNIndexesFallback(const std::vector<unsigned>& indexes);
 	void clearIndexCache();
 	template <typename MutexT>
-	static void doInsertField(const NamespaceImpl::IndexesStorage& indexes, unsigned field, IdType id, MatchesCondition matches,
-							  Payload& pl, Payload& plNew, VariantArray& krefs, VariantArray& skrefs, MutexT& mtx,
+	static void doInsertField(const ns_indexes::IndexesStorage& indexes, unsigned field, IdType id, MatchesCondition matches, Payload& pl,
+							  Payload& plNew, VariantArray& krefs, VariantArray& skrefs, MutexT& mtx,
 							  const ann_storage_cache::Reader* annCache);
 
 	friend class IndexInserters;
@@ -129,7 +130,7 @@ private:
 
 class [[nodiscard]] IndexInserters {
 public:
-	IndexInserters(const NamespaceImpl::IndexesStorage& indexes, PayloadType pt, const ann_storage_cache::Reader* annCache);
+	IndexInserters(const ns_indexes::IndexesStorage& indexes, PayloadType pt, const ann_storage_cache::Reader* annCache);
 	~IndexInserters() { Stop(); }
 
 	void Run(unsigned threadsCnt);
@@ -166,7 +167,7 @@ private:
 	condition_variable cvReady_;
 	condition_variable cvDone_;
 	unsigned iteration_{0};
-	const NamespaceImpl::IndexesStorage& indexes_;
+	const ns_indexes::IndexesStorage& indexes_;
 	const PayloadType pt_;
 	SharedData shared_;
 	unsigned readyThreads_ = {0};

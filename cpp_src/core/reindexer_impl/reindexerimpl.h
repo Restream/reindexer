@@ -11,6 +11,7 @@
 #include "core/dbconfig.h"
 #include "core/namespace/bgnamespacedeleter.h"
 #include "core/namespace/namespace.h"
+#include "core/namespace/namespacename.h"
 #include "core/querystat.h"
 #include "core/rdxcontext.h"
 #include "core/reindexerconfig.h"
@@ -36,6 +37,12 @@ struct ClusterControlRequestData;
 struct ClusterControlResponseData;
 class EmbeddersCache;
 struct SQLSuggestions;
+
+namespace embedding {
+class ModelRegistry;
+class PutSession;
+struct ModelStatus;
+}  // namespace embedding
 
 namespace cluster {
 struct NodeData;
@@ -92,7 +99,7 @@ public:
 
 	Error Connect(const std::string& dsn, ConnectOpts opts = ConnectOpts());
 	Error OpenNamespace(std::string_view nsName, const StorageOpts& opts = StorageOpts().Enabled().CreateIfMissing(),
-						const NsReplicationOpts& replOpts = NsReplicationOpts(), const RdxContext& ctx = RdxContext());
+						const NsReplicationOpts& replOpts = NsReplicationOpts(), const RdxContext& ctx = RdxContext()) noexcept;
 	Error AddNamespace(const NamespaceDef& nsDef, std::optional<NsReplicationOpts> replOpts = NsReplicationOpts{},
 					   const RdxContext& ctx = RdxContext()) noexcept;
 	Error CloseNamespace(std::string_view nsName, const RdxContext& ctx);
@@ -154,6 +161,11 @@ public:
 
 	Error SubscribeUpdates(IEventsObserver& observer, EventSubscriberConfig&& cfg);
 	Error UnsubscribeUpdates(IEventsObserver& observer);
+
+	// Embedder models of this database. TODO: the models are node-local, replication and sharding do not copy them.
+	embedding::PutSession BeginPutEmbedder(std::string_view name, uint64_t contentLength, const RdxContext& ctx) noexcept;
+	Error DeleteEmbedder(std::string_view name, const RdxContext& ctx) noexcept;
+	Error GetEmbedders(std::vector<embedding::ModelStatus>& models) noexcept;
 
 private:
 	using FilterNsNamesT = std::optional<h_vector<std::string, 6>>;
@@ -234,6 +246,8 @@ private:
 			return WLockT(mtx_, ctx, false);
 		}
 
+		NsCreationLockerT::Locks StorageDirLock(std::string_view name, const RdxContext& ctx) { return nsCreationLocker_.Lock(name, ctx); }
+
 		NsCreationLockerT::Locks CreationLock(std::string_view name, const RdxContext& ctx) {
 			assertrx_dbg(ctx.GetOriginLSN().isEmpty() || ctx.IsCancelable());
 
@@ -291,6 +305,8 @@ private:
 	Error addNamespace(const NamespaceDef& nsDef, std::optional<NsReplicationOpts> replOpts, bool* wasCreatedOut,
 					   const RdxContext& ctx) noexcept;
 	void getLeaderDsn(DSN& dsn, unsigned short serverId, const cluster::RaftInfo& info);
+	// Warns that a change of an embedder stays on this node when the database has sharding or replication configured.
+	void warnNodeLocalEmbedder(std::string_view operation, std::string_view name) const noexcept;
 	Error insertDontUpdateSystemNS(std::string_view nsName, Item& item, const RdxContext& ctx);
 	FilterNsNamesT detectFilterNsNames(ConstQueryImpl q);
 	StatsLocker::StatsLockT syncSystemNamespaces(std::string_view sysNsName, const FilterNsNamesT&, const RdxContext& ctx);
@@ -305,7 +321,7 @@ private:
 	// execute the actions: they may wait for the initial sync, which needs this lock
 	void completeConfigUpdate(const RdxContext& ctx);
 	void handleConfigAction(const gason::JsonNode& action, const std::vector<std::pair<std::string, Namespace::Ptr>>& namespaces,
-							const RdxContext& ctx);
+							const RdxContext& ctx, const RdxContext& requestCtx);
 	void resetReplicationRole(std::string_view nsName, Namespace& ns, const RdxContext& ctx);
 	void setNsIsPrimary(std::string_view nsName, Namespace& ns, IsPrimary isPrimary, const RdxContext& ctx);
 	void setIsPrimaryFromClusterTargetReplication(std::string_view nsName, IsPrimary isPrimary, const RdxContext& ctx);
@@ -313,7 +329,6 @@ private:
 	template <typename ConfigT>
 	void updateConfFile(const ConfigT& newConf, std::string_view filename);
 	void onProfilingConfigLoad();
-	void onEmbeddersConfigLoad();
 	void createEmbeddings(const Namespace::Ptr& ns, uint32_t batchSize, const RdxContext& ctx);
 	Error initSystemNamespaces();
 	template <const char* type, typename ConfigT>
@@ -334,8 +349,15 @@ private:
 	Namespace::Ptr getNamespaceNoThrow(std::string_view nsName, const RdxContext& ctx);
 	lsn_t setNsVersion(Namespace::Ptr& ns, const std::optional<NsReplicationOpts>& replOpts, const RdxContext& ctx);
 
+	struct [[nodiscard]] OpenNamespaceResult {
+		Error err{};
+		NamespaceName waitForSync{};
+	};
+
 	Error openNamespace(std::string_view nsName, IsDBInitCall isDBInitCall, const StorageOpts& opts,
-						std::optional<NsReplicationOpts> replOpts, const RdxContext& ctx);
+						std::optional<NsReplicationOpts> replOpts, const RdxContext& ctx) noexcept;
+	OpenNamespaceResult tryOpenNamespace(std::string_view name, IsDBInitCall isDBInitCall, const StorageOpts& storageOpts,
+										 const std::optional<NsReplicationOpts>& replOpts, const RdxContext& ctx) noexcept;
 	std::vector<std::pair<std::string, Namespace::Ptr>> getNamespaces(const RdxContext& ctx);
 	std::vector<std::string> getNamespacesNames(const RdxContext& ctx);
 	Error renameNamespace(std::string_view srcNsName, const std::string& dstNsName, bool fromReplication = false, bool skipResync = false,
@@ -346,7 +368,7 @@ private:
 	Error readClusterConfigFile();
 	Error readShardingConfigFile();
 	void saveNewShardingConfigFile(const cluster::ShardingConfig& config) const;
-	void checkDBClusterRole(std::string_view nsName, const RdxContext& ctx) const;
+	void checkDBClusterRole(std::string_view nsName, const RdxContext& ctx, bool requireInitialSync) const;
 	Error checkReplicationToken(std::string_view nsName, const RdxContext& ctx) const noexcept;
 	void setReplicatedNsClusterStatus(Namespace& ns, const RdxContext& ctx);
 	void setClusterOperationStatus(ClusterRoleStatus&& status, const RdxContext& ctx);
@@ -452,6 +474,7 @@ private:
 	std::optional<int> replCfgHandlerID_;
 
 	const std::shared_ptr<EmbeddersCache> embeddersCache_;
+	const std::shared_ptr<embedding::ModelRegistry> modelRegistry_;
 
 	friend class cluster::ReplThread<cluster::ClusterThreadParam>;
 	friend class ClusterProxy;

@@ -33,23 +33,17 @@ template <typename It>
 static void copy(It begin, It end, std::vector<FacetResult>& facets, const FieldsSet& fields, const PayloadType& payloadType) {
 	for (; begin != end; ++begin) {
 		facets.push_back({{}, begin->second});
-		int tagPathIdx = 0;
-		for (size_t i = 0; i < fields.size(); ++i) {
+		facets.back().values.reserve(fields.Size());
+		for (const auto field : fields) {
 			ConstPayload pl(payloadType, begin->first);
 			VariantArray va;
-			if (fields[i] == IndexValueType::SetByJsonPath) {
-				if (fields.isTagsPathIndexed(tagPathIdx)) {
-					const IndexedTagsPath& tagsPath = fields.getIndexedTagsPath(tagPathIdx++);
-					pl.GetByJsonPath(tagsPath, va, KeyValueType::Undefined{});
-				} else {
-					const TagsPath& tagsPath = fields.getTagsPath(tagPathIdx++);
-					pl.GetByJsonPath(tagsPath, va, KeyValueType::Undefined{});
-				}
+			if (const auto* index = field.TryIndex()) {
+				pl.Get(*index, va);
+			} else {
+				pl.GetByJsonPath(field.GetPath(), va, KeyValueType::Undefined{});
 				if (va.IsObjectValue()) {
 					throw Error(errQueryExec, "Cannot aggregate object field");
 				}
-			} else {
-				pl.Get(fields[i], va);
 			}
 			facets.back().values.push_back(va.empty() ? std::string() : va.front().As<std::string>());
 		}
@@ -80,8 +74,6 @@ private:
 	h_vector<CompOpts, 2> compOpts_;
 	PayloadType type_;
 	bool haveCompareByCount = false;
-
-	void insertField(size_t toIdx, const FieldsSet& from, size_t fromIdx, int& tagsPathIdx);
 };
 
 class [[nodiscard]] Aggregator::SinglefieldComparator {
@@ -117,26 +109,26 @@ Aggregator::MultifieldComparator::MultifieldComparator(const h_vector<SortingEnt
 	}
 
 	compOpts_.resize(sortingEntries.size() + 1);
-	int tagsPathIdx = 0;
-	for (size_t i = 0; i < fields.size(); ++i) {
+	for (size_t i = 0; const auto entry : fields) {
 		size_t j = 0;
 		for (; j < sortingEntries.size(); ++j) {
 			if (static_cast<int>(i) == sortingEntries[j].field) {
-				insertField(j, fields, i, tagsPathIdx);
+				compOpts_[j].fields.PushBack(entry);
 				compOpts_[j].direction = sortingEntries[j].desc ? Direction::Desc : Direction::Asc;
 				break;
 			}
 		}
 		if (j == sortingEntries.size()) {
-			insertField(j, fields, i, tagsPathIdx);
+			compOpts_[j].fields.PushBack(entry);
 		}
+		++i;
 	}
-	if (compOpts_.size() > 1 && compOpts_.back().fields.empty()) {
+	if (compOpts_.size() > 1 && compOpts_.back().fields.Empty()) {
 		auto end = compOpts_.end();
 		std::ignore = compOpts_.erase(--end);
 	}
 	for (const auto& opt : compOpts_) {
-		if (opt.fields.empty()) {
+		if (opt.fields.Empty()) {
 			haveCompareByCount = true;
 			break;
 		}
@@ -147,7 +139,7 @@ bool Aggregator::MultifieldComparator::operator()(const PayloadValue& lhs, const
 	assertrx_throw(!lhs.IsFree());
 	assertrx_throw(!rhs.IsFree());
 	for (const auto& opt : compOpts_) {
-		if (opt.fields.empty()) {
+		if (opt.fields.Empty()) {
 			continue;
 		}
 		const auto less = ConstPayload(type_, lhs).Compare<WithString::No, NotComparable::Throw, kDefaultNullsHandling>(rhs, opt.fields);
@@ -163,7 +155,7 @@ bool Aggregator::MultifieldComparator::operator()(const std::pair<PayloadValue, 
 	assertrx_throw(!lhs.first.IsFree());
 	assertrx_throw(!rhs.first.IsFree());
 	for (const auto& opt : compOpts_) {
-		if (opt.fields.empty()) {
+		if (opt.fields.Empty()) {
 			if (lhs.second == rhs.second) {
 				continue;
 			}
@@ -177,13 +169,6 @@ bool Aggregator::MultifieldComparator::operator()(const std::pair<PayloadValue, 
 		return toSigned(less) * int(opt.direction) < 0;
 	}
 	return false;
-}
-
-void Aggregator::MultifieldComparator::insertField(size_t toIdx, const FieldsSet& from, size_t fromIdx, int& tagsPathIdx) {
-	compOpts_[toIdx].fields.push_back(from[fromIdx]);
-	if (from[fromIdx] == IndexValueType::SetByJsonPath) {
-		compOpts_[toIdx].fields.push_back(from.getTagsPath(tagsPathIdx++));
-	}
 }
 
 struct [[nodiscard]] Aggregator::MultifieldOrderedMap : public btree::btree_map<PayloadValue, int, Aggregator::MultifieldComparator> {
@@ -240,9 +225,15 @@ Aggregator::Aggregator(const PayloadType& payloadType, const FieldsSet& fields, 
 	  limit_(limit),
 	  offset_(offset),
 	  compositeIndexFields_(compositeIndexFields) {
+	if (fields_.Size() == 1 && !compositeIndexFields_) {
+		const auto field = fields_[0];
+		if (const auto* index = field.TryIndex()) {
+			singleField_ = &payloadType_.Field(*index);
+		}
+	}
 	switch (aggType_) {
 		case AggFacet:
-			if (fields_.size() == 1) {
+			if (fields_.Size() == 1) {
 				if (sort.empty()) {
 					facets_ = std::make_unique<Facets>(SinglefieldUnorderedMap{});
 				} else {
@@ -364,52 +355,36 @@ AggregationResult Aggregator::MoveResult() && {
 }
 
 void Aggregator::Aggregate(const PayloadValue& data) {
-	if (aggType_ == AggFacet) {
-		const bool done =
-			std::visit(overloaded{[&data](MultifieldUnorderedMap& fm) {
-									  ++fm[data];
-									  return true;
-								  },
-								  [&data](MultifieldOrderedMap& fm) {
-									  ++fm[data];
-									  return true;
-								  },
-								  [](SinglefieldOrderedMap&) { return false; }, [](SinglefieldUnorderedMap&) { return false; }},
-					   *facets_);
-		if (done) {
-			return;
-		}
-	}
-	if (aggType_ == AggDistinct && compositeIndexFields_) {
-		aggregate(Variant(data));
-		return;
-	}
-
-	if (fields_.size() == 1) {
-		if (fields_[0] == IndexValueType::SetByJsonPath) {
-			ConstPayload pl(payloadType_, data);
-			VariantArray va;
-			const TagsPath& tagsPath = fields_.getTagsPath(0);
-			pl.GetByJsonPath(tagsPath, va, KeyValueType::Undefined{});
-			if (va.IsObjectValue()) {
-				throw Error(errQueryExec, "Cannot aggregate object field");
-			}
-			for (const Variant& v : va) {
-				aggregate(v);
-			}
-			return;
-		}
-
-		const auto& fieldType = payloadType_.Field(fields_[0]);
+	if (singleField_) {
+		const auto& fieldType = *singleField_;
 		if (!fieldType.IsArray()) {
 			aggregate(PayloadFieldValue(fieldType, data.Ptr() + fieldType.Offset()).Get());
 		} else {
 			const auto arr = payload_access::readArrayMeta(data.Ptr(), fieldType.Offset());
+			const auto elemSize = fieldType.ElemSizeof();
 			uint8_t* ptr = data.Ptr() + arr.offset;
-			for (int i = 0; i < arr.len; i++, ptr += fieldType.ElemSizeof()) {
+			for (int i = 0; i < arr.len; i++, ptr += elemSize) {
 				aggregate(PayloadFieldValue(fieldType, ptr).Get());
 			}
 		}
+	} else if (compositeIndexFields_) {
+		assertrx_dbg(aggType_ == AggDistinct);
+		aggregate(Variant(data));
+	} else if (fields_.Size() == 1) {
+		assertrx_dbg(fields_.Paths().size() == 1);
+		ConstPayload pl(payloadType_, data);
+		VariantArray va;
+		pl.GetByJsonPath(fields_.Paths().front(), va, KeyValueType::Undefined{});
+		if (va.IsObjectValue()) {
+			throw Error(errQueryExec, "Cannot aggregate object field");
+		}
+		for (const Variant& v : va) {
+			aggregate(v);
+		}
+	} else if (aggType_ == AggFacet) {
+		std::visit(overloaded{[&data](concepts::OneOf<MultifieldUnorderedMap, MultifieldOrderedMap> auto& fm) { ++fm[data]; },
+							  [](concepts::OneOf<SinglefieldOrderedMap, SinglefieldUnorderedMap> auto&) { throw_as_assert; }},
+				   *facets_);
 	} else {
 		assertrx_throw(aggType_ == AggDistinct);
 		size_t maxIndex = 0;
@@ -417,7 +392,7 @@ void Aggregator::Aggregate(const PayloadValue& data) {
 		auto& distincts = *distincts_;	// NOLINT(bugprone-unchecked-optional-access)
 		for (unsigned int i = 0; i < maxIndex; i++) {
 			DistinctHelpers::FieldsValue values;
-			if (!DistinctHelpers::GetMultiFieldValue(distinctDataVector_, i, fields_.size(), values)) {
+			if (!DistinctHelpers::GetMultiFieldValue(distinctDataVector_, i, fields_.Size(), values)) {
 				distincts.insert(std::move(values));
 			}
 		}

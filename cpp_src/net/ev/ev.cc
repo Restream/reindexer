@@ -8,10 +8,14 @@
 #include "tools/assertrx.h"
 #include "tools/oscompat.h"
 
+#ifdef _WIN32
+#include <csignal>
+#endif
 #ifdef HAVE_EVENT_FD
 #include <sys/eventfd.h>
 #endif
 #ifdef HAVE_SELECT_LOOP
+// NOLINTNEXTLINE(misc-include-cleaner)
 #include <sys/select.h>
 #endif
 #ifdef HAVE_POLL_LOOP
@@ -668,7 +672,7 @@ void dynamic_loop::set(sig* watcher) {
 	}
 	watcher->old_action_ = old_action;
 #else
-	watcher->old_handler_ = signal(watcher->signum_, net_ev_sighandler);
+	watcher->old_handler_ = std::signal(watcher->signum_, net_ev_sighandler);
 #endif
 }
 
@@ -686,7 +690,7 @@ void dynamic_loop::stop(sig* watcher) noexcept {
 		return;
 	}
 #else
-	signal(watcher->signum_, watcher->old_handler_);
+	std::signal(watcher->signum_, watcher->old_handler_);
 #endif
 }
 

@@ -31,6 +31,7 @@
 #endif
 
 #include <climits>
+// NOLINTNEXTLINE(misc-include-cleaner)
 #include <cmath>
 #include <locale>
 

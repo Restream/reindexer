@@ -22,7 +22,6 @@ class LocatorServiceAdapter;
 class TransactionImpl;
 class PayloadType;
 class TagsMatcher;
-class FieldsSet;
 class LocalTransaction;
 class ReindexerImpl;
 class QueryResults;

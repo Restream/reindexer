@@ -1,11 +1,21 @@
 #include "rolesynchronizer.h"
+#include <algorithm>
+#include "client/cororeindexer.h"
+#include "client/reindexerconfig.h"
+#include "cluster/config.h"
+#include "clustertargetvalidator.h"
+#include "core/dbconfig.h"
 #include "core/namespace/namespacestat.h"
+#include "core/rdxcontext.h"
 #include "estl/looptask.h"
+#include "estl/looptaskexecutor.h"
+#include "net/ev/ev.h"
+#include "rolesyncstatus.h"
 #include "tools/logger.h"
-#include "tools/scope_guard.h"
 
 namespace reindexer {
 namespace cluster {
+
 namespace {
 
 constexpr auto kRolesSyncTimeout = std::chrono::seconds{10};
@@ -21,6 +31,36 @@ client::ReindexerConfig makeCoroReindexerConfig(const AsyncReplConfigData& oldCo
 								   .SyncRxCoroCount = 10,
 								   .ReplToken = oldConfig.selfReplToken};
 }
+
+const DSN& getTargetDsn(net::ev::dynamic_loop& loop, const AsyncReplNodeConfig& target, const client::ReindexerConfig& config,
+						int clusterId, const RdxDeadlineContext& deadline) {
+	const auto& dsns{target.GetDSNs()};
+	if (!target.IsClusterTarget()) {
+		return dsns.front();
+	}
+	const auto leaderIndex{ValidateClusterTarget(loop, config, clusterId, dsns, &deadline)};
+	if (!leaderIndex) {
+		throw leaderIndex.error();
+	}
+	return dsns[*leaderIndex];
+}
+
+Error resetNamespaceRole(client::CoroReindexer& client, std::string_view ns, bool isClusterTarget, int sourceServerId) noexcept {
+	Error status;
+	try {
+		if (isClusterTarget) {
+			status = client.WithLSN(lsn_t(0, sourceServerId)).SetClusterOperationStatus(ns, ClusterOperationStatus{{}, true});
+		} else {
+			status = client.WithEmitterServerId(sourceServerId)
+						 .SetClusterOperationStatus(ns, ClusterOperationStatus{{sourceServerId, ClusterOperationStatus::Role::None}});
+		}
+	} catch (Error& err) {
+		status = std::move(err);
+	} catch (...) {
+		status = Error(errSystem, "Unknown error while resetting replication role");
+	}
+	return status;
+}
 }  // namespace
 
 std::vector<RolesSynchronizer::ResetRoleTask> RolesSynchronizer::makeResetJobs(const AsyncReplConfigData& oldConfig,
@@ -31,82 +71,86 @@ std::vector<RolesSynchronizer::ResetRoleTask> RolesSynchronizer::makeResetJobs(c
 	std::vector<ResetRoleTask> tasks;
 	tasks.reserve(oldConfig.nodes.size());
 	for (const auto& follower : oldConfig.nodes) {
-		for (const auto& followerDsn : follower.GetDSNs()) {
-			const auto& oldNamespaces{follower.Namespaces()->data};
-			const auto& replicatedNamespaces{oldNamespaces.empty() ? localNamespaces : oldNamespaces};
-			auto newFollowerConfig{newConfig.nodes.end()};
-			if (newConfig.role == AsyncReplConfigData::Role::Leader) {
-				newFollowerConfig = std::find_if(newConfig.nodes.begin(), newConfig.nodes.end(), [&followerDsn](const auto& follower) {
-					const auto& dsns{follower.GetDSNs()};
-					return std::find(dsns.begin(), dsns.end(), followerDsn) != dsns.end();
-				});
+		// 1. Select nodes with actual adresses
+		std::vector<const AsyncReplNodeConfig*> targetNodes;
+		const auto& oldDsns{follower.GetDSNs()};
+		for (const auto& newNode : newConfig.nodes) {
+			if (newNode.IsClusterTarget() != follower.IsClusterTarget()) {
+				continue;
 			}
-			std::vector<NamespaceName> namespacesToReset;
-			if (newFollowerConfig == newConfig.nodes.end()) {
-				// The follower was removed, or this node is no longer a leader.
-				// Reset roles for all namespaces previously replicated to this follower.
-				namespacesToReset.assign(replicatedNamespaces.begin(), replicatedNamespaces.end());
-			} else {
-				const auto& newNamespaces{newFollowerConfig->Namespaces()->data};
-				// An empty list means [*].
-				// All namespaces are still replicated, so no reset is needed.
-				if (newNamespaces.empty()) {
-					continue;
-				}
-				// Reset only old namespaces not present in the new configuration.
-				for (const auto& ns : replicatedNamespaces) {
-					if (newNamespaces.count(ns)) {
-						continue;
-					}
-					namespacesToReset.emplace_back(ns);
-				}
+			if (std::ranges::find_first_of(oldDsns, newNode.GetDSNs(), RelaxCompare) != oldDsns.end()) {
+				targetNodes.emplace_back(&newNode);
 			}
-			if (!namespacesToReset.empty()) {
-				tasks.emplace_back(std::move(namespacesToReset), followerDsn, baseConfig.serverID, baseConfig.clusterID, clientConfig);
+		}
+		// 2. Create jobs only for namespaces that are absent in new config
+		const auto& oldNamespaces{follower.Namespaces()->data};
+		const auto& replicatedNamespaces{oldNamespaces.empty() ? localNamespaces : oldNamespaces};
+		std::vector<NamespaceName> namespacesToReset;
+		for (const auto& ns : replicatedNamespaces) {
+			if (std::none_of(targetNodes.begin(), targetNodes.end(),
+							 [&](const auto* target) { return target->Namespaces()->IsInList(ns); })) {
+				namespacesToReset.emplace_back(ns);
 			}
+		}
+		if (!namespacesToReset.empty()) {
+			tasks.emplace_back(std::move(namespacesToReset), follower, baseConfig.serverID, baseConfig.clusterID, clientConfig);
 		}
 	}
 	return tasks;
 }
 
-void RolesSynchronizer::synchronizeNode(const DSN& followerDsn, const ReplicationConfigData& baseConfig,
+void RolesSynchronizer::synchronizeNode(const AsyncReplNodeConfig& target, const ReplicationConfigData& baseConfig,
 										const client::ReindexerConfig& clientConfig, const RdxDeadlineContext& deadline,
-										const NsNamesHashSetT& excludedNamespaces, RolesSyncNodeStatus& status) noexcept {
+										const NsNamesHashSetT& localNamespaces, RolesSyncNodeStatus& status) noexcept {
 	try {
+		const bool isClusterTarget{target.IsClusterTarget()};
+		status.dsn = getTargetDsn(loop_, target, clientConfig, baseConfig.clusterID, deadline);
+
+		const auto opts{
+			client::ConnectOpts{}.WithExpectedClusterID(baseConfig.clusterID).WithReplicationSender({.clusterTarget = isClusterTarget})};
+
 		client::CoroReindexer connection{clientConfig};
-		auto stopGuard{MakeScopeGuard([&connection]() noexcept { connection.Stop(); })};
-		if (auto err{connection.Connect(followerDsn, loop_, client::ConnectOpts{}.WithExpectedClusterID(baseConfig.clusterID))};
-			!err.ok()) {
+		auto client{connection.WithContext(&deadline)};
+		if (auto err{client.Connect(status.dsn, loop_, opts)}; !err.ok()) {
 			status.lastError = std::move(err);
 			return;
 		}
-		auto client{connection.WithContext(&deadline)};
+
 		std::vector<NamespaceDef> followerNamespaces;
 		if (auto err{client.EnumNamespaces(followerNamespaces, EnumNamespacesOpts{}.OnlyNames().HideSystem().HideTemporary())}; !err.ok()) {
 			status.lastError = std::move(err);
 			return;
 		}
-		const ClusterOperationStatus resetStatus{{baseConfig.serverID, ClusterOperationStatus::Role::None}};
-		for (const auto& followerNamespace : followerNamespaces) {
-			if (excludedNamespaces.count(followerNamespace.name)) {
+
+		const auto& targetNamespaces{target.Namespaces()->data};
+		const auto& replicatedNamespaces{targetNamespaces.empty() ? localNamespaces : targetNamespaces};
+		for (const auto& ns : followerNamespaces) {
+			if (replicatedNamespaces.count(ns.name) || (isClusterTarget && !localNamespaces.count(ns.name))) {
 				continue;
 			}
+
 			if (deadline.GetCancelType() != CancelType::None) {
 				status.lastError = Error{errTimeout, "Replication role synchronization timed out"};
 				return;
 			}
+
 			ReplicationStateV2 state;
-			if (auto err{client.GetReplState(followerNamespace.name, state)}; !err.ok()) {
+			if (auto err{client.GetReplState(ns.name, state)}; !err.ok()) {
 				status.lastError = std::move(err);
 				continue;
 			}
-			if (state.clusterStatus.role != ClusterOperationStatus::Role::SimpleReplica ||
-				state.clusterStatus.leaderId != baseConfig.serverID) {
+
+			const auto& role{state.clusterStatus};
+			const bool needsReset{isClusterTarget
+									  ? role.sourceServerId == baseConfig.serverID && !role.isPrimary &&
+											role.role == ClusterOperationStatus::Role::None
+									  : role.role == ClusterOperationStatus::Role::SimpleReplica && role.leaderId == baseConfig.serverID};
+			if (!needsReset) {
 				continue;
 			}
+
 			++status.namespacesAttempted;
-			if (auto err{client.WithEmitterServerId(baseConfig.serverID).SetClusterOperationStatus(followerNamespace.name, resetStatus)};
-				!err.ok()) {
+			if (auto err{resetNamespaceRole(client, ns.name, isClusterTarget, baseConfig.serverID)}; !err.ok()) {
 				status.lastError = std::move(err);
 				continue;
 			}
@@ -123,13 +167,9 @@ RolesSyncResult RolesSynchronizer::SynchronizeRoles(const ReplicationConfigData&
 	Error error{errSystem, "Unable to start replication role synchronization"};
 	size_t node{0};
 	try {
-		std::vector<const AsyncReplNodeConfig*> followerConfigs;
 		result.nodes.reserve(config.nodes.size());
 		for (const auto& node : config.nodes) {
-			for (const auto& dsn : node.GetDSNs()) {
-				result.nodes.emplace_back(RolesSyncNodeStatus{.dsn = dsn, .lastError = {}});
-				followerConfigs.emplace_back(&node);
-			}
+			result.nodes.emplace_back(RolesSyncNodeStatus{.dsn = node.GetDSNs().front(), .lastError = {}});
 		}
 		if (result.nodes.empty()) {
 			return result;
@@ -144,11 +184,7 @@ RolesSyncResult RolesSynchronizer::SynchronizeRoles(const ReplicationConfigData&
 					for (; node < result.nodes.size(); ++node) {
 						// NOLINTNEXTLINE(rx-perf-lambda-to-std-function-allocation)
 						loop_.spawn([&, i = node]() noexcept {
-							const auto& followerConfig{*followerConfigs[i]};
-							const auto& configuredNamespaces{followerConfig.Namespaces()->data};
-							// An empty configured list means [*]: all local namespaces on the leader.
-							synchronizeNode(result.nodes[i].dsn, baseConfig, clientConfig, deadline,
-											configuredNamespaces.empty() ? localNamespaces : configuredNamespaces, result.nodes[i]);
+							synchronizeNode(config.nodes[i], baseConfig, clientConfig, deadline, localNamespaces, result.nodes[i]);
 						});
 					}
 					error = errOK;
@@ -188,39 +224,42 @@ void RolesSynchronizer::ResetRemovedRoles(const ReplicationConfigData& baseConfi
 					// NOLINTNEXTLINE(rx-perf-lambda-to-std-function-allocation)
 					loop_.spawn([this, &job, &deadline]() noexcept {
 						try {
+							const bool isClusterTarget{job.target.IsClusterTarget()};
+							const auto& dsn{getTargetDsn(loop_, job.target, job.clientConfig, job.clusterId, deadline)};
+							const auto opts{client::ConnectOpts{}
+												.WithExpectedClusterID(job.clusterId)
+												.WithReplicationSender({.clusterTarget = isClusterTarget})};
 							client::CoroReindexer connection{job.clientConfig};
-							auto stopGuard{MakeScopeGuard([&connection]() noexcept { connection.Stop(); })};
-							auto err{connection.Connect(job.dsn, loop_, client::ConnectOpts{}.WithExpectedClusterID(job.clusterId))};
-							if (!err.ok()) {
-								logFmt(LogError, "Unable to connect to '{}' to reset replication roles: {}", job.dsn, err.what());
+							auto client{connection.WithContext(&deadline)};
+							if (auto err{client.Connect(dsn, loop_, opts)}; !err.ok()) {
+								logFmt(LogWarning, "Unable to reset replication roles on '{}': {}", dsn, err.what());
 								return;
 							}
-							const ClusterOperationStatus resetStatus{{job.serverId, ClusterOperationStatus::Role::None}};
-							client::CoroReindexer client{connection.WithContext(&deadline)};
 							for (const auto& ns : job.namespaces) {
 								if (deadline.GetCancelType() != CancelType::None) {
-									logFmt(LogError, "Unable to reset removed async replication roles on '{}': deadline exceeded", job.dsn);
+									logFmt(LogWarning, "Replication role reset on '{}' timed out", dsn);
 									break;
 								}
-								if (err = client.WithEmitterServerId(job.serverId).SetClusterOperationStatus(ns, resetStatus); !err.ok()) {
-									logFmt(LogError, "Unable to reset removed async replication role for '{}' on '{}': {}", ns.ToLower(),
-										   job.dsn, err.what());
+								if (auto err{resetNamespaceRole(client, ns, isClusterTarget, job.sourceServerId)}; !err.ok()) {
+									logFmt(LogWarning, "Unable to reset replication role for '{}' on '{}': {}", ns.ToLower(), dsn,
+										   err.what());
 								}
 							}
 						} catch (const std::exception& ex) {
-							logFmt(LogError, "Unable to reset removed async replication roles on '{}': {}", job.dsn, ex.what());
+							logFmt(LogWarning, "Unable to reset replication roles for target '{}': {}", job.target.GetDSNs().front(),
+								   ex.what());
 						}
 					});
 					scheduled = true;
 				}
 			} catch (const std::exception& ex) {
-				logFmt(LogError, "Unable to schedule async replication role resets: {}", ex.what());
+				logFmt(LogWarning, "Unable to schedule async replication role resets: {}", ex.what());
 			}
 			return scheduled;
 		}};
 		tasksExecutor_.addTask(std::move(loopTask));
 	} catch (const std::exception& err) {
-		logFmt(LogError, "Unable to reset removed async replication roles: {}", err.what());
+		logFmt(LogWarning, "Unable to reset removed async replication roles: {}", err.what());
 	}
 }
 }  // namespace cluster

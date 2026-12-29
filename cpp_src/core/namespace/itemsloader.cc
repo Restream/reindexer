@@ -363,15 +363,15 @@ void ItemsLoader::clearIndexCache() {
 }
 
 template <typename MutexT>
-void ItemsLoader::doInsertField(const NamespaceImpl::IndexesStorage& indexes, unsigned field, IdType id, MatchesCondition matches,
-								Payload& pl, Payload& plNew, VariantArray& krefs, VariantArray& skrefs, MutexT& mtx,
+void ItemsLoader::doInsertField(const ns_indexes::IndexesStorage& indexes, unsigned field, IdType id, MatchesCondition matches, Payload& pl,
+								Payload& plNew, VariantArray& krefs, VariantArray& skrefs, MutexT& mtx,
 								const ann_storage_cache::Reader* annCache) {
 	Index& index = *indexes[field];
 	const IsSparse isIndexSparse = index.Opts().IsSparse();
 	if (isIndexSparse) {
-		assertrx(index.Fields().getTagsPathsLength() > 0);
+		assertrx(!index.Fields().Paths().empty());
 		try {
-			plNew.GetByJsonPath(index.Fields().getTagsPath(0), skrefs, index.KeyType());
+			plNew.GetByJsonPath(index.Fields().Paths().front(), skrefs, index.KeyType());
 		} catch (const Error&) {
 			skrefs.resize(0);
 		}
@@ -380,37 +380,33 @@ void ItemsLoader::doInsertField(const NamespaceImpl::IndexesStorage& indexes, un
 	}
 
 	if (index.Opts().GetCollateMode() == CollateUTF8) {
-		for (auto& key : skrefs) {
-			key.EnsureUTF8();
-		}
+		skrefs.EnsureUTF8();
 	}
 
-	if (!annCache || !annCache->HasCacheFor(field)) {
+	const bool cached = annCache && annCache->HasCacheFor(field);
+	if (!cached) {
 		// Put value to index
 		bool needClearCache{false};
 		index.Upsert(krefs, skrefs, id, matches, needClearCache);
-	} else {
-		// Just make vector view's copy
-		krefs = std::move(skrefs);
 	}
 
 	if (!isIndexSparse) {
-		// Put value to payload
+		const auto& keys = cached ? skrefs : krefs;
 		// Array values may reallocate payload, so must be synchronized via mutex
 		if (pl.Type().Field(field).IsArray()) {
 			lock_guard lck(mtx);
-			pl.Set(field, krefs);
+			pl.Set(field, keys);
 		} else {
-			if (krefs.size() != 1) {
+			if (keys.size() != 1) {
 				throw Error(errLogic, "Array value for scalar field");
 			}
 			shared_lock lck(mtx);
-			pl.SetSingleElement(field, krefs[0]);
+			pl.SetSingleElement(field, keys[0]);
 		}
 	}
 }
 
-IndexInserters::IndexInserters(const NamespaceImpl::IndexesStorage& indexes, PayloadType pt, const ann_storage_cache::Reader* annCache)
+IndexInserters::IndexInserters(const ns_indexes::IndexesStorage& indexes, PayloadType pt, const ann_storage_cache::Reader* annCache)
 	: indexes_{indexes}, pt_{std::move(pt)}, annCache_{annCache} {
 	for (int i = 1; i < indexes_.firstCompositePos(); ++i) {
 		if (indexes_[i]->Opts().IsArray()) {

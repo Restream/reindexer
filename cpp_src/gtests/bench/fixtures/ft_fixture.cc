@@ -1059,7 +1059,11 @@ std::vector<std::string> FullText::GetRandomCountries(size_t cnt) {
 
 template <reindexer::FTConfig::Optimization opt>
 void FullText::InitForAlternatingUpdatesAndSelects(State& state) {
+#ifdef REINDEX_WITH_TSAN
+	constexpr int kNsSize = 10'000;
+#else
 	constexpr int kNsSize = 100'000;
+#endif
 	static reindexer::FTConfig ftCfg(1);
 	ftCfg.optimization = opt;
 	const auto ftIndexOpts = IndexOpts().SetConfig(IndexFastFT, ftCfg.GetJSON({}));

@@ -24,6 +24,7 @@ public:
 	void FetchPreSelectResults(SelectIteratorContainer&) {}
 	void SetPreSelectValuesAfterSorting(std::span<const PayloadValue>) {}
 	bool ExecutePreSelect(int) { return true; }
+	bool ShouldCollectJoinedItems() const noexcept { return true; }
 	void BuildSelectIteratorsOfIndexedFields(int&, IsRanked, SelectIteratorContainer&, const RdxContext&, const FtFunction::Ptr&) {}
 
 protected:
@@ -49,6 +50,8 @@ public:
 	using Base::BuildSelectIteratorsOfIndexedFields;
 	using Base::ExecutePreSelect;
 
+	static constexpr bool ShouldCollectJoinedItems() noexcept { return false; }
+
 	RX_ALWAYS_INLINE void InitializeSortOrders() {
 		// All further queries to this Join MUST have the same enableSortOrders flag.
 		selectCtx_.preSelect.Result().enableSortOrders = selectCtx_.sortingContext.enableSortOrders;
@@ -61,10 +64,9 @@ public:
 		if (auto sortFieldEntry = selectCtx_.sortingContext.sortFieldEntryIfOrdered(); sortFieldEntry) {
 			preSelect.sortOrder = PreSelect::SortOrderContext{.index = sortFieldEntry->index, .sortingEntry = sortFieldEntry->data};
 		}
-		preSelect.properties.emplace(
+		auto& preselectProps = preSelect.properties.emplace(
 			std::min(static_cast<int64_t>(iterators.GetPlanningBudget()), static_cast<int64_t>(data.maxScanIterations)),
 			data.maxIterationsIdSetPreSelect);
-		auto& preselectProps = preSelect.properties.value();
 		assertrx_throw(preselectProps.maxIterationsIdSetPreSelect > PreSelect::MaxIterationsForValuesOptimization);
 		if (preSelect.storedValuesOptStatus == PreSelect::ValuesOptimizationStatus::Enabled &&
 			preselectProps.qresMaxIterations <= PreSelect::MaxIterationsForValuesOptimization) {
@@ -73,11 +75,8 @@ public:
 			preselectProps.isLimitExceeded = (preselectProps.qresMaxIterations >= preselectProps.maxIterationsIdSetPreSelect);
 			preselectProps.isUnorderedIndexSort =
 				!preselectProps.isLimitExceeded && (selectCtx_.sortingContext.entries.size() && !selectCtx_.sortingContext.sortIndex());
-			preselectProps.btreeIndexOptimizationEnabled = preSelect.btreeIndexOptimizationEnabled;
-			// Return pre-result as QueryIterators if:
-			if (preselectProps.isLimitExceeded ||		// 1. We have > QueryIterator which expects more than configured max iterations.
-				preselectProps.isUnorderedIndexSort ||	// 2. We have sorted query, by unordered index
-				preselectProps.btreeIndexOptimizationEnabled) {	 // 3. We have btree-index that is not committed yet
+			// Keep the iterators when the result is too large or the index cannot provide the requested order.
+			if (preselectProps.isLimitExceeded || preselectProps.isUnorderedIndexSort || preSelect.btreeIndexOptimizationEnabled) {
 				preSelect.payload.template emplace<SelectIteratorContainer>();
 				std::get<SelectIteratorContainer>(preSelect.payload).Append(iterators.cbegin(), iterators.cend());
 				if (logLevel >= LogInfo) [[unlikely]] {
@@ -97,16 +96,14 @@ public:
 	}
 
 	RX_ALWAYS_INLINE void SetPreSelectValuesAfterSorting(std::span<const PayloadValue> items) {
-		std::visit(overloaded{[&](PreSelect::Values& values) {
-								  for (const auto& it : values) {
-									  ItemRef& iref = it.GetItemRef();
-									  if (!iref.ValueInitialized()) {
-										  iref.SetValue(items[iref.Id().ToNumber()]);
-									  }
-								  }
-							  },
-							  []<concepts::OneOf<IdSetPlain, SelectIteratorContainer> T>(const T&) {}},
-				   selectCtx_.preSelect.Result().payload);
+		if (auto* values = std::get_if<PreSelect::Values>(&selectCtx_.preSelect.Result().payload)) {
+			for (const auto& it : *values) {
+				ItemRef& iref = it.GetItemRef();
+				if (!iref.ValueInitialized()) {
+					iref.SetValue(items[iref.Id().ToNumber()]);
+				}
+			}
+		}
 	}
 };
 
@@ -120,6 +117,8 @@ public:
 	using Base::DisableBtreeIndexOptimization;
 	using Base::SetPreSelectValuesAfterSorting;
 	using Base::BuildSelectIteratorsOfIndexedFields;
+
+	RX_ALWAYS_INLINE bool ShouldCollectJoinedItems() const noexcept { return selectCtx_.preSelect.Mode() == PreSelectMode::Execute; }
 
 	RX_ALWAYS_INLINE void InitializeSortOrders() {
 		// If sort orders are disabled in the current join query,
@@ -172,6 +171,7 @@ public:
 	using Base::FetchPreSelectResults;
 	using Base::SetPreSelectValuesAfterSorting;
 	using Base::ExecutePreSelect;
+	using Base::ShouldCollectJoinedItems;
 
 	RX_ALWAYS_INLINE void BuildSelectIteratorsOfIndexedFields(int& maxIterations, IsRanked isRanked, SelectIteratorContainer& iterators,
 															  const RdxContext& rdxCtx, const FtFunction::Ptr& ftFunc) {

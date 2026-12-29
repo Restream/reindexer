@@ -8,72 +8,104 @@ namespace reindexer {
 
 TagsPath TagsMatcherImpl::path2tag(std::string_view jsonPath, CanAddField canAdd, WasUpdated& wasUpdated) {
 	TagsPath fieldTags;
-	for (size_t nextPos = 0, lastPos = 0; nextPos != jsonPath.length(); lastPos = nextPos + 1) {
+	if (jsonPath.empty()) {
+		return fieldTags;
+	}
+	// Empty segments denote empty JSON keys, including leading and trailing segments.
+	for (size_t nextPos = 0, lastPos = 0;; lastPos = nextPos + 1) {
 		nextPos = jsonPath.find('.', lastPos);
 		if (nextPos == std::string_view::npos) {
 			nextPos = jsonPath.length();
 		}
-		if (nextPos != lastPos) {
-			const std::string_view field = jsonPath.substr(lastPos, nextPos - lastPos);
-			const TagName fieldTag = name2tag(field, canAdd, wasUpdated);
-			if (fieldTag.IsEmpty()) {
-				fieldTags.clear();
-				return fieldTags;
-			}
-			fieldTags.emplace_back(fieldTag);
+		const std::string_view field = jsonPath.substr(lastPos, nextPos - lastPos);
+		const TagName fieldTag = name2tag(field, canAdd, wasUpdated);
+		if (fieldTag.IsEmpty()) {
+			fieldTags.clear();
+			return fieldTags;
+		}
+		fieldTags.emplace_back(fieldTag);
+		if (nextPos == jsonPath.length()) {
+			break;
 		}
 	}
 	return fieldTags;
 }
 
-IndexedTagsPath TagsMatcherImpl::path2indexedtag(std::string_view jsonPath, CanAddField canAdd, WasUpdated& wasUpdated) {
+TagsPathWithSubscripts TagsMatcherImpl::path2indexedtag(std::string_view jsonPath, CanAddField canAdd, WasUpdated& wasUpdated) {
 	using namespace std::string_view_literals;
-	IndexedTagsPath fieldTags;
-	for (size_t nextPos = 0, lastPos = 0; nextPos != jsonPath.length(); lastPos = nextPos + 1) {
+	TagsPathWithSubscripts fieldTags;
+	if (jsonPath.empty()) {
+		return fieldTags;
+	}
+	for (size_t nextPos = 0, lastPos = 0;; lastPos = nextPos + 1) {
 		nextPos = jsonPath.find('.', lastPos);
 		if (nextPos == std::string_view::npos) {
 			nextPos = jsonPath.length();
 		}
-		if (nextPos != lastPos) {
-			std::string_view indexedField = jsonPath.substr(lastPos, nextPos - lastPos);
-			std::string_view fieldName = indexedField;
-			auto openBracketPos = indexedField.find('[');
-			if (openBracketPos != std::string_view::npos) {
-				fieldName = indexedField.substr(0, openBracketPos);
+		std::string_view indexedField = jsonPath.substr(lastPos, nextPos - lastPos);
+		std::string_view fieldName = indexedField;
+		auto openBracketPos = indexedField.find('[');
+		if (openBracketPos != std::string_view::npos) {
+			fieldName = indexedField.substr(0, openBracketPos);
+		}
+		const TagName tagName = name2tag(fieldName, canAdd, wasUpdated);
+		if (tagName.IsEmpty()) {
+			fieldTags.clear();
+			return fieldTags;
+		}
+		fieldTags.emplace_back(tagName);
+		while (openBracketPos != std::string_view::npos) {
+			const size_t closeBracketPos = indexedField.find(']', openBracketPos);
+			if (closeBracketPos == std::string_view::npos) {
+				throw Error(errParams, "No closing bracket for index in jsonpath");
 			}
-			const TagName tagName = name2tag(fieldName, canAdd, wasUpdated);
-			if (tagName.IsEmpty()) {
-				fieldTags.clear();
-				return fieldTags;
+			const std::string_view content = indexedField.substr(openBracketPos + 1, closeBracketPos - openBracketPos - 1);
+			if (content.empty()) {
+				throw Error(errParams, "Index value in brackets cannot be empty");
 			}
-			fieldTags.emplace_back(tagName);
-			while (openBracketPos != std::string_view::npos) {
-				const size_t closeBracketPos = indexedField.find(']', openBracketPos);
-				if (closeBracketPos == std::string_view::npos) {
-					throw Error(errParams, "No closing bracket for index in jsonpath");
+			if (content == "*"sv) {
+				fieldTags.emplace_back(TagIndex::All());
+			} else {
+				auto index = try_stoi(content);
+				if (!index) {
+					throw Error(errParams, "Can't convert '{}' to number", content);
 				}
-				const std::string_view content = indexedField.substr(openBracketPos + 1, closeBracketPos - openBracketPos - 1);
-				if (content.empty()) {
-					throw Error(errParams, "Index value in brackets cannot be empty");
+				if (index < 0) {
+					throw Error(errLogic, "Array index value cannot be negative");
 				}
-				if (content == "*"sv) {
-					fieldTags.emplace_back(TagIndex::All());
-				} else {
-					auto index = try_stoi(content);
-					if (!index) {
-						throw Error(errParams, "Can't convert '{}' to number", content);
-					}
-					if (index < 0) {
-						throw Error(errLogic, "Array index value cannot be negative");
-					}
-					fieldTags.emplace_back(TagIndex{*index});
-				}
-				indexedField = indexedField.substr(closeBracketPos);
-				openBracketPos = indexedField.find('[');
+				fieldTags.emplace_back(TagIndex{*index});
 			}
+			indexedField = indexedField.substr(closeBracketPos);
+			openBracketPos = indexedField.find('[');
+		}
+		if (nextPos == jsonPath.length()) {
+			break;
 		}
 	}
 	return fieldTags;
+}
+
+std::string TagsMatcherImpl::Path2Name(TagsPathWithSubscriptsView path) const {
+	std::string result;
+	for (size_t i = 0; i < path.size(); ++i) {
+		const auto& node = path[i];
+		if (node.IsTagName()) {
+			if (i != 0) {
+				result += '.';
+			}
+			result += tag2name(node.GetTagName());
+		} else {
+			const auto index = node.GetTagIndex();
+			result += '[';
+			if (index.IsAll()) {
+				result += '*';
+			} else {
+				result += std::to_string(index.AsNumber());
+			}
+			result += ']';
+		}
+	}
+	return result;
 }
 
 TagName TagsMatcherImpl::name2tag(std::string_view n, CanAddField canAdd, WasUpdated& wasUpdated) {
@@ -97,18 +129,13 @@ void TagsMatcherImpl::BuildTagsCache(WasUpdated& wasUpdated) {
 	if (!payloadType_ && sparseIndexes_.empty()) {
 		return;
 	}
-	std::vector<std::string> pathParts;
-	std::vector<TagName> pathIdx;
 	for (int i = 1, s = payloadType_->NumFields(); i < s; ++i) {
 		const auto& field = payloadType_->Field(i);
 		for (const auto& jsonPath : field.JsonPaths()) {
 			if (jsonPath.empty()) {
 				continue;
 			}
-			pathIdx.clear();
-			for (const auto& name : split(jsonPath, ".", true, pathParts)) {
-				pathIdx.emplace_back(name2tag(name, CanAddField_True, wasUpdated));
-			}
+			const auto pathIdx = path2tag(jsonPath, CanAddField_True, wasUpdated);
 			pathCache_.Set(pathIdx, FieldProperties{i, field.ArrayDims(), field.IsArray(), field.Type(), IsSparse_False});
 		}
 	}
@@ -145,10 +172,16 @@ void TagsMatcherImpl::UpdatePayloadType(PayloadType payloadType, std::span<const
 		const auto& lhs = sparseIndexes_[i];
 		const auto& rhs = *sparseIndexes[i];
 		newSparse = !lhs.dataType.IsSame(rhs.KeyType()) || lhs.indexType != rhs.Type() || lhs.isArray != rhs.Opts().IsArray() ||
-					lhs.name != rhs.Name() || lhs.paths.size() != rhs.Fields().size();
-		for (size_t j = 0, fs = lhs.paths.size(); !newSparse && j < fs; ++j) {
-			assertrx(rhs.Fields()[j] == SetByJsonPath);
-			newSparse = lhs.paths[j] != rhs.Fields().getTagsPath(j);
+					lhs.name != rhs.Name() || lhs.paths.size() != rhs.Fields().Size();
+		if (!newSparse) {
+			const auto paths = rhs.Fields().Paths();
+			assertrx(paths.size() == lhs.paths.size());
+			for (size_t j = 0; const auto& path : paths) {
+				if (lhs.paths[j++] != path) {
+					newSparse = true;
+					break;
+				}
+			}
 		}
 	}
 	if (newSparse) {

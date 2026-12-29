@@ -243,6 +243,14 @@ type TestItemNow struct {
 	Name      string `json:"name"`
 }
 
+type TestItemRangeArray struct {
+	ID     int     `reindex:"id,,pk"`
+	Price  int     `reindex:"price,tree"`
+	Tags   []int   `reindex:"tags,hash"`
+	Bounds []int   `reindex:"bounds,hash"`
+	Wide   []int64 `reindex:"wide,hash"`
+}
+
 type TestArrayItemEqualPosition struct {
 	SpaceId string `reindex:"space_id"`
 	Value   int    `reindex:"value"`
@@ -293,6 +301,7 @@ const (
 	testItemsExplainNs2     = "test_items_explain_2"
 	testItemsFlatArrayLenNs = "test_items_flat_array_len"
 	testItemsNowNs          = "test_items_now"
+	testItemsRangeArrayNs   = "test_items_range_array"
 )
 
 func init() {
@@ -323,6 +332,7 @@ func init() {
 	tnamespaces[testItemsExplainNs2] = TestItemSimple{}
 	tnamespaces[testItemsFlatArrayLenNs] = TestItemFlatArrayLen{}
 	tnamespaces[testItemsNowNs] = TestItemNow{}
+	tnamespaces[testItemsRangeArrayNs] = TestItemRangeArray{}
 }
 
 var testCaseWithCommonIndexes = IndexesTestCase{
@@ -1902,6 +1912,26 @@ func TestFlatArrayLenFunction(t *testing.T) {
 		defer it.Close()
 		assert.Equal(t, it.Count(), 600)
 	})
+	t.Run("flat_array_len() compared with flat_array_len()", func(t *testing.T) {
+		it := DBD.Query(testItemsFlatArrayLenNs).WhereExpressions(reindexer.FlatArrayLen{Field: "countries"}, reindexer.EQ,
+			reindexer.FlatArrayLen{Field: "staff"}).MustExec()
+		defer it.Close()
+		assert.Equal(t, 400, it.Count())
+		sqlIt := DB.ExecSQL("SELECT * FROM " + testItemsFlatArrayLenNs + " WHERE flat_array_len(countries) = flat_array_len(staff)")
+		defer sqlIt.Close()
+		require.NoError(t, sqlIt.Error())
+		assert.Equal(t, it.Count(), sqlIt.Count())
+	})
+	t.Run("values ALLSET flat_array_len()", func(t *testing.T) {
+		it := DBD.Query(testItemsFlatArrayLenNs).WhereExpressions(reindexer.Values{Values: []any{3, 6}}, reindexer.ALLSET,
+			reindexer.FlatArrayLen{Field: "uuid_array"}).MustExec()
+		defer it.Close()
+		assert.Equal(t, 100, it.Count())
+		sqlIt := DB.ExecSQL("SELECT * FROM " + testItemsFlatArrayLenNs + " WHERE (3, 6) ALLSET flat_array_len(uuid_array)")
+		defer sqlIt.Close()
+		require.NoError(t, sqlIt.Error())
+		assert.Equal(t, it.Count(), sqlIt.Count())
+	})
 	t.Run("flat_array_len() with nested query", func(t *testing.T) {
 		it := DBD.Query(testItemsFlatArrayLenNs).WhereExpressions(reindexer.FlatArrayLen{Field: "name"}, reindexer.EQ,
 			reindexer.SubQuery{SubQuery: DBD.Query(testItemsFlatArrayLenNs).Select("order").Where("order", reindexer.EQ, 1)}).MustExec()
@@ -2062,6 +2092,75 @@ func TestSelectSubqueryWhereExpressions(t *testing.T) {
 		res, err := DBD.Query(ns).WhereExpressions(subq, reindexer.EQ, reindexer.Values{Values: []any{5}}).MustExec().FetchAll()
 		require.NoError(t, err)
 		assert.Empty(t, res)
+	})
+}
+
+func TestRangeWithArrayFieldOnTheRight(t *testing.T) {
+	t.Parallel()
+
+	const ns = testItemsRangeArrayNs
+	tx := newTestTx(DB, ns)
+	for _, item := range []TestItemRangeArray{
+		{ID: 1, Price: 5, Tags: []int{1, 2, 3}, Bounds: []int{1, 10}, Wide: []int64{1, 9000000000000000000}},
+		{ID: 2, Price: 20, Tags: []int{1}, Bounds: []int{1, 10}},
+		{ID: 3, Price: 5, Tags: []int{1, 2, 3}, Bounds: []int{10, 1}},
+		{ID: 4, Price: 5, Tags: []int{1, 2, 3}, Bounds: []int{1}},
+		{ID: 5, Price: 5, Tags: []int{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}, Bounds: []int{1, 10}},
+	} {
+		require.NoError(t, tx.Upsert(item))
+	}
+	tx.MustCommit()
+
+	idsOf := func(t *testing.T, q *reindexer.Query) []int {
+		items, err := q.Sort("id", false).Exec().FetchAll()
+		require.NoError(t, err)
+		ids := make([]int, 0, len(items))
+		for _, item := range items {
+			ids = append(ids, item.(*TestItemRangeArray).ID)
+		}
+		return ids
+	}
+	bounds := reindexer.Field{Name: "bounds"}
+
+	t.Run("values RANGE field", func(t *testing.T) {
+		q := DBD.Query(ns).WhereExpressions(reindexer.Values{Values: []any{5}}, reindexer.RANGE, bounds)
+		assert.Equal(t, []int{1, 2, 5}, idsOf(t, q))
+	})
+
+	t.Run("field RANGE field", func(t *testing.T) {
+		q := DBD.Query(ns).WhereExpressions(reindexer.Field{Name: "price"}, reindexer.RANGE, bounds)
+		assert.Equal(t, []int{1, 5}, idsOf(t, q))
+		assert.Equal(t, []int{1, 5}, idsOf(t, DBD.Query(ns).WhereBetweenFields("price", reindexer.RANGE, "bounds")))
+	})
+
+	t.Run("flat_array_len() RANGE field", func(t *testing.T) {
+		q := DBD.Query(ns).WhereExpressions(reindexer.FlatArrayLen{Field: "tags"}, reindexer.RANGE, bounds)
+		assert.Equal(t, []int{1, 2}, idsOf(t, q))
+	})
+
+	t.Run("now() RANGE field", func(t *testing.T) {
+		q := DBD.Query(ns).WhereExpressions(reindexer.Now{TimeUnit: reindexer.Sec}, reindexer.RANGE, reindexer.Field{Name: "wide"})
+		assert.Equal(t, []int{1}, idsOf(t, q))
+		q = DBD.Query(ns).WhereExpressions(reindexer.Now{TimeUnit: reindexer.Sec}, reindexer.RANGE, bounds)
+		assert.Empty(t, idsOf(t, q))
+	})
+
+	t.Run("subquery RANGE field", func(t *testing.T) {
+		subq := reindexer.SubQuery{SubQuery: DBD.Query(ns).Select("price").Where("id", reindexer.EQ, 1)}
+		q := DBD.Query(ns).WhereExpressions(subq, reindexer.RANGE, bounds)
+		assert.Equal(t, []int{1, 2, 5}, idsOf(t, q))
+	})
+
+	t.Run("empty subquery RANGE field", func(t *testing.T) {
+		subq := reindexer.SubQuery{SubQuery: DBD.Query(ns).Select("price").Where("id", reindexer.EQ, -1)}
+		q := DBD.Query(ns).WhereExpressions(subq, reindexer.RANGE, bounds)
+		assert.Empty(t, idsOf(t, q))
+	})
+
+	t.Run("indexed scalar field on the right", func(t *testing.T) {
+		_, err := DBD.Query(ns).WhereExpressions(reindexer.Values{Values: []any{5}}, reindexer.RANGE, reindexer.Field{Name: "price"}).
+			Exec().FetchAll()
+		require.ErrorContains(t, err, "indexed field 'price' is not an array")
 	})
 }
 

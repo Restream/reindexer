@@ -1,5 +1,6 @@
 #pragma once
 
+#include <gtest/gtest.h>
 #include "core/query/query_impl.h"
 #include "reindexertestapi.h"
 
@@ -30,6 +31,7 @@ protected:
 	static constexpr std::string_view kFieldNameL2Array = "l2_array";
 
 	void SetUp() override;
+	void fill();
 	reindexer::Item newItem(int id);
 	void check(reindexer::ConstQueryImpl) const;
 	void check(const reindexer::Query& q) const { check(Impl(q)); }

@@ -8,6 +8,7 @@
 #include "core/item_tree/intermediate_indexes_data.h"
 #include "core/key_value_type.h"
 #include "core/keyvalue/variant.h"
+#include "core/payload/payloadfieldvalue.h"
 #include "core/payload/payloadiface.h"
 #include "core/payload/payloadtype.h"
 #include "core/payload/payloadvalue.h"
@@ -18,6 +19,125 @@
 #include "tools/assertrx.h"
 #include "tools/errors.h"
 namespace reindexer {
+
+void SetTreeNodeValue(TreeNode& node, VariantArray& values, const PayloadType& pt, const TagsMatcher& tm) {
+	const int index = node.GetIndex();
+	if (values.IsArrayValue()) {
+		const auto field = tm.tags2field(node.GetNodePath());
+		if ((index > 0 && !pt.Field(index).IsArray()) || (field.IsSparseIndex() && !field.IsArray())) {
+			throw Error(errParams, "It's not possible to Update single index fields with arrays!");
+		}
+		if (node.NeedsTypeChange<ArrayNode>()) {
+			node.ChangeToArray();
+		}
+		node.UpdateArray(values);
+	} else {
+		if (node.NeedsTypeChange<ValueNode>()) {
+			node.ChangeToValue();
+		}
+		node.UpdateValue(values.empty() ? Variant{} : values.front());
+	}
+}
+
+namespace {
+void validateFloatVectors(const VariantArray& values, const PayloadFieldType& field, bool asArray) {
+	for (const Variant& value : values) {
+		if (asArray && value.Type().Is<KeyValueType::Tuple>()) {
+			validateFloatVectors(value.As<VariantArray>(), field, true);
+			continue;
+		}
+		if (!value.Type().Is<KeyValueType::FloatVector>()) {
+			throw Error(errParams, "Inserted field {} type [{}] doesn't match it's index type [{}]", field.Name(), value.Type().Name(),
+						field.Type().Name());
+		}
+		const auto dimension = value.As<ConstFloatVectorView>().Dimension();
+		if (!dimension.IsZero() && dimension != field.FloatVectorDimension()) {
+			throw Error(errParams, "Float vector field [{}] expects {} dimensions, but got {}", field.Name(),
+						field.FloatVectorDimension().Value(), dimension.Value());
+		}
+	}
+}
+void writeArray(TreeNode& node, const VariantArray& values, int index) {
+	if (node.NeedsTypeChange<ArrayNode>()) {
+		node.ChangeToArray();
+	}
+	node.Clear();
+	node.SetIndex(0);
+	node.SetHomogeneousArray(false);
+	for (const Variant& value : values) {
+		if (value.Type().Is<KeyValueType::Tuple>()) {
+			auto nested = value.As<VariantArray>();
+			writeArray(node.AddArray(TagName::Empty(), nested.size()), nested, index);
+		} else {
+			std::ignore = node.AddValue(TagName::Empty(), Variant{value}, index);
+		}
+	}
+}
+}  // namespace
+
+void SetTreeNodeFloatVectors(TreeNode& node, const VariantArray& values, const PayloadFieldType& field, int index, bool asArray) {
+	validateFloatVectors(values, field, asArray);
+	if (asArray) {
+		writeArray(node, values, index);
+	} else {
+		if (values.size() > 1) {
+			throw Error(errParams, "Attempt to insert multiple ({}) float vectors into single float vector field [{}]", values.size(),
+						field.Name());
+		}
+		if (node.NeedsTypeChange<ValueNode>()) {
+			node.ChangeToValue();
+		}
+		node.SetIndex(index);
+		node.UpdateValue(values.empty() ? Variant{ConstFloatVectorView{}} : values.front());
+	}
+}
+
+void DropTreeNodes(std::span<TreeNode* const> nodes) {
+	// Remove array children from the end so their original positions stay valid.
+	for (auto it = nodes.rbegin(); it != nodes.rend(); ++it) {
+		TreeNode* node = *it;
+		if (node->Parent()->IsType<ObjectNode>()) {
+			node->Parent()->Drop(TagName(node->ParentIndex()));
+		} else {
+			node->Parent()->Drop(node->ParentIndex());
+		}
+	}
+}
+
+static bool isIndexArray(const ItemsTreeContext& ctx, int index) {
+	assertrx_throw(index > 0);
+	if (index < ctx.pt_.NumFields()) {
+		return bool(ctx.pt_.Field(index).IsArray());
+	}
+	assertrx_throw(size_t(index) < ctx.indexes_.size());
+	return bool(ctx.indexes_[index]->Opts().IsArray());
+}
+
+static bool isIndexFloatVector(const ItemsTreeContext& ctx, int index) {
+	assertrx_throw(index > 0);
+	if (index < ctx.pt_.NumFields()) {
+		return ctx.pt_.Field(index).Type().Is<KeyValueType::FloatVector>();
+	}
+	assertrx_throw(size_t(index) < ctx.indexes_.size());
+	return ctx.indexes_[index]->IsFloatVector();
+}
+
+static std::string_view indexName(const ItemsTreeContext& ctx, int index) {
+	assertrx_throw(index > 0);
+	if (index < ctx.pt_.NumFields()) {
+		return ctx.pt_.Field(index).Name();
+	}
+	assertrx_throw(size_t(index) < ctx.indexes_.size());
+	return ctx.indexes_[index]->Name();
+}
+
+int ItemsTreeContext::GetSparseIndexIdForTracking(const FieldProperties& field) const {
+	if (!field.IsSparseIndex() || indexes_.empty()) {
+		return 0;
+	}
+	assertrx_throw(getIndexByName_);
+	return getIndexByName_(tm_.SparseIndex(field.SparseNumber()).name);
+}
 
 TreeNode& TreeNode::AddObject(TagName key) {
 	return std::visit(overloaded{
@@ -61,7 +181,11 @@ TreeNode& TreeNode::AddValue(TagName key, Variant&& val, unsigned int index, boo
 	return std::visit(overloaded{
 						  [&](ObjectNode* object) -> TreeNode& {
 							  if (isUpdated && index > 0) {
-								  std::ignore = val.convert(data_.contextIndex_.pt_.Field(index).Type());
+								  const auto& field = data_.contextIndex_.pt_.Field(index);
+								  if (val.IsNullValue() && !field.IsArray()) [[unlikely]] {
+									  throw Error(errParams, kNonArrayIndexNullError);
+								  }
+								  std::ignore = val.convert(field.Type());
 							  }
 							  TreeNode* node = creator_.CreateValue(std::move(val), index, this, key.AsNumber(), data_.contextIndex_);
 							  return object->Push(key, *node);
@@ -69,6 +193,14 @@ TreeNode& TreeNode::AddValue(TagName key, Variant&& val, unsigned int index, boo
 						  [&](ArrayNode* array) -> TreeNode& {
 							  if (key != TagName::Empty()) {
 								  throw Error(errLogic, "Cannot add a named value element to an array");
+							  }
+							  if (isUpdated && index > 0 && val.IsNullValue()) [[unlikely]] {
+								  const Index& idx = *data_.contextIndex_.indexes_[index];
+								  if (idx.Type() != IndexRTree && !idx.IsFloatVector()) {
+									  const auto& field = data_.contextIndex_.pt_.Field(index);
+									  throw Error(errParams, "Field '{}' type mismatch. Passed '{}', expected '{}'", field.Name(),
+												  val.Type().Name(), field.Type().Name());
+								  }
 							  }
 							  TreeNode* node = creator_.CreateValue(std::move(val), index, this, array->Size(), data_.contextIndex_);
 							  array->PushBack(*node);
@@ -92,8 +224,8 @@ TagsPath TreeNode::GetNodePath() const {
 	return path;
 }
 
-IndexedTagsPath TreeNode::GetNodeIndexedPath() const {
-	IndexedTagsPath path;
+TagsPathWithSubscripts TreeNode::GetNodeIndexedPath() const {
+	TagsPathWithSubscripts path;
 	const TreeNode* cur = this;
 	while (cur->nodeParent_) {
 		if (cur->nodeParent_->IsType<ObjectNode>()) {
@@ -129,6 +261,10 @@ void TreeNode::UpdateValue(Variant val) {
 			}
 		}
 		std::ignore = val.convert(field.Type());
+	} else if (val.Type().Is<KeyValueType::Uuid>()) {
+		// Keep UUIDs outside the payload in the string form used by CJSON decoding.
+		// This keeps the tuple representation and its checksum stable across serialization.
+		std::ignore = val.convert(KeyValueType::String{});
 	}
 	KeyValueType arrValType{KeyValueType::Undefined{}};
 	auto* parentArray = nodeParent_ ? nodeParent_->GetIf<ArrayNode>() : nullptr;
@@ -159,17 +295,17 @@ void TreeNode::UpdateArray(VariantArray& newValues) {
 		if (data_.index_ > 0) {
 			data_.contextIndex_.indexData_.SaveEmptyOldIndexData(data_.index_);
 		} else if (fp.IsSparseIndex()) {
-			const auto& sparseIndexData = data_.contextIndex_.tm_.SparseIndex(fp.SparseNumber());
-			int indexId = data_.contextIndex_.getIndexByName_(sparseIndexData.name);
-			data_.contextIndex_.indexData_.SaveEmptyOldIndexData(indexId);
+			const int indexId = data_.contextIndex_.GetSparseIndexIdForTracking(fp);
+			if (indexId > 0) {
+				data_.contextIndex_.indexData_.SaveEmptyOldIndexData(indexId);
+			}
 		}
 	}
-	arr->Clear();
+	Clear();
 
 	if (newValues.empty()) {
 		if (fp.IsSparseIndex()) {
-			arr->MarkForNormalization();
-			MarkParentArraysForNormalization();
+			MarkArrayForNormalization();
 			return;
 		}
 	}
@@ -186,60 +322,89 @@ void TreeNode::UpdateArray(VariantArray& newValues) {
 		int regularArrayIndex = data_.index_;
 		if (regularArrayIndex == 0 && fp.IsRegularIndex()) {
 			const int index = fp.IndexNumber();
-			if (!data_.contextIndex_.indexes_[index]->IsFloatVector() && data_.contextIndex_.indexes_[index]->Opts().IsArray()) {
+			if (!isIndexFloatVector(data_.contextIndex_, index) && isIndexArray(data_.contextIndex_, index)) {
 				regularArrayIndex = index;
 			}
 		}
 		if (regularArrayIndex > 0) {
-			if (v.IsNullValue() && data_.contextIndex_.indexes_[regularArrayIndex]->Type() != IndexRTree) {
-				const auto& ft = data_.contextIndex_.pt_.Field(regularArrayIndex);
-				throw Error(errParams, "Field '{}' type mismatch. Passed '{}', expected '{}'", ft.Name(), v.Type().Name(),
-							ft.Type().Name());
+			const auto& fieldType = data_.contextIndex_.pt_.Field(regularArrayIndex);
+			// R-tree points are fixed-size double arrays in the payload metadata.
+			const bool isPoint = fieldType.IsArray() && fieldType.Type().Is<KeyValueType::Double>() && fieldType.ArrayDims() == 2;
+			if (v.IsNullValue()) {
+				if (!isPoint) {
+					throw Error(errParams, "Field '{}' type mismatch. Passed '{}', expected '{}'", fieldType.Name(), v.Type().Name(),
+								fieldType.Type().Name());
+				}
+				if (newValues.IsNullValue()) {
+					// A single null denotes an empty point, rather than a coordinate.
+					break;
+				}
+				// Match the R-tree's coordinate conversion before the payload is materialized.
+				v = Variant{0.0};
 			}
-			std::ignore = v.convert(data_.contextIndex_.pt_.Field(regularArrayIndex).Type());
+			std::ignore = v.convert(fieldType.Type());
 			TreeNode* tn = creator_.CreateValue(std::move(v), 0, this, arr->Size(), data_.contextIndex_);
 			arr->PushBack(*tn);
 
 		} else {
 			if (fp.IsSparseIndex()) {
 				const auto& sparseIndexData = data_.contextIndex_.tm_.SparseIndex(fp.SparseNumber());
-				int indexId = data_.contextIndex_.getIndexByName_(sparseIndexData.name);
-				std::ignore = v.convert(data_.contextIndex_.indexes_[indexId]->KeyType());
+				std::ignore = v.convert(sparseIndexData.dataType);
 				TreeNode* tn = creator_.CreateValue(std::move(v), 0, this, arr->Size(), data_.contextIndex_);
 				arr->PushBack(*tn);
 
 			} else {
+				if (v.Type().Is<KeyValueType::Uuid>()) {
+					// A non-indexed UUID is stored in cjson and rewritten as a string on load.
+					std::ignore = v.convert(KeyValueType::String{});
+				}
 				TreeNode* tn = creator_.CreateValue(std::move(v), 0, this, arr->Size(), data_.contextIndex_);
 				arr->PushBack(*tn);
 			}
 		}
 	}
-	arr->MarkForNormalization();
+	MarkArrayForNormalization();
+}
+
+void TreeNode::MarkArrayForNormalization() {
+	GetIf<ArrayNode>()->MarkForNormalization();
+	subtreeNeedsNormalization_ = true;
 	MarkParentArraysForNormalization();
 }
 
 void TreeNode::MarkParentArraysForNormalization() {
+	bool needsNormalization = subtreeNeedsNormalization_;
 	for (TreeNode* node = nodeParent_; node != nullptr; node = node->nodeParent_) {
 		if (auto* array = node->GetIf<ArrayNode>()) {
 			array->MarkForNormalization();
+			needsNormalization = true;
+		}
+		if (needsNormalization) {
+			node->subtreeNeedsNormalization_ = true;
 		}
 	}
 }
 
 void TreeNode::MarkArraysForNormalization() {
+	MarkSubtreeArraysForNormalization();
+	MarkParentArraysForNormalization();
+}
+
+void TreeNode::MarkSubtreeArraysForNormalization() {
 	if (auto* object = GetIf<ObjectNode>()) {
+		subtreeNeedsNormalization_ = false;
 		for (const auto& [child, tag] : *object) {
 			(void)tag;
 			if (child) {
-				child->MarkArraysForNormalization();
+				child->MarkSubtreeArraysForNormalization();
+				subtreeNeedsNormalization_ |= child->subtreeNeedsNormalization_;
 			}
 		}
-		return;
-	}
-	if (auto* array = GetIf<ArrayNode>()) {
+	} else if (auto* array = GetIf<ArrayNode>()) {
 		array->MarkForNormalization();
+		subtreeNeedsNormalization_ = true;
 		for (TreeNode* child : array->Values()) {
-			child->MarkArraysForNormalization();
+			child->MarkSubtreeArraysForNormalization();
 		}
 	}
 }
@@ -271,7 +436,7 @@ void TreeNode::BindToIndex(int index) {
 		}
 		return;
 	}
-	throw Error(errParams, "Unable to bind object node to regular index '{}'", data_.contextIndex_.indexes_[index]->Name());
+	throw Error(errParams, "Unable to bind object node to regular index '{}'", indexName(data_.contextIndex_, index));
 }
 
 void TreeNode::NormalizeCurrentArray(ArrayNode& array) {
@@ -293,11 +458,10 @@ void TreeNode::NormalizeCurrentArray(ArrayNode& array) {
 	const FieldProperties field = data_.contextIndex_.tm_.tags2field(GetNodePath());
 	if (field.IsRegularIndex()) {
 		const int index = field.IndexNumber();
-		const Index& idx = *data_.contextIndex_.indexes_[index];
-		if (idx.IsFloatVector()) {
+		if (isIndexFloatVector(data_.contextIndex_, index)) {
 			return;
 		}
-		if (idx.Opts().IsArray()) {
+		if (isIndexArray(data_.contextIndex_, index)) {
 			if (allValues && sameType) {
 				SetIndex(index);
 				array.SetHomogeneous(true);
@@ -331,34 +495,34 @@ void TreeNode::NormalizeCurrentArray(ArrayNode& array) {
 }
 
 void TreeNode::NormalizeMarkedArrays() {
+	if (!subtreeNeedsNormalization_) {
+		return;
+	}
 	if (auto* object = GetIf<ObjectNode>()) {
 		for (const auto& [child, tag] : *object) {
 			(void)tag;
-			if (child) {
+			if (child && child->subtreeNeedsNormalization_) {
 				child->NormalizeMarkedArrays();
 			}
 		}
-		return;
+	} else if (auto* array = GetIf<ArrayNode>()) {
+		for (TreeNode* child : array->Values()) {
+			if (child->subtreeNeedsNormalization_) {
+				child->NormalizeMarkedArrays();
+			}
+		}
+		if (array->NeedsNormalization()) {
+			NormalizeCurrentArray(*array);
+			array->ResetNormalizationFlag();
+		}
 	}
-	auto* array = GetIf<ArrayNode>();
-	if (!array) {
-		return;
-	}
-
-	for (TreeNode* child : array->Values()) {
-		child->NormalizeMarkedArrays();
-	}
-	if (array->NeedsNormalization()) {
-		NormalizeCurrentArray(*array);
-		array->ResetNormalizationFlag();
-	}
+	subtreeNeedsNormalization_ = false;
 }
 
 void TreeNode::Drop(int id) {
 	if (auto* arr = GetIf<ArrayNode>()) {
 		arr->Erase(id);
-		arr->MarkForNormalization();
-		MarkParentArraysForNormalization();
+		MarkArrayForNormalization();
 		auto& values = arr->Values();
 		for (size_t i = id; i < values.size(); i++) {
 			values[i]->parentId_--;
@@ -473,20 +637,24 @@ void TreeNode::SaveOldIndexDataForSubtree(IntermediateIndexesData& indexData, Co
 
 bool TreeNode::IsArrayIndex() const {
 	int index = GetIndex();
-	if (index <= 0) {
-		index = IsSparseIndex();
+	if (index > 0) {
+		return isIndexArray(data_.contextIndex_, index);
 	}
-	return index > 0 && data_.contextIndex_.indexes_[index]->Opts().IsArray();
+	const auto field = data_.contextIndex_.tm_.tags2field(GetNodePath());
+	return field.IsSparseIndex() && data_.contextIndex_.tm_.SparseIndex(field.SparseNumber()).isArray;
 }
 
 void TreeNode::ChangeToArray() { changeType(creator_.GetArrayNode()); }
 void TreeNode::ChangeToObject() { changeType(creator_.GetObjectNode()); }
 void TreeNode::ChangeToValue() { changeType(creator_.GetValueNode()); }
 
-bool TreeNode::ContainsMultidimensionalArray(const TagsPath& tp) const {
+bool TreeNode::ContainsMultidimensionalArray(TagsPathView tp) const {
+	if (tp.empty()) {
+		return false;
+	}
 	TagsPathCursor cursor{*this, tp};
 	for (const TreeNode* n = cursor.Next(); n != nullptr; n = cursor.Next()) {
-		IndexedTagsPath path = n->GetNodeIndexedPath();
+		TagsPathWithSubscripts path = n->GetNodeIndexedPath();
 		bool prevArray = false;
 		for (auto v : path) {
 			if (v.IsTagIndex()) {
@@ -504,14 +672,14 @@ bool TreeNode::ContainsMultidimensionalArray(const TagsPath& tp) const {
 }
 
 void TreeNode::GetCJSON(WrSerializer& wrser, Payload& pl, TagName tagName, const PayloadValue& pvSave,
-						const IntermediateIndexesData& indexData, std::array<IndexedArrayData, kMaxIndexes>& arrayBuf) const {
+						const IntermediateIndexesData& indexData, std::vector<IndexedArrayData>& arrayBuf) const {
 	for (auto& k : arrayBuf) {
 		k.Reset();
 	}
 
 	std::bitset<kMaxIndexes> indexSaved;
 	indexSaved.set(0);
-	getCJSONInternal(wrser, pl, tagName, arrayBuf, indexSaved);
+	getCJSONInternal(wrser, pl, tagName, arrayBuf, indexSaved, nullptr);
 	for (unsigned i = 0; i < arrayBuf.size(); ++i) {
 		if (arrayBuf[i].isPresent) {
 			pl.Set(i, arrayBuf[i].values);
@@ -535,6 +703,22 @@ void TreeNode::GetCJSON(WrSerializer& wrser, Payload& pl, TagName tagName, const
 	}
 }
 
+void TreeNode::GetCJSON(WrSerializer& wrser, Payload& pl, TagName tagName, std::vector<IndexedArrayData>& arrayBuf,
+						ScalarIndexesSetT& objectScalarIndexes) const {
+	for (auto& k : arrayBuf) {
+		k.Reset();
+	}
+	objectScalarIndexes.reset();
+	std::bitset<kMaxIndexes> indexSaved;
+	indexSaved.set(0);
+	getCJSONInternal(wrser, pl, tagName, arrayBuf, indexSaved, &objectScalarIndexes);
+	for (unsigned i = 0; i < arrayBuf.size(); ++i) {
+		if (arrayBuf[i].isPresent) {
+			pl.Set(i, arrayBuf[i].values);
+		}
+	}
+}
+
 void TreeNode::PutVariant(const Variant& kv, WrSerializer& wrSer) const {
 	kv.Type().EvaluateOneOf(
 		[&](KeyValueType::Tuple) { assertrx(false); }, [&](KeyValueType::Bool) { wrSer.PutBool(bool(kv)); },
@@ -547,8 +731,25 @@ void TreeNode::PutVariant(const Variant& kv, WrSerializer& wrSer) const {
 		});
 }
 
-void TreeNode::getCJSONInternal(WrSerializer& wrser, Payload& pl, TagName tagName, std::array<IndexedArrayData, kMaxIndexes>& arrayBuf,
-								std::bitset<kMaxIndexes>& indexLoaded) const {
+void TreeNode::getCJSONInternal(WrSerializer& wrser, Payload& pl, TagName tagName, std::vector<IndexedArrayData>& arrayBuf,
+								std::bitset<kMaxIndexes>& indexLoaded, ScalarIndexesSetT* objectScalarIndexes) const {
+	const auto markArrayPresent = [&]() -> VariantArray& {
+		const auto index = size_t(data_.index_);
+		if (index >= arrayBuf.size()) {
+			arrayBuf.resize(pl.Type().NumFields());
+		}
+		auto& slot = arrayBuf[index];
+		slot.isPresent = true;
+		return slot.values;
+	};
+	const auto markScalarIndexWritten = [&]() {
+		if (indexLoaded.test(data_.index_)) {
+			throw Error(errParams, "Non-array field '{}' [{}] from '{}' can only be encoded once.", pl.Type().Field(data_.index_).Name(),
+						data_.index_, pl.Type().Name());
+		}
+		indexLoaded.set(data_.index_);
+	};
+
 	std::visit(overloaded{[&](ObjectNode* o) {
 							  ctag object{TAG_OBJECT, tagName};
 							  wrser.PutCTag(object);
@@ -556,19 +757,25 @@ void TreeNode::getCJSONInternal(WrSerializer& wrser, Payload& pl, TagName tagNam
 								  if (!v.first) {
 									  continue;
 								  }
-								  v.first->getCJSONInternal(wrser, pl, v.second, arrayBuf, indexLoaded);
+								  v.first->getCJSONInternal(wrser, pl, v.second, arrayBuf, indexLoaded, objectScalarIndexes);
 							  }
 							  ctag tagEnd{TAG_END, TagName::Empty()};
 							  wrser.PutCTag(tagEnd);
 						  },
 						  [&](ArrayNode* a) {
 							  if (data_.index_ > 0) {
+								  if (!pl.Type().Field(data_.index_).IsArray()) {
+									  markScalarIndexWritten();
+									  if (objectScalarIndexes) {
+										  objectScalarIndexes->set(data_.index_);
+									  }
+								  }
 								  wrser.PutCTag({TAG_ARRAY, tagName, data_.index_});
 								  wrser.PutVarUint(a->Size());
 								  assertrx(a->Homogeneous());
-								  arrayBuf[data_.index_].isPresent = true;
+								  auto& values = markArrayPresent();
 								  for (auto& tn : a->Values()) {
-									  arrayBuf[data_.index_].values.emplace_back(tn->Value());
+									  values.emplace_back(tn->Value());
 								  }
 
 							  } else {
@@ -585,31 +792,35 @@ void TreeNode::getCJSONInternal(WrSerializer& wrser, Payload& pl, TagName tagNam
 								  } else {
 									  wrser.PutCArrayTag(carraytag{uint32_t(size), TAG_OBJECT});
 									  for (const TreeNode* node : a->Values()) {
-										  node->getCJSONInternal(wrser, pl, TagName::Empty(), arrayBuf, indexLoaded);
+										  node->getCJSONInternal(wrser, pl, TagName::Empty(), arrayBuf, indexLoaded, objectScalarIndexes);
 									  }
 								  }
 							  }
 						  },
 						  [&](ValueNode* val) {
 							  const Variant& v = val->Value();
-							  if (v.IsNullValue() && IsArrayIndex()) {
-								  if (data_.index_ > 0) {
-									  arrayBuf[data_.index_].isPresent = true;
+							  if (v.IsNullValue()) {
+								  if (data_.index_ > 0 && IsArrayIndex()) {
+									  std::ignore = markArrayPresent();
+									  if (objectScalarIndexes && !tagName.IsEmpty() && !pl.Type().Field(data_.index_).IsFloatVector()) {
+										  objectScalarIndexes->set(data_.index_);
+									  }
 								  }
+								  // Raw nulls have no payload reference; scalar fields keep their default value.
 								  wrser.PutCTag(ctag{TAG_NULL, tagName});
 								  return;
 							  }
 							  if (data_.index_ > 0) {
-								  if (pl.Type().Field(data_.index_).IsArray()) {  // scalar in cjson, but index isarray==true
-									  if (!v.IsNullValue()) {
-										  arrayBuf[data_.index_].values.emplace_back(v);
-										  arrayBuf[data_.index_].isPresent = true;
-									  } else {
-										  arrayBuf[data_.index_].isPresent = true;
-									  }
+								  const auto& field = pl.Type().Field(data_.index_);
+								  if (objectScalarIndexes && (!field.IsArray() || (!field.IsFloatVector() && !tagName.IsEmpty()))) {
+									  objectScalarIndexes->set(data_.index_);
+								  }
+								  if (field.IsArray()) {  // scalar in cjson, but index isarray==true
+									  auto& values = markArrayPresent();
+									  values.emplace_back(v);
 								  } else {
+									  markScalarIndexWritten();
 									  pl.Set(data_.index_, v);
-									  indexLoaded.set(data_.index_);
 								  }
 								  if (v.Type().Is<KeyValueType::FloatVector>()) {
 									  wrser.PutCTag(ctag{TAG_ARRAY, tagName, int(data_.index_)});
@@ -670,7 +881,7 @@ void GetNextIndexData(std::span<const TagName> p, TreeNode& cur, V& data, IsSpar
 								  return;
 							  }
 							  if (value->IsValueSet()) {
-								  if (value->Value().IsNullValue() && cur.IsArrayIndex() && !allowNull) {
+								  if (value->Value().IsNullValue() && !allowNull && (cur.GetIndex() > 0 || cur.IsArrayIndex())) {
 									  return;
 								  }
 								  Variant v = value->Value();
@@ -713,22 +924,39 @@ V GetIndexData(TreeNode& root, const Index& index, const TagsMatcher& tm, const 
 	const IsSparse isSparse = index.Opts().IsSparse();
 	const NullAllowed allowNull{index.Type() == IndexRTree};
 	V data;
-	const auto& fields = index.Fields();
-	size_t tagsPathIdx = 0;
-	for (const auto& f : fields) {
-		if (f == SetByJsonPath) {
-			const auto& path = fields.getFieldsPath(tagsPathIdx++);
-			const auto& tagsPath = std::get<TagsPath>(path);
+	for (const auto field : index.Fields()) {
+		if (const auto* path = field.TryPath()) {
+			const auto& tagsPath = *path;
 			std::span<const TagName> pp{tagsPath};
 			GetNextIndexData(pp, root, data, isSparse, index.KeyType(), allowNull, plSave);
 		} else {
-			const auto& paths = index.GetPayloadType().Field(f).JsonPaths();
+			const auto& paths = index.GetPayloadType().Field(field.GetIndex()).JsonPaths();
 			for (const auto& jsonPath : paths) {
 				TagsPath path = tm.path2tag(jsonPath);
 				std::span<const TagName> pp{path};
 				GetNextIndexData(pp, root, data, IsSparse_False, KeyValueType::Null{}, allowNull, plSave);
 			}
 		}
+	}
+	if constexpr (std::is_same_v<VariantArray, V>) {
+		if (data.empty() && !isSparse && !index.Opts().IsArray() && !IsComposite(index.Type())) {
+			data.emplace_back(PayloadFieldValue::GetDefaultValue(index.KeyType()));
+		}
+	}
+	return data;
+}
+
+VariantArray GetIndexFieldData(TreeNode& root, int field, const PayloadType& pt, const TagsMatcher& tm, const ConstPayload& oldPayload) {
+	const auto& fieldType = pt.Field(field);
+	VariantArray data;
+	for (const auto& jsonPath : fieldType.JsonPaths()) {
+		TagsPath path = tm.path2tag(jsonPath);
+		GetNextIndexData(std::span<const TagName>{path}, root, data, IsSparse_False, KeyValueType::Null{}, NullAllowed_False, oldPayload);
+	}
+	if (fieldType.IsArray()) {
+		std::ignore = data.MarkArray();
+	} else if (data.empty()) {
+		data.emplace_back(PayloadFieldValue::GetDefaultValue(fieldType.Type()));
 	}
 	return data;
 }
@@ -793,17 +1021,15 @@ void NextByPath(std::span<const IndexedPathNode> path, const TreeNode& node, Var
 			   node.data_.value_);
 }
 
-VariantArray GetDataByPath(std::string_view path, const TreeNode& root, const TagsMatcher& tm) {
-	IndexedTagsPath indexedTagsPath = tm.path2indexedtag(path);
+VariantArray GetDataByPath(TagsPathWithSubscriptsView path, const TreeNode& root) {
 	VariantArray data;
-	if (indexedTagsPath.empty()) {
-		return data;
+	if (!path.empty()) {
+		NextByPath(path, root, data);
 	}
-	NextByPath(indexedTagsPath, root, data);
 	return data;
 }
 
-TreeNode* UpdatePathCursor::findFirst(TreeNode& cur, std::span<const IndexedPathNode> path) {
+UpdatePathCursor::Result UpdatePathCursor::findFirst(TreeNode& cur, std::span<const IndexedPathNode> path) {
 	if (path.empty()) {
 		throw Error(errLogic, "Cannot find a node to update: path is empty");
 	}
@@ -811,19 +1037,24 @@ TreeNode* UpdatePathCursor::findFirst(TreeNode& cur, std::span<const IndexedPath
 	if (pathElement.IsTagName()) {
 		if (cur.IsType<ArrayNode>()) {
 			throw Error(errParams, "Incorrect path, node is array, not object");
-		} else if (cur.IsType<ValueNode>()) {
-			if (cur.GetIndex() > 0) {
-				throw Error(errParams, "Can't change type 'value' to 'object' for index node");
-			} else if (cur.IsSparseIndex()) {
-				throw Error(errParams, "Can't change type 'value' to 'object' for sparse index node");
-			}
+		}
+		// A missing parent is provisionally created as an ObjectNode. Its index type still applies.
+		const auto parentPath = path_.first(path_.size() - path.size());
+		const auto field = ci_.tm_.tags2field(parentPath);
+		if (field.IsRegularIndex()) [[unlikely]] {
+			throw Error(errParams, "Can't change type 'value' to 'object' for index node");
+		}
+		if (field.IsSparseIndex()) [[unlikely]] {
+			throw Error(errParams, "Can't change type 'value' to 'object' for sparse index node");
+		}
+		if (cur.IsType<ValueNode>()) {
 			cur.ChangeToObject();
 		}
 
 		auto* obj = std::get<ObjectNode*>(cur.data_.value_);
 		TreeNode& node = obj->GetOrCreate(pathElement.GetTagName(), cur, ci_);
 		if (path.size() == 1) {
-			return &node;
+			return {&node, Status::Found};
 		} else {
 			return findFirst(node, path.subspan(1));
 		}
@@ -836,30 +1067,35 @@ TreeNode* UpdatePathCursor::findFirst(TreeNode& cur, std::span<const IndexedPath
 		if (pathElement.IsTagIndexNotAll()) {
 			uint32_t index = pathElement.GetTagIndex().AsNumber();
 			if (index >= arr->Size()) {
-				return nullptr;
+				return {nullptr, Status::PathNotFound};
 			}
 			TreeNode* n = arr->Values()[index];
 			if (path.size() == 1) {
-				return n;
+				return {n, Status::Found};
 			} else {
 				return findFirst(*n, path.subspan(1));
 			}
 		} else {
 			iterable_ = true;
+			Status status = Status::End;
 			for (TreeNode* node : arr->Values()) {
 				if (path.size() == 1) {
-					return node;
+					return {node, Status::Found};
 				}
-				if (TreeNode* result = findFirst(*node, path.subspan(1))) {
+				auto result = findFirst(*node, path.subspan(1));
+				if (result.status == Status::Found) {
 					return result;
 				}
+				if (result.status == Status::PathNotFound) {
+					status = Status::PathNotFound;
+				}
 			}
-			return nullptr;
+			return {nullptr, status};
 		}
 	} else {
 		assertrx_throw(false);
 	}
-	return nullptr;
+	return {nullptr, Status::PathNotFound};
 }
 
 template <typename Node, typename First>
@@ -894,13 +1130,15 @@ Node* getNextNodeByIndexedPath(Node* cur, std::span<const IndexedPathNode> path,
 	return nullptr;
 }
 
-TreeNode* UpdatePathCursor::Next() {
+UpdatePathCursor::Result UpdatePathCursor::Next() {
 	if (!started_) {
 		started_ = true;
 		current_ = findFirst(root_, path_);
-	} else if (current_) {
-		current_ = getNextNodeByIndexedPath(
-			current_, path_, iterable_, [&](TreeNode& node, std::span<const IndexedPathNode> subPath) { return findFirst(node, subPath); });
+	} else if (current_.status == Status::Found) {
+		auto* next = getNextNodeByIndexedPath(
+			current_.node, path_, iterable_,
+			[&](TreeNode& node, std::span<const IndexedPathNode> subPath) { return findFirst(node, subPath).node; });
+		current_ = {next, next ? Status::Found : Status::End};
 	}
 	return current_;
 }
@@ -1041,19 +1279,13 @@ TreeNode* GetRootVectorIndexNodeImpl(TreeNode& cur, std::span<TagName> path, IsA
 
 TreeNode* GetRootVectorIndexNode(TreeNode& root, const Index& index, int indexNum, const TagsMatcher& tm) {
 	const auto& fieldSet = index.Fields();
-	if (fieldSet.empty()) {
+	if (fieldSet.Empty()) {
 		throw Error(errLogic, "Incorrect embedding config");
 	}
-	auto& f = fieldSet[0];
+	const auto field = fieldSet[0];
 	TagsPath path;
-	if (f == SetByJsonPath) {
-		size_t pathCount = fieldSet.getTagsPathsLength();
-		if (pathCount < 1) {
-			throw Error(errLogic, "Incorrect embedding config. Path count < 1 ");
-		}
-		const auto& p = fieldSet.getFieldsPath(0);
-		path = std::get<TagsPath>(p);
-
+	if (const auto* fieldPath = field.TryPath()) {
+		path = *fieldPath;
 	} else {
 		const auto& paths = index.GetPayloadType().Field(indexNum).JsonPaths();
 		if (paths.size() < 1) {
@@ -1097,7 +1329,7 @@ const TreeNode* TagsPathCursor::findNext() {
 
 const TreeNode* TagsPathCursor::findFirst(const TreeNode& cur, std::span<const TagName> path) {
 	if (path.empty()) {
-		if (cur.IsType<ValueNode>()) {
+		if (mode_ == Mode::Nodes || cur.IsType<ValueNode>()) {
 			return &cur;
 		}
 

@@ -2,7 +2,6 @@
 #include "querystat.h"
 
 #include "core/cjson/jsonbuilder.h"
-#include "query/query.h"
 
 namespace reindexer {
 

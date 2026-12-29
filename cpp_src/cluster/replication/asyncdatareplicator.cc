@@ -1,6 +1,7 @@
 #include "asyncdatareplicator.h"
 #include "cluster/clusterizator.h"
 #include "core/reindexer_impl/reindexerimpl.h"
+#include "rolesyncstatus.h"
 
 namespace reindexer {
 namespace cluster {
@@ -64,8 +65,8 @@ void AsyncDataReplicator::Configure(AsyncReplConfigData config) {
 		if (config_.has_value() && config_.value() == config) {
 			return;
 		}
-		if (config_.has_value() && config_->role == AsyncReplConfigData::Role::Leader && baseConfig_.has_value() &&
-			baseConfig_->serverID >= 0) {
+		if (config_.has_value() && !config_->nodes.empty() && baseConfig_.has_value() && baseConfig_->serverID >= 0 &&
+			syncState_.GetAsyncReplPermission().error.ok()) {
 			baseConfig = *baseConfig_;
 			oldConfig = *config_;
 			resetRolesNeeded = true;
@@ -78,7 +79,7 @@ void AsyncDataReplicator::Configure(AsyncReplConfigData config) {
 		try {
 			roleSynchronizer_.ResetRemovedRoles(baseConfig, oldConfig, newConfig, getLocalNamespaces());
 		} catch (const std::exception& err) {
-			logError("Unable to prepare removed async replication role resets: {}", err.what());
+			logWarn("Unable to prepare removed async replication role resets: {}", err.what());
 		}
 	}
 }
@@ -96,9 +97,11 @@ RolesSyncResult AsyncDataReplicator::SynchronizeReplicationRoles() {
 	AsyncReplConfigData config;
 	{
 		lock_guard lck{mtx_};
-		if (!clusterManager_.Enabled() || !config_ || !baseConfig_ || baseConfig_->serverID < 0 ||
-			config_->role != AsyncReplConfigData::Role::Leader) {
-			throw Error{errLogic, "Replication roles can only be synchronized on async replication leader"};
+		if (!clusterManager_.Enabled() || !config_ || !baseConfig_ || baseConfig_->serverID < 0 || config_->nodes.empty()) {
+			throw Error{errLogic, "Replication role synchronization requires outgoing replication targets"};
+		}
+		if (auto permission{syncState_.GetAsyncReplPermission()}; !permission.error.ok()) {
+			throw permission.error;
 		}
 		baseConfig = *baseConfig_;
 		config = *config_;
@@ -131,14 +134,14 @@ void AsyncDataReplicator::Run(const std::shared_ptr<NamespacesSyncScheduler>& ns
 
 		ReplThreadConfig threadsConfig(baseConfig_.value(), config_.value());
 		for (size_t i = 0; i < threadsCount(); ++i) {
-			std::vector<std::pair<uint32_t, AsyncReplNodeConfig>> nodesShard;
+			AsyncReplThread::NodesList nodesShard;
 			nodesShard.reserve(config_->nodes.size() / threadsCount() + 1);
 			for (size_t j = i; j < config_->nodes.size(); j += threadsCount()) {
 				nodesShard.emplace_back(std::make_pair(j, config_->nodes[j]));
 			}
 			if (nodesShard.size()) {
-				replThreads_.emplace_back(baseConfig_->serverID, thisNode_, updatesQueue_.GetAsyncQueue(), nssSyncScheduler, config_->nodes,
-										  syncState_, statsCollector_, log_);
+				replThreads_.emplace_back(baseConfig_->serverID, thisNode_, updatesQueue_.GetAsyncQueue(), nssSyncScheduler,
+										  AsyncThreadParam(&config_->nodes, syncState_), statsCollector_, log_);
 				replThreads_.back().Run(threadsConfig, std::move(nodesShard), config_->nodes.size());
 			}
 		}

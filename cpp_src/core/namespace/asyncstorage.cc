@@ -2,8 +2,61 @@
 #include "core/storage/storagefactory.h"
 #include "tools/catch_and_return.h"
 #include "tools/logger.h"
+#include "tools/scope_guard.h"
 
 namespace reindexer {
+
+void FlushPerfCounter::lap(Clock::time_point now) noexcept {
+	using namespace std::chrono;
+	const auto elapsed = duration_cast<seconds>(now - calcStartTime_);
+	if (elapsed < seconds(1)) {
+		return;
+	}
+	const bool idle = elapsed >= seconds(2);
+	stats_.lastSecCount = idle ? 0 : calcHitCount_;
+	stats_.lastSecFlushedUpdatesCount = idle ? 0 : calcFlushedUpdatesCount_;
+	stats_.lastSecAvgLatencyUs = stats_.lastSecCount ? uint64_t(calcTime_.count()) / stats_.lastSecCount : 0;
+	calcHitCount_ = 0;
+	calcTime_ = {};
+	calcFlushedUpdatesCount_ = 0;
+	calcStartTime_ += elapsed;
+}
+
+void FlushPerfCounter::Hit(std::chrono::microseconds latency, uint64_t updates, Clock::time_point now) noexcept {
+	lock_guard lck(mtx_);
+	lap(now);
+	++calcHitCount_;
+	calcTime_ += latency;
+	calcFlushedUpdatesCount_ += updates;
+	const auto us = uint64_t(latency.count());
+	stats_.minLatencyUs = stats_.totalCount ? std::min(stats_.minLatencyUs, us) : us;
+	stats_.maxLatencyUs = std::max(stats_.maxLatencyUs, us);
+	stats_.lastFlushLatencyUs = us;
+	stats_.lastFlushedUpdatesCount = updates;
+	stats_.totalFlushedUpdatesCount += updates;
+	totalTime_ += latency;
+	++stats_.totalCount;
+}
+
+FlushPerfStat FlushPerfCounter::Get(Clock::time_point now) noexcept {
+	lock_guard lck(mtx_);
+	lap(now);
+	auto result = stats_;
+	if (result.totalCount) {
+		result.totalAvgLatencyUs = uint64_t(totalTime_.count()) / result.totalCount;
+	}
+	return result;
+}
+
+void FlushPerfCounter::Reset() noexcept {
+	lock_guard lck(mtx_);
+	totalTime_ = {};
+	calcHitCount_ = 0;
+	calcTime_ = {};
+	calcFlushedUpdatesCount_ = 0;
+	calcStartTime_ = Clock::now();
+	stats_ = {};
+}
 
 void AsyncStorage::Close() {
 	lock_guard flushLck(flushMtx_);
@@ -22,7 +75,8 @@ AsyncStorage::AsyncStorage(shared_ptr<datastorage::IDataStorage> storage) : stor
 	updateStatusCache();
 }
 
-AsyncStorage::AsyncStorage(const AsyncStorage& o, AsyncStorage::FullLock& storageLock) : isCopiedNsStorage_{true}, proxy_(*this) {
+AsyncStorage::AsyncStorage(const AsyncStorage& o, AsyncStorage::FullLock& storageLock)
+	: flushPerf_{o.flushPerf_}, isCopiedNsStorage_{true}, proxy_(*this) {
 	if (!storageLock.OwnsThis(o.flushMtx_)) {
 		throw Error(errLogic, "Storage must be locked during copying (flush mutex)");
 	}
@@ -32,7 +86,14 @@ AsyncStorage::AsyncStorage(const AsyncStorage& o, AsyncStorage::FullLock& storag
 	pendingSysRecords_ = o.pendingSysRecords_;
 	storage_ = o.storage_;
 	path_ = o.path_;
-	withProxy_.store(o.withProxy_.load());
+	if (o.WithProxy()) {
+		proxy_.SnapshotFrom(o.proxy_);
+		withProxy_.store(true, std::memory_order_relaxed);
+	}
+	forceFlushLimit_.store(o.forceFlushLimit_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+	flushChunkSizeBytes_ = o.flushChunkSizeBytes_;
+	batchIdCounter_.store(o.batchIdCounter_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+	recycled_ = std::move(o.recycled_);
 	curUpdatesChunck_ = createUpdatesCollection();
 	updateStatusCache();
 	// Do not copying lastFlushError_ and reopenTs_, because copied storage does not performs actual writes
@@ -137,8 +198,10 @@ void AsyncStorage::InheritUpdatesFrom(AsyncStorage& src, AsyncStorage::FullLock&
 		}
 
 		finishedUpdateChuncks_.swap(inherited);
+		const auto inheritedBytes = src.asyncBatchesSize_.load(std::memory_order_relaxed);
+		finishedChunksSizeBytes_ += inheritedBytes;
+		asyncBatchesSize_.fetch_add(inheritedBytes, std::memory_order_relaxed);
 		totalUpdatesCount_.fetch_add(src.totalUpdatesCount_.load(std::memory_order_relaxed), std::memory_order_release);
-		batchIdCounter_.store(std::max(batchIdCounter_.load(), src.batchIdCounter_.load()), std::memory_order_release);
 		pendingSysRecords_.clear();
 		src.clearUpdates();
 		src.storage_.reset();
@@ -233,10 +296,13 @@ void AsyncStorage::flushPendingSysRecords() {
 }
 
 void AsyncStorage::clearUpdates() {
+	proxy_.Clear();
 	pendingSysRecords_.clear();
 	finishedUpdateChuncks_.clear();
 	curUpdatesChunck_.reset();
 	recycled_.clear();
+	finishedChunksSizeBytes_ = 0;
+	asyncBatchesSize_.store(0, std::memory_order_relaxed);
 	totalUpdatesCount_.store(0, std::memory_order_release);
 	batchIdCounter_.store(0, std::memory_order_release);
 }
@@ -260,7 +326,15 @@ void AsyncStorage::flush(const StorageFlushOpts& opts) {
 		// Persist pending system metadata before any item batch that may depend on it.
 		flushPendingSysRecords();
 		if (totalUpdatesCount_.load(std::memory_order_acquire)) {
-			auto flushChunk = [this, &lck](UpdatesPtrT&& uptr) RX_REQUIRES(storageMtx_) RX_NO_THREAD_SAFETY_ANALYSIS {
+			const auto start = steady_clock_w::now();
+			uint64_t flushed = 0;
+			auto recordFlush = MakeScopeGuard([&]() noexcept {
+				if (flushed) {
+					const auto end = steady_clock_w::now();
+					flushPerf_->Hit(std::chrono::duration_cast<std::chrono::microseconds>(end - start), flushed, end);
+				}
+			});
+			auto flushChunk = [this, &lck, &flushed](UpdatesPtrT&& uptr) RX_REQUIRES(storageMtx_) RX_NO_THREAD_SAFETY_ANALYSIS {
 				assertrx(lck.owns_lock());
 				lck.unlock();
 
@@ -275,12 +349,16 @@ void AsyncStorage::flush(const StorageFlushOpts& opts) {
 				if (!status.ok()) {
 					lck.lock();
 
-					totalUpdatesCount_.fetch_add(uptr.updatesCount, std::memory_order_release);
-					finishedUpdateChuncks_.emplace_front(std::move(uptr));
+					const auto& failed = finishedUpdateChuncks_.emplace_front(std::move(uptr));
+					const auto size = failed->DataSize();
+					finishedChunksSizeBytes_ += size;
+					asyncBatchesSize_.fetch_add(size, std::memory_order_relaxed);
+					totalUpdatesCount_.fetch_add(failed.updatesCount, std::memory_order_release);
 					scheduleFilesReopen(Error(errLogic, "Error write to storage in '{}': {}", path_, status.what()));
 					throw lastFlushError_;
 				}
 
+				flushed += uptr.updatesCount;
 				uptr->Clear();
 				uptr.updatesCount = 0;
 
@@ -295,6 +373,10 @@ void AsyncStorage::flush(const StorageFlushOpts& opts) {
 			while (finishedUpdateChuncks_.size()) {
 				uptr = std::move(finishedUpdateChuncks_.front());
 				finishedUpdateChuncks_.pop_front();
+				const auto size = uptr->DataSize();
+				assertrx_dbg(finishedChunksSizeBytes_ >= size);
+				finishedChunksSizeBytes_ -= size;
+				asyncBatchesSize_.fetch_sub(size, std::memory_order_relaxed);
 				totalUpdatesCount_.fetch_sub(uptr.updatesCount, std::memory_order_release);
 
 				flushChunk(std::move(uptr));
@@ -306,6 +388,8 @@ void AsyncStorage::flush(const StorageFlushOpts& opts) {
 				if (currentUpdates) {
 					uptr = std::move(curUpdatesChunck_);
 					curUpdatesChunck_ = createUpdatesCollection();
+					assertrx_dbg(finishedChunksSizeBytes_ == 0);
+					asyncBatchesSize_.store(0, std::memory_order_relaxed);
 					totalUpdatesCount_.store(0, std::memory_order_release);
 
 					flushChunk(std::move(uptr));
@@ -320,8 +404,21 @@ void AsyncStorage::flush(const StorageFlushOpts& opts) {
 	}
 }
 
+bool AsyncStorage::fitsCurrentChunk(std::string_view key, std::optional<std::string_view> value) const noexcept {
+	using datastorage::UpdatesCollection;
+	const auto size = curUpdatesChunck_->DataSize();
+	const auto overhead = value ? UpdatesCollection::kMaxPutOverhead : UpdatesCollection::kMaxRemoveOverhead;
+	// The limit may have been reduced while this chunk was active.
+	if (size >= flushChunkSizeBytes_ || overhead > flushChunkSizeBytes_ - size) {
+		return false;
+	}
+	const auto remaining = flushChunkSizeBytes_ - size - overhead;
+	return key.size() <= remaining && (!value || value->size() <= remaining - key.size());
+}
+
 void AsyncStorage::beginNewUpdatesChunk() {
 	finishedUpdateChuncks_.emplace_back(std::move(curUpdatesChunck_));
+	finishedChunksSizeBytes_ = asyncBatchesSize_.load(std::memory_order_relaxed);
 	curUpdatesChunck_ = createUpdatesCollection();
 }
 
@@ -339,9 +436,19 @@ AsyncStorage::UpdatesPtrT AsyncStorage::createUpdatesCollection() noexcept {
 	return ret;
 }
 
+size_t AsyncStorage::recycledChunksSizeBytes() const noexcept {
+	size_t total = 0;
+	for (const auto& chunk : recycled_) {
+		total += chunk->PeakDataSize();
+	}
+	return total;
+}
+
 void AsyncStorage::recycleUpdatesCollection(AsyncStorage::UpdatesPtrT&& uptr) noexcept {
 	assertrx(uptr.updatesCount == 0);
-	if (storage_ && recycled_.size() < kMaxRecycledChunks) {
+	const auto size = uptr->PeakDataSize();
+	if (storage_ && recycled_.size() < kMaxRecycledChunks && size <= kMaxRecycledChunkSizeBytes &&
+		size + recycledChunksSizeBytes() <= kMaxRecycledChunksSizeBytes) {
 		try {
 			recycled_.emplace_back(std::move(uptr));
 			// NOLINTBEGIN(bugprone-empty-catch)

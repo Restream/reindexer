@@ -1,6 +1,7 @@
 #include <ranges>
 #include <unordered_set>
 #include "core/cjson/jsonbuilder.h"
+#include "core/cjson/tagsmatcher.h"
 #include "core/payload/payloadiface.h"
 #include "reindexer_api.h"
 
@@ -14,6 +15,136 @@ using reindexer::PayloadValue;
 using reindexer::KeyValueType;
 using reindexer::Variant;
 using reindexer::VariantArray;
+
+TEST(TagsMatcher, EmptyJsonPathSegments) {
+	using reindexer::CanAddField_True;
+	reindexer::TagsMatcher tm;
+	const auto directPath = tm.path2tag("meta.code", CanAddField_True);
+	EXPECT_TRUE(tm.path2tag("meta..code").empty());
+	EXPECT_TRUE(tm.path2indexedtag("meta..code").empty());
+	const auto emptyTag = tm.name2tag("", CanAddField_True);
+	ASSERT_FALSE(emptyTag.IsEmpty());
+	const reindexer::TagsPath expected{directPath[0], emptyTag, directPath[1]};
+	EXPECT_EQ(tm.path2tag("meta..code"), expected);
+	EXPECT_NE(tm.path2tag("meta.code"), expected);
+
+	for (std::string_view name : {"meta..code", ".meta.", "meta...code", "."}) {
+		SCOPED_TRACE(name);
+		const auto path = tm.path2tag(name, CanAddField_True);
+		EXPECT_EQ(tm.Path2Name(path), name);
+		EXPECT_EQ(tm.path2tag(name), path);
+	}
+	for (const auto& [name, plainName] : {
+			 std::pair{"meta..items[1].code", "meta..items.code"},
+			 std::pair{".items[*].", ".items."},
+		 }) {
+		SCOPED_TRACE(name);
+		const auto path = tm.path2indexedtag(name, CanAddField_True);
+		EXPECT_EQ(tm.Path2Name(path), name);
+		EXPECT_EQ(path.GetTagsPath(), tm.path2tag(plainName));
+		EXPECT_EQ(tm.Path2Name(tm.path2indexedtag(name)), name);
+	}
+	EXPECT_TRUE(tm.path2tag("").empty());
+	EXPECT_TRUE(tm.path2indexedtag("").empty());
+}
+
+TEST(TagsMatcher, TagsmatchersMerge) {
+	using namespace reindexer;
+
+	std::vector<TagsMatcher> tms;
+
+	tms.emplace_back();	 // -V760
+	auto _ = tms.back().path2tag("id", CanAddField_True);
+	_ = tms.back().path2tag("string", CanAddField_True);
+	_ = tms.back().path2tag("data", CanAddField_True);
+	_ = tms.back().path2tag("data.value", CanAddField_True);
+
+	tms.emplace_back();
+	_ = tms.back().path2tag("id", CanAddField_True);
+	_ = tms.back().path2tag("string", CanAddField_True);
+	_ = tms.back().path2tag("data", CanAddField_True);
+	_ = tms.back().path2tag("data.value", CanAddField_True);
+	_ = tms.back().path2tag("additional_data", CanAddField_True);
+
+	tms.emplace_back();
+	_ = tms.back().path2tag("id", CanAddField_True);
+	_ = tms.back().path2tag("something_else", CanAddField_True);
+
+	tms.emplace_back();
+	_ = tms.back().path2tag("id", CanAddField_True);
+	_ = tms.back().path2tag("string", CanAddField_True);
+	_ = tms.back().path2tag("data", CanAddField_True);
+	_ = tms.back().path2tag("data.value", CanAddField_True);
+	_ = tms.back().path2tag("yet_another_additional_data", CanAddField_True);
+
+	auto resultTm = TagsMatcher::CreateMergedTagsMatcher(tms);
+
+	EXPECT_EQ(resultTm.name2tag("id"), 1_Tag);
+	EXPECT_EQ(resultTm.name2tag("string"), 2_Tag);
+	EXPECT_EQ(resultTm.name2tag("data"), 3_Tag);
+	EXPECT_EQ(resultTm.name2tag("value"), 4_Tag);
+	EXPECT_EQ(resultTm.name2tag("additional_data"), 5_Tag);
+	EXPECT_EQ(resultTm.name2tag("something_else"), 6_Tag);
+	EXPECT_EQ(resultTm.name2tag("yet_another_additional_data"), 7_Tag);
+
+	EXPECT_TRUE(tms[0].IsSubsetOf(resultTm));
+	EXPECT_TRUE(tms[1].IsSubsetOf(resultTm));
+	EXPECT_FALSE(tms[2].IsSubsetOf(resultTm));
+	EXPECT_FALSE(tms[3].IsSubsetOf(resultTm));
+}
+
+TEST_F(ReindexerApi, EmptyJsonPathSegments) {
+	for (int indexKind = 0; indexKind < 3; ++indexKind) {
+		const std::string ns = default_namespace + std::to_string(indexKind);
+		SCOPED_TRACE(ns);
+		rt.OpenNamespace(ns, StorageOpts().Enabled(false));
+		rt.AddIndex(ns, {"id", "hash", "int", IndexOpts().PK()});
+		const reindexer::IndexDef index{"code_idx", {"meta..code"}, "hash", "string", IndexOpts().Sparse(indexKind == 2)};
+		if (indexKind != 0) {
+			rt.AddIndex(ns, index);
+			rt.AddIndex(ns, index);
+		}
+		rt.UpsertJSON(ns, R"({"id":1,"":{"root":"first"},"meta":{"":{"code":"empty","values":[10,20]},"code":"direct"}})");
+		rt.UpsertJSON(ns, R"({"id":2,"meta":{"":{"code":"other"},"code":"empty"}})");
+
+		auto emptyKey = rt.Select(Query(ns).Where("meta..code", CondEq, "empty"));
+		ASSERT_EQ(emptyKey.Count(), 1);
+		auto item = emptyKey.begin().GetItem(false);
+		EXPECT_EQ(item["id"].Get<int>(), 1);
+		EXPECT_EQ(item["meta..code"].As<std::string>(), "empty");
+		EXPECT_EQ(item["meta.code"].As<std::string>(), "direct");
+		auto directKey = rt.Select(Query(ns).Where("meta.code", CondEq, "empty"));
+		ASSERT_EQ(directKey.Count(), 1);
+		EXPECT_EQ(directKey.begin().GetItem(false)["id"].Get<int>(), 2);
+		auto projected = rt.ExecSQL("SELECT meta..code FROM " + ns + " WHERE id = 1");
+		ASSERT_EQ(rt.GetSerializedQrItems(projected), std::vector<std::string>{R"({"meta":{"":{"code":"empty"}}})"});
+
+		ASSERT_EQ(rt.Update(Query(ns).Where("id", CondEq, 1).Set("meta..code", "updated").Set(".root", "updated_root")), 1);
+		ASSERT_EQ(rt.Update(Query(ns).Where("id", CondEq, 1).Set("meta..values[1]", 21)), 1);
+		ASSERT_EQ(rt.Update(Query(ns).Where("id", CondEq, 1).Set("computed", "meta..values[1] + 1", reindexer::HasExpression_True)), 1);
+		auto updated = rt.Select(Query(ns).Where("meta..code", CondEq, "updated"));
+		ASSERT_EQ(updated.Count(), 1);
+		item = updated.begin().GetItem(false);
+		EXPECT_EQ(item["meta.code"].As<std::string>(), "direct");
+		EXPECT_EQ(item[".root"].As<std::string>(), "updated_root");
+		EXPECT_EQ(item["computed"].As<int>(), 22);
+		const VariantArray values = item["meta..values"];
+		ASSERT_EQ(values.size(), 2);
+		EXPECT_EQ(values[0].As<int>(), 10);
+		EXPECT_EQ(values[1].As<int>(), 21);
+
+		ASSERT_EQ(rt.Update(Query(ns).Where("id", CondEq, 1).SetObject("meta", R"({"":{"code":"object"},"code":"direct"})")), 1);
+		auto replaced = rt.Select(Query(ns).Where("meta..code", CondEq, "object"));
+		ASSERT_EQ(replaced.Count(), 1);
+		EXPECT_EQ(replaced.begin().GetItem(false)["meta.code"].As<std::string>(), "direct");
+		if (indexKind != 0) {
+			rt.DropIndex(ns, "code_idx");
+			rt.AddIndex(ns, index);
+			rt.AddIndex(ns, index);
+			EXPECT_EQ(rt.Select(Query(ns).Where("code_idx", CondEq, "object")).Count(), 1);
+		}
+	}
+}
 
 TEST_F(ReindexerApi, GetValueByJsonPath) {
 	rt.OpenNamespace(default_namespace, StorageOpts().Enabled(false));

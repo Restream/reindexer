@@ -2,7 +2,6 @@
 
 #include "core/id_type.h"
 #include "core/nsselecter/distincthelpers.h"
-#include "core/type_consts.h"
 #include "estl/fast_hash_set.h"
 
 namespace reindexer {
@@ -26,14 +25,7 @@ public:
 	bool Compare(const PayloadValue& item, IdType rowId);
 	void ExcludeDistinctValues(const PayloadValue& item, IdType rowId);
 	reindexer::IsDistinct IsDistinct() const noexcept { return IsDistinct_True; }
-	bool IsIndexed() const noexcept {
-		for (const auto& f : fieldNames_) {
-			if (f == IndexValueType::SetByJsonPath) {
-				return false;
-			}
-		}
-		return true;
-	}
+	bool IsIndexed() const noexcept { return fieldNames_.Paths().empty(); }
 
 private:
 	void getData(const PayloadValue& item, std::vector<DistinctHelpers::DataType>& data, size_t& maxArraySize, IdType rowId);

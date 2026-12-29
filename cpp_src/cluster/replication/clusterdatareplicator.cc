@@ -21,7 +21,7 @@ ClusterDataReplicator::ClusterDataReplicator(ClusterDataReplicator::UpdatesQueue
 	  updatesQueue_(q),
 	  sharedSyncState_(s),
 	  thisNode_(thisNode),
-	  roleSwitcher_(sharedSyncState_, syncList_, thisNode, statsCollector_, log_) {}
+	  roleSwitcher_(updatesQueue_, sharedSyncState_, syncList_, thisNode, statsCollector_, log_) {}
 
 void ClusterDataReplicator::Configure(ClusterConfigData config) {
 	lock_guard lck(mtx_);
@@ -108,21 +108,23 @@ void ClusterDataReplicator::Run(const std::shared_ptr<NamespacesSyncScheduler>& 
 
 	updatesQueue_.ReinitSyncQueue(statsCollector_, std::optional<NsNamesHashSetT>(config_->namespaces), log_);
 	assertrx_dbg(sharedSyncState_.IsRaftCluster());
-	sharedSyncState_.Reset(1);
-	onRoleChanged(RaftInfo::Role::Candidate, -1);
+	sharedSyncState_.Reset();
+	roleSwitcher_.OnRoleChanged(RaftInfo::Role::Candidate, -1);
 
 	assert(replThreads_.empty());
 	ReplThreadConfig threadsConfig(baseConfig_.value(), config_.value());
 	for (size_t i = 0; i < threadsCount(); ++i) {
-		std::vector<std::pair<uint32_t, ClusterNodeConfig>> nodesShard;
+		ClusterReplThread::NodesList nodesShard;
 		nodesShard.reserve(nodes.size() / threadsCount() + 1);
 		for (size_t j = i; j < nodes.size(); j += threadsCount()) {
 			nodesShard.emplace_back(std::make_pair(j, nodes[j]));
 		}
 		if (nodesShard.size()) {
 			replThreads_.emplace_back(
-				baseConfig_->serverID, thisNode_, &config_->namespaces, updatesQueue_.GetSyncQueue(), nssSyncScheduler, sharedSyncState_,
-				syncList_, [this]() noexcept { restartElections_ = true; }, statsCollector_, log_);
+				baseConfig_->serverID, thisNode_, updatesQueue_.GetSyncQueue(), nssSyncScheduler,
+				ClusterThreadParam(&config_->namespaces, sharedSyncState_, syncList_,
+								   [this](uint64_t epoch) noexcept { roleSwitcher_.RequestElectionsRestart(epoch, restartElections_); }),
+				statsCollector_, log_);
 			replThreads_.back().Run(threadsConfig, std::move(nodesShard), config_->nodes.size());
 		}
 	}
@@ -155,11 +157,6 @@ void ClusterDataReplicator::Run(const std::shared_ptr<NamespacesSyncScheduler>& 
 			cfg.maxWALDepthOnForceSync = maxWALDepthOnForceSync;
 			cfg.syncThreads = syncThreads;
 			cfg.maxConcurrentSnapshotsPerNode = maxConcurrentSnapshotsPerNode;
-			cfg.onRoleSwitchDone = [this] {
-				for (auto& th : replThreads_) {
-					th.OnRoleSwitch();
-				}
-			};
 			std::vector<DSN> dsns;
 			dsns.reserve(nodes.size());
 			for (auto& node : nodes) {
@@ -175,7 +172,8 @@ void ClusterDataReplicator::Run(const std::shared_ptr<NamespacesSyncScheduler>& 
 void ClusterDataReplicator::Stop(bool resetConfig) {
 	lock_guard lck(mtx_);
 	stop();
-	if (resetConfig) {
+	if (resetConfig && config_) {
+		updatesQueue_.ReinitSyncQueue(statsCollector_, std::optional<NsNamesHashSetT>(), log_);
 		config_.reset();
 	}
 }
@@ -292,7 +290,7 @@ void ClusterDataReplicator::clusterControlRoutine(int serverId) {
 
 	RaftInfo raftInfo;
 	while (!terminate_) {
-		onRoleChanged(RaftInfo::Role::Candidate, raftInfo.role == RaftInfo::Role::Leader ? serverId : raftInfo.leaderId);
+		roleSwitcher_.OnRoleChanged(RaftInfo::Role::Candidate, raftInfo.role == RaftInfo::Role::Leader ? serverId : raftInfo.leaderId);
 		raftInfo.role = RaftInfo::Role::Candidate;
 		restartElections_ = false;
 
@@ -316,7 +314,7 @@ void ClusterDataReplicator::clusterControlRoutine(int serverId) {
 		newRaftInfo.leaderId = raftManager_.GetLeaderId();
 
 		if (newRaftInfo != raftInfo) {
-			onRoleChanged(newRaftInfo.role, newRaftInfo.role == RaftInfo::Role::Leader ? serverId : newRaftInfo.leaderId);
+			roleSwitcher_.OnRoleChanged(newRaftInfo.role, newRaftInfo.role == RaftInfo::Role::Leader ? serverId : newRaftInfo.leaderId);
 		}
 		raftInfo = newRaftInfo;
 
@@ -361,7 +359,7 @@ void ClusterDataReplicator::clusterControlRoutine(int serverId) {
 					raftManager_.FollowerStayReady(RaftManager::ClockT::now())) {
 					logWarn("{}: Leader was changed: {} -> {}", serverId, raftInfo.leaderId, curLeaderId);
 					raftInfo.leaderId = curLeaderId;
-					onRoleChanged(RaftInfo::Role::Follower, raftInfo.leaderId);
+					roleSwitcher_.OnRoleChanged(RaftInfo::Role::Follower, raftInfo.leaderId);
 				}
 			}
 		} while (!terminate_ && !restartElections_ && condPredicate());
@@ -381,8 +379,8 @@ void ClusterDataReplicator::handleClusterCommands(int serverId, const RaftInfo& 
 					try {
 						const bool demotedLeader = raftManager_.SetDesiredLeaderId(c.serverId);
 						restartElections_ = true;
-						onRoleChanged(RaftInfo::Role::Candidate,
-									  curRaftInfo.role == RaftInfo::Role::Leader ? serverId : raftManager_.GetLeaderId());
+						roleSwitcher_.OnRoleChanged(RaftInfo::Role::Candidate,
+													curRaftInfo.role == RaftInfo::Role::Leader ? serverId : raftManager_.GetLeaderId());
 						// AwaitPingRoutines only after Candidate is published (writable drops immediately).
 						if (demotedLeader) {
 							raftManager_.AwaitPingRoutines();
@@ -402,8 +400,8 @@ void ClusterDataReplicator::handleClusterCommands(int serverId, const RaftInfo& 
 					// Restart election for followers only. Do not call this for leader to avoid working cluster break
 					if (curRaftInfo.role == RaftInfo::Role::Follower) {
 						restartElections_ = true;
-						onRoleChanged(RaftInfo::Role::Candidate,
-									  curRaftInfo.role == RaftInfo::Role::Leader ? serverId : raftManager_.GetLeaderId());
+						roleSwitcher_.OnRoleChanged(RaftInfo::Role::Candidate,
+													curRaftInfo.role == RaftInfo::Role::Leader ? serverId : raftManager_.GetLeaderId());
 					}
 				} catch (std::exception& e) {
 					err = std::move(e);
@@ -432,27 +430,11 @@ DSN ClusterDataReplicator::getManagementDsn(int id) const {
 	return {};
 }
 
-void ClusterDataReplicator::onRoleChanged(RaftInfo::Role to, int leaderId) {
-	RaftInfo info;
-	info.role = to;
-	info.leaderId = leaderId;
-	if (!terminate_) {
-		if (to == RaftInfo::Role::Leader) {
-			updatesQueue_.GetSyncQueue()->SetWritable(true, Error());
-		} else {
-			updatesQueue_.GetSyncQueue()->SetWritable(false,
-													  Error(errUpdateReplication, "Role was switched to {}", RaftInfo::RoleToStr(to)));
-		}
-	}
-	sharedSyncState_.SetRole(info);
-	roleSwitcher_.OnRoleChanged();
-}
-
 void ClusterDataReplicator::stop() {
 	if (isRunning()) {
+		roleSwitcher_.SetTerminationFlag(true);
 		raftManager_.SetTerminateFlag(true);
 		terminate_ = true;
-		roleSwitcher_.SetTerminationFlag(true);
 		for (auto& th : replThreads_) {
 			th.SendTerminate();
 		}
@@ -462,9 +444,6 @@ void ClusterDataReplicator::stop() {
 		raftThread_.join();
 		roleSwitchThread_.join();
 		replThreads_.clear();
-		updatesQueue_.GetSyncQueue()->SetWritable(false, Error(errUpdateReplication, "Cluster is not running"));
-		updatesQueue_.ReinitSyncQueue(statsCollector_, std::optional<NsNamesHashSetT>(), log_);
-		sharedSyncState_.SetTerminated();
 		syncList_.Clear();
 		statsCollector_.Clear();
 

@@ -1,3 +1,4 @@
+#include <future>
 #include "core/cjson/jsonbuilder.h"
 #include "gtests/tests/gtest_cout.h"
 #include "sharding_extras_api.h"
@@ -11,14 +12,32 @@ using namespace reindexer;
 
 TEST_F(ShardingExtrasApi, LargeProxiedSelects) {
 	// Check if qr streaming works (size of 21k item per shard does not allow to recieve all the data right after first request)
-	const size_t kShardDataCount = 21000;
-	fast_hash_map<int, std::string> insertedItemsById;
-
+	constexpr size_t kShardDataCount = 21'000;
 	InitShardingConfig cfg;
 	cfg.nodesInCluster = 1;
-	cfg.rowsInTableOnShard = kShardDataCount;
-	cfg.insertedItemsById = &insertedItemsById;
+	cfg.rowsInTableOnShard = 0;
 	Init(std::move(cfg));
+	ASSERT_FALSE(HasFatalFailure());
+
+	using Items = fast_hash_map<int, std::string>;
+	std::vector<std::future<Items>> fills;
+	fills.reserve(kShards);
+	for (size_t shard = 0; shard < kShards; ++shard) {
+		fills.emplace_back(std::async(std::launch::async, [this, shard] {
+			Items items;
+			items.reserve(kShardDataCount);
+			Fill(default_namespace, shard, shard * kShardDataCount, kShardDataCount, &items);
+			return items;
+		}));
+	}
+	Items insertedItemsById;
+	insertedItemsById.reserve(kShardDataCount * kShards);
+	for (auto& fill : fills) {
+		auto items = fill.get();
+		ASSERT_EQ(items.size(), kShardDataCount);
+		insertedItemsById.insert(items.begin(), items.end());
+	}
+	ASSERT_EQ(insertedItemsById.size(), kShardDataCount * kShards);
 	TestCout() << "Init done" << std::endl;
 
 	// Distributed qr

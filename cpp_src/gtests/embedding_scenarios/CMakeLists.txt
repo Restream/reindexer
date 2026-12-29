@@ -43,8 +43,6 @@ function(rx_add_embedding_scenario NAME)
 endfunction()
 
 rx_add_embedding_scenario(absent LIBRARY "${EMBEDDING_MISSING_LIB}")
-# A configuration mistake and a missing library at once: the mistake has to win.
-rx_add_embedding_scenario(invalid_config_without_library LIBRARY "${EMBEDDING_MISSING_LIB}")
 # The override is present but empty, which is a configuration mistake rather than a request for the platform name. Only on POSIX: on
 # Windows an environment variable set to an empty string does not exist, so this branch of the loader is unreachable there.
 if (NOT WIN32)
@@ -58,9 +56,16 @@ rx_add_embedding_scenario(null_member LIBRARY "$<TARGET_FILE:embedding_stub_null
 rx_add_embedding_scenario(valid LIBRARY "$<TARGET_FILE:embedding_stub>")
 # A table larger than the required prefix, as a module built from a newer header reports it: the known prefix must still be accepted.
 rx_add_embedding_scenario(extended_abi LIBRARY "$<TARGET_FILE:embedding_stub_extended_abi>")
-# The first loaded model fixes the process-wide thread count; a value out of range is refused by the call that passes it.
+# The first loaded model fixes the process-wide thread count.
 rx_add_embedding_scenario(first_load_wins LIBRARY "$<TARGET_FILE:embedding_stub>")
-rx_add_embedding_scenario(invalid_thread_count LIBRARY "$<TARGET_FILE:embedding_stub>")
+# The same through the model registry: each database passes its own configuration, and the first one to load a model wins.
+rx_add_embedding_scenario(registry_first_load_wins LIBRARY "$<TARGET_FILE:embedding_stub>")
+# Models uploaded with the stub and opened by another process without a library: they all go to Error and stay deletable. The first test
+# is a fixture of the second, so CTest orders them.
+rx_add_embedding_scenario(registry_prepare_models LIBRARY "$<TARGET_FILE:embedding_stub>")
+rx_add_embedding_scenario(registry_library_unavailable LIBRARY "${EMBEDDING_MISSING_LIB}")
+set_tests_properties(embedding_module.registry_prepare_models PROPERTIES FIXTURES_SETUP embedding_registry_models)
+set_tests_properties(embedding_module.registry_library_unavailable PROPERTIES FIXTURES_REQUIRED embedding_registry_models)
 # model_load before init. Needs its own process: in the common test binary something has already started the module.
 rx_add_embedding_scenario(abi_load_before_init LIBRARY "$<TARGET_FILE:embedding_stub>")
 # init with no options at all. Needs its own process: the one successful init of a process is spent on it.
@@ -72,6 +77,5 @@ rx_add_embedding_scenario(init_fails LIBRARY "$<TARGET_FILE:embedding_stub_init_
 rx_add_embedding_scenario(init_happens_once LIBRARY "$<TARGET_FILE:embedding_stub>")
 # Several threads race for the first load; nothing serializes them above the loader.
 rx_add_embedding_scenario(concurrent_first_load LIBRARY "$<TARGET_FILE:embedding_stub>")
-# The layer the facade adds: module statuses become Reindexer error codes, and the per-model configuration is refused before the ABI.
+# The layer the facade adds: module statuses become Reindexer error codes.
 rx_add_embedding_scenario(status_mapping LIBRARY "$<TARGET_FILE:embedding_stub>")
-rx_add_embedding_scenario(model_config_rejected LIBRARY "$<TARGET_FILE:embedding_stub>")

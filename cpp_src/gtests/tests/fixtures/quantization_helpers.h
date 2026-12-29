@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 #include <thread>
+#include <tuple>
 #include <unordered_set>
 #include "core/cjson/jsonbuilder.h"
 #include "core/definitions/indexdef.h"
@@ -171,8 +172,10 @@ template <reindexer::VectorMetric Metric, reindexer::MultithreadingMode mode = r
 	using reindexer::IndexOpts;
 	using reindexer::FloatVectorIndexOpts;
 
-	auto fvBfOpts = FloatVectorIndexOpts{}.SetDimension(kDimension).SetStartSize(kHNSWMaxSize).SetMetric(Metric).SetMultithreading(mode);
-	auto fvHnswOpts = FloatVectorIndexOpts{fvBfOpts}.SetM(kM).SetEfConstruction(kEfConstruction);
+	FloatVectorIndexOpts fvBfOpts{};
+	std::ignore = fvBfOpts.SetDimension(kDimension).SetStartSize(kHNSWMaxSize).SetMetric(Metric).SetMultithreading(mode);
+	auto fvHnswOpts = fvBfOpts;
+	std::ignore = fvHnswOpts.SetM(kM).SetEfConstruction(kEfConstruction);
 
 	api.OpenNamespace(nsName);
 

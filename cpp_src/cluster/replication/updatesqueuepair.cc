@@ -91,9 +91,10 @@ template <typename ContainerT>
 void UpdatesQueuePair<T>::ReinitSyncQueue(ReplicationStatsCollector statsCollector, std::optional<ContainerT>&& allowList,
 										  const Logger& l) {
 	lock_guard lck(mtx_);
-	const auto maxDataSize = syncQueue_->MaxDataSize;
-	syncQueue_ = std::make_shared<QueueT>(maxDataSize, statsCollector);
-	syncQueue_->Init(std::move(allowList), &l);
+	auto queue = std::make_shared<QueueT>(syncQueue_->MaxDataSize, statsCollector);
+	queue->Init(std::move(allowList), &l);
+	queue->SetWritable(false, Error(errUpdateReplication, "RAFT leader role has not been applied"));
+	syncQueue_ = std::move(queue);
 }
 
 template <typename T>

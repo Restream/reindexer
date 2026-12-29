@@ -8,6 +8,7 @@
 #include "core/system_ns_names.h"
 #include "gtests/tests/gtest_cout.h"
 #include "quantization_helpers.h"
+#include "tools/fsops.h"
 #include "vendor/gason/gason.h"
 
 namespace reindexer_tests {
@@ -1413,7 +1414,7 @@ TEST_F(CascadeReplicationApi, SynchronizeReplicationRolesViaConfigAction) {
 	ASSERT_TRUE(item.FromJSON(action).ok());
 	const auto err = cluster.Get(1)->api.reindexer->Upsert(kConfigNamespace, item);
 	EXPECT_EQ(err.code(), errLogic) << err.what();
-	EXPECT_STREQ(err.what(), "Replication roles can only be synchronized on async replication leader");
+	EXPECT_STREQ(err.what(), "Replication role synchronization requires outgoing replication targets");
 }
 
 TEST_F(CascadeReplicationApi, SynchronizeReplicationRolesForMixedConfiguration) {
@@ -1444,6 +1445,7 @@ TEST_F(CascadeReplicationApi, SynchronizeReplicationRolesForMixedConfiguration) 
 	}
 	ASSERT_NO_FATAL_FAILURE(WaitSync(cluster.Get(4), cluster.Get(1), foreign));
 	ASSERT_NO_FATAL_FAILURE(WaitSync(cluster.Get(1), cluster.Get(5), removed));
+	ASSERT_NO_FATAL_FAILURE(SynchronizeReplicationRoles(cluster.Get(1)));
 	auto config{cluster.Get(0)->GetServerConfig(ServerControl::ConfigType::Namespace)};
 	config.namespaces.clear();
 	cluster.Get(0)->SetReplicationConfig(config);
@@ -1516,6 +1518,10 @@ TEST_F(CascadeReplicationApi, SynchronizeReplicationRolesWithUnavailableNodes) {
 	auto config{cluster.Get(0)->GetServerConfig(ServerControl::ConfigType::Namespace)};
 	config.namespaces = {active};
 	cluster.Get(0)->SetReplicationConfig(config);
+	// The reconfiguration schedules an asynchronous role reset, which could reach a follower restarted below.
+	// Role sync tasks are executed sequentially, so this synchronous action returns only after the automatic reset
+	// has failed on the unavailable followers. With all followers down, the action itself does not reset anything.
+	ASSERT_NO_FATAL_FAILURE(SynchronizeReplicationRoles(cluster.Get(0)));
 	for (size_t node : {1, 3}) {
 		cluster.InitServer(node, dbPath + std::to_string(node), "db", true);
 		ASSERT_NO_FATAL_FAILURE(WaitSync(cluster.Get(0), cluster.Get(node), active));
@@ -2418,11 +2424,14 @@ TEST_F(CascadeReplicationApi, ReplTokensNegativeTest) {
 
 	WaitSync(leader, follower, ns1.nsName_);
 
+	ASSERT_NO_FATAL_FAILURE(follower->SetTxAlwaysCopySize(1, ns1.nsName_));
+
 	auto leaderToken = randStringAlph(20);
 	auto wrongLeaderToken = randStringAlph(20);
 	UpdateReplicationConfigs(leader, leaderToken, {});
 	UpdateReplicationConfigs(follower, {}, wrongLeaderToken);
 
+	ASSERT_NO_FATAL_FAILURE(ns1.AddRowsTx(leader, 100000, 1, 0));
 	ns1.AddRows(leader, 100, 100);
 
 	const auto deadlineCount = 10;
@@ -2456,6 +2465,7 @@ TEST_F(CascadeReplicationApi, ReplTokensNegativeTest) {
 		ASSERT_EQ(lastErrorCode, errReplParams);
 		auto errMsg = (*it)["last_error"]["message"].As<std::string>();
 		ASSERT_TRUE(errMsg.starts_with("Different replication tokens on leader and follower for namespace 'ns1'.")) << errMsg;
+		ASSERT_EQ(follower->api.Select(Query(ns1.nsName_)).Count(), 100);
 		break;
 	}
 	follower->UpdateConfigReplTokens(NsNamesHashMapT<std::string>{{NamespaceName(ns1.nsName_), leaderToken}});

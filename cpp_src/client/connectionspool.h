@@ -1,7 +1,7 @@
 #pragma once
 
+#include <deque>
 #include "client/rpcclient.h"
-#include "estl/shared_mutex.h"
 
 namespace reindexer {
 namespace client {

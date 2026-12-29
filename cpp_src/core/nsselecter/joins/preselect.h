@@ -2,10 +2,12 @@
 
 #include <optional>
 #include "core/cjson/tagsmatcher.h"
+#include "core/keyvalue/key_string.h"
 #include "core/namespace/namespacename.h"
 #include "core/nsselecter/selectiteratorcontainer.h"
 #include "core/payload/payloadiface.h"
 #include "core/queryresults/itemref.h"
+#include "estl/h_vector.h"
 
 namespace reindexer::joins {
 
@@ -15,7 +17,6 @@ struct [[nodiscard]] PreSelectProperties {
 
 	bool isLimitExceeded = false;
 	bool isUnorderedIndexSort = false;
-	bool btreeIndexOptimizationEnabled = false;
 	int64_t qresMaxIterations{0};
 	const int64_t maxIterationsIdSetPreSelect;
 };
@@ -25,7 +26,6 @@ struct [[nodiscard]] PreSelect {
 		DisabledByCompositeIndex,
 		DisabledByJoinedFieldSort,
 		DisabledByNestedJoin,
-		DisabledByArithmeticExpression,
 		Enabled
 	};
 
@@ -58,7 +58,6 @@ struct [[nodiscard]] PreSelect {
 				}
 			}
 		}
-		bool Locked() const noexcept { return locked_; }
 		void Lock() {
 			assertrx_throw(!locked_);
 			for (size_t i = 0; i < Size(); ++i) {
@@ -88,6 +87,7 @@ struct [[nodiscard]] PreSelect {
 	using PreSelectT = std::variant<IdSetPlain, SelectIteratorContainer, Values>;
 	using Ptr = std::shared_ptr<PreSelect>;
 	using CPtr = std::shared_ptr<const PreSelect>;
+	h_vector<key_string, 1> compositeStrings;
 	PreSelectT payload;
 	bool enableSortOrders = false;
 	bool btreeIndexOptimizationEnabled = true;
@@ -97,13 +97,12 @@ struct [[nodiscard]] PreSelect {
 	std::string explainPreSelect;
 };
 
-enum class [[nodiscard]] PreSelectMode { Empty, Build, Execute, ForInsertion, InsertionRejected };
+enum class [[nodiscard]] PreSelectMode { Execute, ForInsertion, InsertionRejected };
 
 class [[nodiscard]] PreSelectBuildCtx {
 public:
 	explicit PreSelectBuildCtx(PreSelect::Ptr r) noexcept : result_{std::move(r)} {}
 	PreSelect& Result() & noexcept { return *result_; }
-	PreSelectMode Mode() const noexcept { return PreSelectMode::Build; }
 	const PreSelect::Ptr& ResultPtr() const& noexcept { return result_; }
 	auto ResultPtr() const&& = delete;
 
@@ -122,22 +121,17 @@ public:
 		assertrx_dbg(mode_ == PreSelectMode::ForInsertion);
 		return mainQueryMaxIterations_;
 	}
-	const PreSelect::CPtr& ResultPtr() const& noexcept { return result_; }
 	void Reject() {
 		assertrx_dbg(mode_ == PreSelectMode::ForInsertion);
 		mode_ = PreSelectMode::InsertionRejected;
 	}
 
 	auto Result() const&& = delete;
-	auto ResultPtr() const&& = delete;
 
 private:
 	PreSelect::CPtr result_;
 	PreSelectMode mode_;
 	int mainQueryMaxIterations_{0};
 };
-
-template <typename T>
-inline constexpr bool IsPreSelectBuildCtx = std::same_as<std::remove_cvref_t<T>, PreSelectBuildCtx>;
 
 }  // namespace reindexer::joins

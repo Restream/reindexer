@@ -1,6 +1,7 @@
 #pragma once
 
 #include <limits>
+// NOLINTNEXTLINE(misc-include-cleaner)
 #include <memory>
 
 namespace reindexer {

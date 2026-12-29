@@ -10,15 +10,14 @@ bool DebugRank::Process(ItemRef& res, const PayloadType& plType, const FtFuncStr
 	if (!func.funcArgs.empty()) {
 		throw Error(errParams, "'debug_rank()' does not expect any arguments, but got {}", func.funcArgs.size());
 	}
-	if (!func.ctx || func.ctx->Type() != FtCtxType::kFtAreaDebug) {
+	if (!func.ctx || func.ctx->type != FtCtxType::kFtAreaDebug) {
 		return false;
 	}
 	if (!func.tagsPath.empty()) {
 		throw Error(errConflict, "SetByJsonPath is not implemented yet!");
 	}
 
-	FtCtx::Ptr ftctx = reindexer::static_ctx_pointer_cast<FtCtx>(func.ctx);
-	FtCtxAreaData<AreaDebug>& dataFtCtx = *(reindexer::static_ctx_pointer_cast<FtCtxAreaData<AreaDebug>>(ftctx->GetData()));
+	FtCtxAreaData<AreaDebug>& dataFtCtx = *(reindexer::static_ctx_pointer_cast<FtCtxAreaData<AreaDebug>>(func.ctx));
 	if (!dataFtCtx.holders.has_value()) {
 		return false;
 	}
@@ -60,7 +59,7 @@ bool DebugRank::Process(ItemRef& res, const PayloadType& plType, const FtFuncStr
 
 		const std::string_view data = std::string_view(p_string(kr[arrIdx]));
 		std::string resultString;
-		auto splitterTask = ftctx->GetData()->splitter->CreateTask();
+		auto splitterTask = dataFtCtx.splitter->CreateTask();
 		splitterTask->SetText(data);
 
 		static const std::string_view startString = "<!>";

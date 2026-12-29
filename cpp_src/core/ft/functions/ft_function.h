@@ -1,4 +1,6 @@
 #pragma once
+#include <utility>
+#include <vector>
 #include "core/ft/ftctx.h"
 #include "core/function/function_parser.h"
 #include "core/namespace/ns_ft_func_interface.h"
@@ -23,9 +25,8 @@ struct [[nodiscard]] FtFuncStruct : public functions::ParsedFunction {
 	explicit FtFuncStruct(functions::ParsedFunction&&);
 
 	FtFuncVariant func{std::in_place_type<FuncNone>};
-	FtCtx::Ptr ctx;
+	FtCtxData::Ptr ctx;
 	TagsPath tagsPath;
-	int indexNo = IndexValueType::NotSet;
 	int fieldNo = 0;
 };
 
@@ -42,27 +43,15 @@ public:
 	/// @param stringsHolder - Holder for temporary strings
 	/// @return bool - result of performing operation.
 	bool ProcessItem(ItemRef& res, const PayloadType& pl_type, std::vector<key_string>& stringsHolder);
-	/// Creates context of function for certain index.
-	/// @param nm - interface to the namespace indexes' metadata.
-	/// @param indexNo - number of index.
-	/// @return pointer to a function context or null if some error happened.
-	FtCtx::Ptr CreateCtx(NsFtFuncInterface nm, int indexNo, const RanksHolder::Ptr&);
-	bool Empty() const noexcept;
+	FtCtxData::Ptr CreateCtx(NsFtFuncInterface nm, int indexNo, const FtCtxData::Ptr& cached);
+	bool Empty() const noexcept { return functions_.empty(); }
 
 private:
-	FtCtx::Ptr createCtx(NsFtFuncInterface nm, FtFuncStruct& data, FtCtx::Ptr ctx, IndexType index_type, const RanksHolder::Ptr&);
 	void createFunc(NsFtFuncInterface nm, FtFuncStruct&&);
-	FtCtx::Ptr createFuncForRank(NsFtFuncInterface nm, int indexNo, const RanksHolder::Ptr&);
+	FtFuncStruct* findFunction(FieldsSet::Field) noexcept;
 
-	/// Containers of functions by index number.
-	RHashMap<int, FtFuncStruct> functions_;
-
-	/// You won't find these fields in the list of regular indexes
-	/// (for example in PayloadType or ns_->indexes), you can only
-	/// access them by Set/GetByJsonPath in PayloadIFace.
-	/// Their numbering starts right after the regular indexes of the namespace
-	const int cjsonFieldIdxBase_;
-	int currCjsonFieldIdx_;
+	// JSON-path fields use SetByJsonPath as the index and keep the path in the function.
+	std::vector<std::pair<int, FtFuncStruct>> functions_;
 };
 
 /// Keeps all the select functions for each namespace.

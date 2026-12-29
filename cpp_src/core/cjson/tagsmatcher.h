@@ -48,12 +48,12 @@ public:
 		auto res = path2tag(jsonPath);
 		return res.empty() && canAdd ? impl_.clone()->path2tag(jsonPath, canAdd, wasUpdated_) : res;
 	}
-	IndexedTagsPath path2indexedtag(std::string_view jsonPath) const {
-		return jsonPath.empty() ? IndexedTagsPath() : impl_->path2indexedtag(jsonPath);
+	TagsPathWithSubscripts path2indexedtag(std::string_view jsonPath) const {
+		return jsonPath.empty() ? TagsPathWithSubscripts() : impl_->path2indexedtag(jsonPath);
 	}
-	IndexedTagsPath path2indexedtag(std::string_view jsonPath, CanAddField canAdd) {
+	TagsPathWithSubscripts path2indexedtag(std::string_view jsonPath, CanAddField canAdd) {
 		if (jsonPath.empty()) {
-			return IndexedTagsPath();
+			return TagsPathWithSubscripts();
 		}
 		auto res = impl_->path2indexedtag(jsonPath);
 		return res.empty() && canAdd ? impl_.clone()->path2indexedtag(jsonPath, canAdd, wasUpdated_) : res;
@@ -95,7 +95,8 @@ public:
 			impl_ = tmp;
 		}
 	}
-	std::string Path2Name(const TagsPath& tp) const { return impl_->Path2Name(tp); }
+	std::string Path2Name(TagsPathView tp) const { return impl_->Path2Name(tp); }
+	std::string Path2Name(TagsPathWithSubscriptsView path) const { return impl_->Path2Name(path); }
 	std::string_view SparseName(size_t n) const& { return impl_->SparseName(n); }
 	const std::vector<SparseIndexData>& SparseIndexes() const& noexcept { return impl_->SparseIndexes(); }
 	const SparseIndexData& SparseIndex(size_t n) const& { return impl_->SparseIndex(n); }

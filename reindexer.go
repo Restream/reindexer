@@ -137,22 +137,23 @@ func (nullLogger) Printf(level int, fmt string, msg ...any) {
 }
 
 var (
-	errNsNotFound          = bindings.NewError("rq: Namespace is not found", ErrCodeNotFound)
-	errNsExists            = bindings.NewError("rq: Namespace is already exists", ErrCodeParams)
-	errInvalidReflection   = bindings.NewError("rq: Invalid reflection type of index", ErrCodeParams)
-	errIteratorNotReady    = bindings.NewError("rq: Iterator not ready. Next() must be called before", ErrCodeLogic)
-	errJoinUnexpectedField = bindings.NewError("rq: Unexpected join field", ErrCodeParams)
-	ErrEmptyNamespace      = bindings.NewError("rq: empty namespace name", ErrCodeParams)
-	ErrEmptyFieldName      = bindings.NewError("rq: empty field name in filter", ErrCodeParams)
-	ErrEmptyAggFieldName   = bindings.NewError("rq: empty field name in aggregation", ErrCodeParams)
-	ErrCondType            = bindings.NewError("rq: cond type not found", ErrCodeParams)
-	ErrOpInvalid           = bindings.NewError("rq: op is invalid", ErrCodeParams)
-	ErrAggInvalid          = bindings.NewError("rq: agg is invalid", ErrCodeParams)
-	ErrNoPK                = bindings.NewError("rq: No pk field in struct", ErrCodeParams)
-	ErrWrongType           = bindings.NewError("rq: Wrong type of item", ErrCodeParams)
-	ErrMustBePointer       = bindings.NewError("rq: Argument must be a pointer to element, not element", ErrCodeParams)
-	ErrNotFound            = bindings.NewError("rq: Not found", ErrCodeNotFound)
-	ErrDeepCopyType        = bindings.NewError("rq: DeepCopy() returns wrong type", ErrCodeParams)
+	errNsNotFound           = bindings.NewError("rq: Namespace is not found", ErrCodeNotFound)
+	errNsExists             = bindings.NewError("rq: Namespace is already exists", ErrCodeParams)
+	errInvalidReflection    = bindings.NewError("rq: Invalid reflection type of index", ErrCodeParams)
+	errIteratorNotReady     = bindings.NewError("rq: Iterator not ready. Next() must be called before", ErrCodeLogic)
+	errJoinUnexpectedField  = bindings.NewError("rq: Unexpected join field", ErrCodeParams)
+	ErrEmptyNamespace       = bindings.NewError("rq: empty namespace name", ErrCodeParams)
+	ErrEmptyFieldName       = bindings.NewError("rq: empty field name in filter", ErrCodeParams)
+	ErrEmptyAggFieldName    = bindings.NewError("rq: empty field name in aggregation", ErrCodeParams)
+	ErrCondType             = bindings.NewError("rq: cond type not found", ErrCodeParams)
+	ErrOpInvalid            = bindings.NewError("rq: op is invalid", ErrCodeParams)
+	ErrAggInvalid           = bindings.NewError("rq: agg is invalid", ErrCodeParams)
+	ErrNoPK                 = bindings.NewError("rq: No pk field in struct", ErrCodeParams)
+	ErrWrongType            = bindings.NewError("rq: Wrong type of item", ErrCodeParams)
+	ErrMustBePointer        = bindings.NewError("rq: Argument must be a pointer to element, not element", ErrCodeParams)
+	ErrNotFound             = bindings.NewError("rq: Not found", ErrCodeNotFound)
+	ErrDeepCopyType         = bindings.NewError("rq: DeepCopy() returns wrong type", ErrCodeParams)
+	ErrJoinUnexpectedParent = bindings.NewError("rq: Object is not a join parent in the current iterator row", ErrCodeParams)
 )
 
 type Facet struct {
@@ -408,14 +409,15 @@ func (db *Reindexer) Query(namespace string) *Query {
 	return db.impl.query(namespace)
 }
 
-// ExecSQL make query to database. Query is a SQL statement.
-// Return Iterator.
+// ExecSQL executes a SQL query and returns an [Iterator].
+// In Reindexer WHERE clauses, OR has higher precedence than AND.
+// Use parentheses to group conditions explicitly.
 func (db *Reindexer) ExecSQL(query string) *Iterator {
 	return db.impl.execSQL(db.ctx, query)
 }
 
-// ExecSQLToJSON make query to database. Query is a SQL statement.
-// Return JSONIterator.
+// ExecSQLToJSON executes a SQL query and returns a [JSONIterator].
+// As in [Reindexer.ExecSQL], OR has higher precedence than AND in WHERE clauses.
 func (db *Reindexer) ExecSQLToJSON(query string) *JSONIterator {
 	return db.impl.execSQLToJSON(db.ctx, query)
 }
@@ -434,7 +436,9 @@ func (db *Reindexer) MustBeginTx(namespace string) *Tx {
 	return db.impl.mustBeginTx(db.ctx, namespace)
 }
 
-// QueryFrom - create query from DSL and execute it
+// QueryFrom builds a query from the JSON DSL.
+// In each filters array, OR has higher precedence than AND.
+// Use nested filters to group conditions explicitly.
 func (db *Reindexer) QueryFrom(d dsl.DSL) (*Query, error) {
 	return db.impl.queryFrom(&d)
 }

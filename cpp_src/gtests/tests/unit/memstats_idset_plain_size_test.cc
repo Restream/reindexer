@@ -1,16 +1,20 @@
 #include "core/idset/idset.h"
 #include "core/system_ns_names.h"
+#include "fmt/format.h"
 #include "reindexer_api.h"
 #include "tools/scope_guard.h"
 #include "vendor/gason/gason.h"
 
 namespace reindexer_tests {
 
+using MemStatsApi = ReindexerApi;
+
 namespace {
 
 struct [[nodiscard]] MemStatsSizes {
 	int64_t indexesSize = 0;
 	int64_t tagIdsetPlainSize = 0;
+	int64_t tagDataSize = 0;
 	bool foundTagIndex = false;
 	std::string json;
 };
@@ -31,13 +35,14 @@ MemStatsSizes ReadTagIndexMemStats(reindexer::Reindexer& rx, std::string_view ns
 		if (idx["name"].As<std::string_view>() == tagField) {
 			out.foundTagIndex = true;
 			out.tagIdsetPlainSize = idx["idset_plain_size"].As<int64_t>();
+			out.tagDataSize = idx["data_size"].As<int64_t>();
 			break;
 		}
 	}
 	return out;
 }
 
-void FillSharedTagNs(ReindexerApi& api, std::string_view ns, std::string_view idField, std::string_view tagField, size_t items,
+void FillSharedTagNs(MemStatsApi& api, std::string_view ns, std::string_view idField, std::string_view tagField, size_t items,
 					 int sharedTag) {
 	for (size_t i = 0; i < items; ++i) {
 		auto item = api.NewItem(ns);
@@ -49,9 +54,71 @@ void FillSharedTagNs(ReindexerApi& api, std::string_view ns, std::string_view id
 
 }  // namespace
 
+TEST_F(MemStatsApi, AfterDuplicatePkUpdate) {
+	using reindexer::IndexDef;
+	using reindexer::IndexOpts;
+	using reindexer::Query;
+
+	// Keep background optimization from changing the memory counters under test.
+	ASSERT_GT(
+		rt.Update(Query(reindexer::kConfigNamespace).Set("namespaces[*].optimization_sort_workers", 0).Where("type", CondEq, "namespaces")),
+		0);
+
+	for (const auto indexType : {"hash", "tree"}) {
+		for (const auto collateMode : {CollateNone, CollateNumeric}) {
+			for (const bool updateAll : {false, true}) {
+				SCOPED_TRACE(fmt::format("type={}, collate={}, update all={}", indexType, int(collateMode), updateAll));
+				const auto ns = fmt::format("memstats_duplicate_pk_{}_{}_{}", indexType, int(collateMode), updateAll);
+				rt.OpenNamespace(ns, StorageOpts().Enabled(false));
+				rt.AddIndex(ns, IndexDef{"id", indexType, "string", IndexOpts().PK().SetCollateMode(collateMode)});
+				rt.UpsertJSON(ns, R"({"id":"first"})");
+				rt.UpsertJSON(ns, R"({"id":"second"})");
+
+				const auto before = ReadTagIndexMemStats(*rt.reindexer, ns, "id");
+				ASSERT_TRUE(before.foundTagIndex);
+				ASSERT_GT(before.tagIdsetPlainSize, 0);
+				auto expectedDataSize = before.tagDataSize;
+				for (int attempt = 0; attempt < 5; ++attempt) {
+					SCOPED_TRACE(attempt);
+					Query query(ns);
+					if (updateAll) {
+						query.Set("id", "while college want coach significant").Limit(5);
+					} else {
+						query.Where("id", CondEq, "first").Set("id", "second");
+					}
+					QueryResults qr;
+					const auto err = rt.UpdateErr(query, qr);
+					ASSERT_EQ(err.code(), errLogic) << err.what();
+
+					const auto after = ReadTagIndexMemStats(*rt.reindexer, ns, "id");
+					SCOPED_TRACE(after.json);
+					ASSERT_TRUE(after.foundTagIndex);
+					ASSERT_EQ(after.tagIdsetPlainSize, before.tagIdsetPlainSize);
+					ASSERT_GE(after.tagDataSize, 0);
+					if (updateAll && attempt == 0) {
+						// A bulk update can change the first row before the second row hits the duplicate PK.
+						expectedDataSize = after.tagDataSize;
+					}
+					ASSERT_EQ(after.tagDataSize, expectedDataSize);
+					ASSERT_EQ(rt.Select(Query(ns)).Count(), 2);
+					ASSERT_EQ(rt.Select(Query(ns).Where("id", CondEq, "second")).Count(), 1);
+				}
+
+				rt.UpsertJSON(ns, R"({"id":"third"})");
+				ASSERT_EQ(Delete(Query(ns)), 3);
+				const auto afterDelete = ReadTagIndexMemStats(*rt.reindexer, ns, "id");
+				SCOPED_TRACE(afterDelete.json);
+				ASSERT_TRUE(afterDelete.foundTagIndex);
+				EXPECT_EQ(afterDelete.tagIdsetPlainSize, 0);
+				EXPECT_EQ(afterDelete.tagDataSize, 0);
+			}
+		}
+	}
+}
+
 // Regression: IdSet::Add clear() frees plain heap under wlock; Commit under rlock rebuilds it;
 // memStat must account for that delta so Delete cannot underflow idset_plain_size (#2384).
-TEST_F(ReindexerApi, MemStatsIdsetPlainSizeAfterBtreeCommit) {
+TEST_F(MemStatsApi, IdsetPlainSizeAfterBtreeCommit) {
 	using reindexer::IndexOpts;
 	using reindexer::Query;
 	using reindexer::kMaxPlainIdsetSize;
@@ -89,7 +156,7 @@ TEST_F(ReindexerApi, MemStatsIdsetPlainSizeAfterBtreeCommit) {
 	}
 }
 
-TEST_F(ReindexerApi, MemStatsIdsetPlainSizeAfterSetSortedIdxCount) {
+TEST_F(MemStatsApi, IdsetPlainSizeAfterSetSortedIdxCount) {
 	using reindexer::IndexOpts;
 	using reindexer::Query;
 	using reindexer::IndexDef;
@@ -124,7 +191,7 @@ TEST_F(ReindexerApi, MemStatsIdsetPlainSizeAfterSetSortedIdxCount) {
 
 // Logical clone (ns copy on TX) must preserve idsetPlainSizeBytes_ for copied idx_map
 // (minus pkSortedIds_ contribution, which is not copied on Logical).
-TEST_F(ReindexerApi, MemStatsIdsetPlainSizeAfterLogicalClone) {
+TEST_F(MemStatsApi, IdsetPlainSizeAfterLogicalClone) {
 	using reindexer::IndexOpts;
 	using reindexer::Query;
 	using reindexer::kConfigNamespace;

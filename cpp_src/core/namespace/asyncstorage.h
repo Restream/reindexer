@@ -1,7 +1,9 @@
 #pragma once
 
+#include <chrono>
 #include <deque>
 #include <map>
+#include <memory>
 #include <numeric>
 #include <optional>
 #include <span>
@@ -18,6 +20,7 @@
 #include "estl/mutex.h"
 #include "estl/shared_mutex.h"
 #include "estl/tagged_mutex.h"
+#include "namespacestat.h"
 #include "tools/assertrx.h"
 #include "tools/clock.h"
 #include "tools/flagguard.h"
@@ -51,6 +54,25 @@ private:
 	uint8_t opts_ = 0;
 };
 
+class [[nodiscard]] FlushPerfCounter {
+public:
+	using Clock = steady_clock_w;
+	void Hit(std::chrono::microseconds latency, uint64_t updates, Clock::time_point now) noexcept;
+	FlushPerfStat Get(Clock::time_point now = Clock::now()) noexcept;
+	void Reset() noexcept;
+
+private:
+	void lap(Clock::time_point now) noexcept RX_REQUIRES(mtx_);
+
+	mutex mtx_;
+	std::chrono::microseconds totalTime_ RX_GUARDED_BY(mtx_){0};
+	size_t calcHitCount_ RX_GUARDED_BY(mtx_) = 0;
+	std::chrono::microseconds calcTime_ RX_GUARDED_BY(mtx_){0};
+	size_t calcFlushedUpdatesCount_ RX_GUARDED_BY(mtx_) = 0;
+	Clock::time_point calcStartTime_ RX_GUARDED_BY(mtx_) = Clock::now();
+	FlushPerfStat stats_ RX_GUARDED_BY(mtx_);
+};
+
 class [[nodiscard]] AsyncStorage {
 	using Mutex = MarkedMutex<mutex, MutexMark::AsyncStorage>;
 	using FlushMutex = TaggedMutex<Mutex, 0>;
@@ -70,6 +92,11 @@ public:
 	struct [[nodiscard]] Status {
 		bool isEnabled = false;
 		Error err;
+	};
+
+	struct [[nodiscard]] BatchStats {
+		size_t bytes;
+		size_t updates;
 	};
 
 	class [[nodiscard]] ConstCursor {
@@ -95,11 +122,15 @@ public:
 			: ConstCursor(std::move(lck), std::move(c)), storage_(&storage) {}
 
 		void RemoveThisKey(const StorageOpts& opts) {
-			assertrx(ConstCursor::lck_.owns_lock());
+			assertStorageLock();
 			storage_->modifySync<ModifyOp::Remove>(opts, ConstCursor::c_->Key());
 		}
 
 	private:
+		void assertStorageLock() const noexcept RX_ASSERT_CAPABILITY(storage_->storageMtx_) {
+			assertrx(lck_.owns_lock() && lck_.mutex() == &storage_->storageMtx_);
+		}
+
 		AsyncStorage* storage_ = nullptr;
 	};
 
@@ -202,6 +233,11 @@ public:
 	AdviceGuardT AdviceBatching() noexcept { return AdviceGuardT(batchingAdvices_); }
 	void SetForceFlushLimit(uint32_t limit) noexcept { forceFlushLimit_.store(limit, std::memory_order_relaxed); }
 
+	void SetFlushChunkSizeBytes(size_t limit) noexcept RX_REQUIRES(!storageMtx_) {
+		lock_guard lck(storageMtx_);
+		flushChunkSizeBytes_ = limit;
+	}
+
 	void WithProxy(bool withProxy) noexcept {
 		withProxy_ = withProxy;
 		if (!withProxy) {
@@ -210,10 +246,18 @@ public:
 	}
 	bool WithProxy() const noexcept { return withProxy_; }
 	size_t GetProxyMemStat() const noexcept { return proxy_.AllocatedSize(); }
+	BatchStats GetBatchStats() const noexcept {
+		const auto updates = totalUpdatesCount_.load(std::memory_order_acquire);
+		return {updates ? asyncBatchesSize_.load(std::memory_order_relaxed) : 0, updates};
+	}
+	FlushPerfStat GetFlushPerfStat() const noexcept { return flushPerf_->Get(); }
+	void ResetPerfStat() noexcept { flushPerf_->Reset(); }
 
 private:
 	enum class [[nodiscard]] ModifyOp { Write, Remove };
 	constexpr static uint32_t kMaxRecycledChunks = 3;
+	constexpr static size_t kMaxRecycledChunkSizeBytes = 8 * 1024 * 1024;
+	constexpr static size_t kMaxRecycledChunksSizeBytes = 16 * 1024 * 1024;
 	class [[nodiscard]] UpdatesPtrT : public datastorage::UpdatesCollection::Ptr {
 	public:
 		using BaseT = datastorage::UpdatesCollection::Ptr;
@@ -251,12 +295,13 @@ private:
 	void stageSysRecords(std::span<const SysRecordUpdate>) RX_REQUIRES(storageMtx_);
 	void writeSysRecords(const SysRecordUpdates&) RX_REQUIRES(storageMtx_);
 	void flushPendingSysRecords() RX_REQUIRES(storageMtx_);
-	void clearUpdates();
+	void clearUpdates() RX_REQUIRES(flushMtx_, storageMtx_);
 	void flush(const StorageFlushOpts& opts) RX_REQUIRES(flushMtx_, !storageMtx_);
-	void beginNewUpdatesChunk();
+	void beginNewUpdatesChunk() RX_REQUIRES(storageMtx_);
+	bool fitsCurrentChunk(std::string_view key, std::optional<std::string_view> value) const noexcept RX_REQUIRES(storageMtx_);
 
 	template <ModifyOp op>
-	void modifyAsyncImpl(std::string_view k, std::optional<std::string_view> v = std::nullopt) {
+	void modifyAsyncImpl(std::string_view k, std::optional<std::string_view> v = std::nullopt) RX_REQUIRES(storageMtx_) {
 		if constexpr (op == ModifyOp::Write) {
 			// NOLINTNEXTLINE (bugprone-unchecked-optional-access)
 			curUpdatesChunck_->Put(k, *v);
@@ -268,7 +313,8 @@ private:
 	}
 
 	template <ModifyOp op>
-	Error modifySyncImpl(const StorageOpts& opts, std::string_view k, std::optional<std::string_view> v = std::nullopt) {
+	Error modifySyncImpl(const StorageOpts& opts, std::string_view k, std::optional<std::string_view> v = std::nullopt)
+		RX_REQUIRES(storageMtx_) {
 		throwOnStorageCopy();
 
 		Error err;
@@ -286,18 +332,24 @@ private:
 	}
 
 	template <ModifyOp op>
-	void modifyAsync(std::string_view k, std::optional<std::string_view> v = std::nullopt) {
+	void modifyAsync(std::string_view k, std::optional<std::string_view> v = std::nullopt) RX_REQUIRES(storageMtx_) {
 		if (storage_) {
-			totalUpdatesCount_.fetch_add(1, std::memory_order_release);
+			if (flushChunkSizeBytes_ && curUpdatesChunck_.updatesCount && !fitsCurrentChunk(k, v)) {
+				beginNewUpdatesChunk();
+			}
 			modifyAsyncImpl<op>(k, v);
-			if (++curUpdatesChunck_.updatesCount == kFlushChunckSize) {
+			const auto size = curUpdatesChunck_->DataSize();
+			asyncBatchesSize_.store(finishedChunksSizeBytes_ + size, std::memory_order_relaxed);
+			totalUpdatesCount_.fetch_add(1, std::memory_order_release);
+			if (++curUpdatesChunck_.updatesCount == kFlushChunckSize || (flushChunkSizeBytes_ && size >= flushChunkSizeBytes_)) {
 				beginNewUpdatesChunk();
 			}
 		}
 	}
 
 	template <ModifyOp op>
-	void modifySync(const StorageOpts& opts, std::string_view k, std::optional<std::string_view> v = std::nullopt) {
+	void modifySync(const StorageOpts& opts, std::string_view k, std::optional<std::string_view> v = std::nullopt)
+		RX_REQUIRES(storageMtx_) {
 		if (!isCopiedNsStorage_ && lastFlushError_.ok()) {
 			if (storage_) {
 				Error err;
@@ -323,7 +375,8 @@ private:
 	}
 
 	UpdatesPtrT createUpdatesCollection() noexcept;
-	void recycleUpdatesCollection(UpdatesPtrT&& p) noexcept;
+	size_t recycledChunksSizeBytes() const noexcept;
+	void recycleUpdatesCollection(UpdatesPtrT&& p) noexcept RX_REQUIRES(storageMtx_);
 	void scheduleFilesReopen(Error&& e) noexcept {
 		setLastFlushError(std::move(e));
 		reopenTs_ = ClockT::now_coarse() + kStorageReopenPeriod;
@@ -373,7 +426,11 @@ private:
 	StatusCache statusCache_;  // Status cache to avoid any long locks
 	std::deque<UpdatesPtrT> finishedUpdateChuncks_;
 	UpdatesPtrT curUpdatesChunck_;
+	size_t finishedChunksSizeBytes_ = 0;
+	std::atomic<size_t> asyncBatchesSize_ = 0;
 	std::atomic<uint32_t> totalUpdatesCount_ = {0};
+	// The old and new namespace instances represent the same flush history across a copy commit.
+	std::shared_ptr<FlushPerfCounter> flushPerf_ = std::make_shared<FlushPerfCounter>();
 	// path_ value and storage_ pointer may be changed under full lock only, so it's valid to read their values under any of flushMtx_ or
 	// storageMtx_ locks
 	shared_ptr<datastorage::IDataStorage> storage_;
@@ -381,7 +438,9 @@ private:
 	mutable StorageMutex storageMtx_;
 	mutable FlushMutex flushMtx_;
 	bool isCopiedNsStorage_ = false;
-	h_vector<UpdatesPtrT, kMaxRecycledChunks> recycled_;
+	size_t flushChunkSizeBytes_ = 0;
+	// A namespace copy may take the free buffers under FullLock without changing pending writes.
+	mutable h_vector<UpdatesPtrT, kMaxRecycledChunks> recycled_;
 	std::atomic<int32_t> batchingAdvices_ = {0};
 	std::atomic<uint32_t> forceFlushLimit_ = {0};
 	Error lastFlushError_;
@@ -390,6 +449,13 @@ private:
 	std::atomic<size_t> batchIdCounter_ = 0;
 	struct [[nodiscard]] Proxy {
 		Proxy(AsyncStorage& storage) noexcept : storage_(storage) {}
+
+		// Shared batches remain read-only until commit or rollback.
+		// FullLock prevents writes to the source, and the copy uses new batch IDs.
+		void SnapshotFrom(const Proxy& src) {
+			shared_lock lck(src.mtx_);
+			map_ = src.map_;
+		}
 
 		void Add(std::string_view k, std::optional<std::string_view> v) {
 			if (!storage_.withProxy_.load(std::memory_order_relaxed)) {
@@ -403,7 +469,12 @@ private:
 			}
 
 			lock_guard lck(mtx_);
-			map_[storage_.curUpdatesChunck_->Id()].insert(std::move(key), std::move(value));
+			const auto id = storage_.curUpdatesChunck_->Id();
+			auto it = map_.lower_bound(id);
+			if (it == map_.end() || it->first != id) {
+				it = map_.emplace_hint(it, id, std::make_shared<ProxyBatch>());
+			}
+			it->second->insert(std::move(key), std::move(value));
 		}
 
 		void Delete(std::string_view k) {
@@ -413,8 +484,8 @@ private:
 
 			auto hash = hash_str{}(k);
 			lock_guard lck(mtx_);
-			for (auto& [batchId, map] : map_) {
-				map.erase(k, hash);
+			for (const auto& [batchId, batch] : map_) {
+				batch->erase(k, hash);
 			}
 		}
 
@@ -438,19 +509,13 @@ private:
 			}
 
 			shared_lock lck(mtx_);
-
-			std::optional<std::string> res;
-			auto find = [&, hash = hash_str{}(key)](const auto& map) {
-				if (auto it = map.find(key, hash); it != map.end()) {
-					res = it.value();
-					return true;
+			const auto hash = hash_str{}(key);
+			for (auto it = map_.rbegin(); it != map_.rend(); ++it) {
+				const auto& batch = *it->second;
+				if (auto entry = batch.find(key, hash); entry != batch.end()) {
+					const auto& value = entry.value();
+					return {value, value ? Error() : Error(errNotFound, "Key not found in async storage")};
 				}
-				return false;
-			};
-
-			if (auto it = std::find_if(map_.rbegin(), map_.rend(), [&find](const auto& pair) { return find(pair.second); });
-				it != map_.rend()) {
-				return {res, res ? Error() : Error(errNotFound, "Key not found in async storage")};
 			}
 			return {};
 		}
@@ -458,7 +523,7 @@ private:
 		size_t AllocatedSize() const noexcept {
 			shared_lock lck(mtx_);
 			return std::accumulate(map_.begin(), map_.end(), map_.size() * sizeof(decltype(map_)::node_type),
-								   [](auto res, const auto& pair) { return res + pair.second.allocated_mem_size(); });
+								   [](auto res, const auto& pair) { return res + sizeof(ProxyBatch) + pair.second->allocated_mem_size(); });
 		}
 
 	private:
@@ -470,16 +535,15 @@ private:
 			using ProxyBatchBase::end;
 
 			void insert(std::string&& key, std::optional<std::string>&& value) {
-				auto keyCapacity = key.capacity();
-				auto valCapacity = value ? value->capacity() : 0;
 				if (auto it = ProxyBatchBase::find(key); it != ProxyBatchBase::end()) {
 					auto& proxyValue = it->second;
-					auto oldValCapacity = proxyValue ? proxyValue->capacity() : 0;
+					const auto oldValCapacity = proxyValue ? proxyValue->capacity() : 0;
 					proxyValue = std::move(value);
+					const auto valCapacity = proxyValue ? proxyValue->capacity() : 0;
 					allocated_ += valCapacity - oldValCapacity;
 				} else {
-					std::ignore = ProxyBatchBase::try_emplace(std::move(key), std::move(value));
-					allocated_ += keyCapacity + valCapacity;
+					const auto newIt = ProxyBatchBase::try_emplace(std::move(key), std::move(value)).first;
+					allocated_ += newIt->first.capacity() + (newIt->second ? newIt->second->capacity() : 0);
 				}
 			}
 			void erase(const std::string_view& key, size_t precalcHash) {
@@ -497,7 +561,7 @@ private:
 			size_t allocated_ = 0;
 		};
 
-		std::map<size_t, ProxyBatch> map_;
+		std::map<size_t, std::shared_ptr<ProxyBatch>> map_;
 		AsyncStorage& storage_;
 	} proxy_;
 	std::atomic_bool withProxy_ = false;

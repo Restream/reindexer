@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <iomanip>
+// NOLINTNEXTLINE(misc-include-cleaner)
 #include <sstream>
 #include <cstdint>
 
@@ -7,6 +8,7 @@
 #include "exp.h"
 #include "indentation.h"
 #include "regex_yaml.h"
+// NOLINTNEXTLINE(misc-include-cleaner)
 #include "regeximpl.h"
 #include "stringsource.h"
 #include "yaml-cpp/binary.h"  // IWYU pragma: keep

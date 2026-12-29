@@ -1,4 +1,5 @@
 #include "replication_api.h"
+#include "auth_tools.h"
 #include "estl/lock.h"
 #include "tools/fsops.h"
 

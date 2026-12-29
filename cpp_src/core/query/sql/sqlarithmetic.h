@@ -1,14 +1,10 @@
 #pragma once
 
-#include <optional>
-#include <string>
 #include "core/function/function.h"
 #include "core/query/comparison.h"
-#include "core/query/expression/arithmetic_expression.h"
 #include "estl/h_vector.h"
 #include "estl/tokenizer.h"
 #include "estl/tokenizer_range.h"
-#include "tools/assertrx.h"
 
 namespace reindexer {
 

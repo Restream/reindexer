@@ -1,5 +1,4 @@
 #include "assertrx.h"
-#include <cstdio>
 #include <cstdlib>
 #include <iostream>
 #include "debug/backtrace.h"

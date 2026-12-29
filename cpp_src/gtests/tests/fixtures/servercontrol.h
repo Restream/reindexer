@@ -1,7 +1,5 @@
 #pragma once
 
-#include "auth_tools.h"
-
 #include <unordered_set>
 #include "cluster/stats/replicationstats.h"
 #include "core/namespace/namespacenamemap.h"

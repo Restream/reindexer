@@ -214,6 +214,10 @@ func (binding *Builtin) Init(u []url.URL, eh bindings.EventsHandler, options ...
 			builtinAllocatorConfig = &v
 		case bindings.ConnectOptions:
 			connectOptions = v
+		case *bindings.ConnectOptions:
+			if v != nil {
+				connectOptions = *v
+			}
 		case bindings.OptionBuiltinMaxUpdatesSize:
 			maxUpdatesSize = v.MaxUpdatesSizeBytes
 		default:

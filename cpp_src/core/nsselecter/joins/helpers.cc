@@ -1,6 +1,7 @@
 #include "helpers.h"
-#include "core/type_consts_helpers.h"
+#include <cctype>
 #include "estl/charset.h"
+#include "tools/assertrx.h"
 
 namespace reindexer::joins {
 

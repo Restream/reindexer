@@ -67,7 +67,7 @@ public:
 			std::ignore = entry.Unsorted().Add(RID(id), 0);
 		}
 		ASSERT_NE(nullptr, entry.Unsorted().BTree()) << "IdSet must use btree storage";
-		skr_.emplace_back(SingleSelectKeyResult(entry, SortType{0}));
+		skr_.emplace_back(entry, SortType{0});
 	}
 
 	RX_NO_INLINE void AddRange(int begin, int endExclusive) { skr_.emplace_back(SingleSelectKeyResult(RID(begin), RID(endExclusive))); }

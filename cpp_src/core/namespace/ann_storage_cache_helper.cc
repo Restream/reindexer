@@ -131,14 +131,11 @@ std::pair<int, const Index*> Writer::getPKField() const noexcept {
 			// Array or Sparse PK is not expected in this writer (currently rx does not support such PKs either)
 			const Index* pkIndex = ns_.indexes()[i].get();
 			const FieldsSet& pkFields = pkIndex->Fields();
-			for (const int f : pkFields) {
-				if (f < 0) {
-					logFmt(
-						LogWarning,
-						"[{}] Unable to create storage cache for ANN indexes: PK index has unexpected structure (this is probably a bug)",
-						ns_.name_);
-					return std::make_pair(-1, nullptr);
-				}
+			if (!pkFields.Paths().empty()) {
+				logFmt(LogWarning,
+					   "[{}] Unable to create storage cache for ANN indexes: PK index has unexpected structure (this is probably a bug)",
+					   ns_.name_);
+				return std::make_pair(-1, nullptr);
 			}
 			return std::make_pair(int(i), pkIndex);
 		}
@@ -172,8 +169,8 @@ Writer::StorageCacheWriteResult Writer::writeSingleIndexCache(FloatVectorIndex& 
 			throw Error(errLogic, "Item ID {} does not exist", id);
 		}
 		ConstPayload pl(ns_.payloadType(), ns_.items_[id]);
-		for (const int f : pkFields) {
-			pl.Get(f, tmp);
+		for (const auto field : pkFields) {
+			pl.Get(field.GetIndex(), tmp);
 			ret.emplace_back(tmp[0]);
 		}
 		return ret;

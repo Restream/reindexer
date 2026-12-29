@@ -2,6 +2,7 @@
 
 #include "cluster/consts.h"
 #include "core/cjson/tagsmatcher.h"
+#include "core/definitions/indexopts.h"
 #include "gtests/tests/gtest_cout.h"
 #include "gtests/tools.h"
 #include "replication_api.h"
@@ -11,6 +12,8 @@ namespace reindexer_tests {
 class [[nodiscard]] ReplicationLoadApi : public ReplicationApi {
 public:
 	void InitNs() {
+		using reindexer::IndexOpts;
+
 		counter_ = 0;
 		auto opt = StorageOpts().Enabled(true);
 		opt.noQueryIdleThresholdSec = 10;

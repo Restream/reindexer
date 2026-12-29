@@ -2,11 +2,10 @@
 #include <charconv>
 #include <optional>
 #include <type_traits>
-#include "core/formatters/tokenizer_range.h"
+#include "core/formatters/tokenizer_range_fmt.h"
 #include "core/function/function.h"
 #include "core/keyvalue/geometry.h"
 #include "core/query/condition_inversion.h"
-#include "core/query/expression/arithmetic_expression.h"
 #include "core/query/query_consts.h"
 #include "core/queryresults/aggregationresult.h"
 #include "core/type_consts_helpers.h"
@@ -114,10 +113,7 @@ void addComparison(QueryImpl query, const Tokenizer& parser, OpType op, Arithmet
 	} catch (const SqlParserError&) {
 		throw;
 	} catch (const comparison::OperandError& err) {
-		using Site = comparison::OperandError::Site;
-		const TokenizerRange range = err.GetSite() == Site::Left	? left.Range(parser)
-									 : err.GetSite() == Site::Right ? right.Range(parser)
-																	: parser.Where(condTok);
+		const TokenizerRange range = parser.Where(condTok);
 		throw SqlParserError(range, "{}, {}", err.what(), range);
 	} catch (const Error& err) {
 		if (!subQueryOnLeft && !subQueryOnRight) {
@@ -1007,6 +1003,10 @@ VariantArray SQLParser::parseValues(Tokenizer& parser) const {
 		}
 		auto tok = parser.NextToken();
 		if (isSymbol(tok, ")"sv)) {
+			if (!values.empty()) [[unlikely]] {
+				const auto range = parser.Where(tok);
+				throw SqlParserError(range, "Expected value after ',', but found ')' in query, {}", range);
+			}
 			break;
 		}
 		values.push_back(Token2kv(tok, parser, CompositeAllowed_True, FieldAllowed_False, NullAllowed_True));
@@ -1214,11 +1214,6 @@ void SQLParser::parseArithmeticCondition(Tokenizer& parser, OpType op) {
 			parseWhereCondition(parser, std::move(field->name), op, true);
 			return;
 		}
-		if (auto* function = std::get_if<comparison::Function>(&left.value);
-			function && std::holds_alternative<functions::FlatArrayLen>(function->function)) {
-			parseWhereCondition(parser, std::move(function->function), op);
-			return;
-		}
 		const auto range = parser.Where(condTok);
 		const auto condName = condTok.IsKeyword("is"sv) ? "IS NULL/IS NOT NULL"sv : "LIKE"sv;
 		if (literalOnLeft) [[unlikely]] {
@@ -1364,6 +1359,9 @@ void SQLParser::parseWhere(Tokenizer& parser, TokenizerRange whereLocation) {
 			if (tok.Type() != TokenSign) {
 				nextOp = OpAnd;
 			}
+		} else if (isSymbol(tok, "{"sv)) {
+			parser.SetPos(conditionStart);
+			parseArithmeticCondition(parser, nextOp.Extract());
 		} else {
 			expectSecondLogicalOperand = true;
 		}
@@ -1698,8 +1696,12 @@ void SQLParser::parseDWithin(OpType nextOp, Tokenizer& parser) {
 
 	Point point;
 	std::string field;
+	std::optional<Query> subQuery;
+	const auto isSubQuery = [&parser](const Token& t) { return isSymbol(t, "("sv) && parser.PeekToken().IsKeyword("select"sv); };
 	if (iequals(tok.Text(), "st_geomfromtext"sv)) {
 		point = parseGeomFromText(parser);
+	} else if (isSubQuery(tok)) {
+		subQuery = parseSubQuery(parser);
 	} else {
 		field = std::string(tok.Text());
 	}
@@ -1713,17 +1715,21 @@ void SQLParser::parseDWithin(OpType nextOp, Tokenizer& parser) {
 	std::ignore = peekSqlToken(parser, GeomFieldSqlToken);
 	tok = parser.NextToken();
 	if (iequals(tok.Text(), "st_geomfromtext"sv)) {
-		if (field.empty()) {
+		if (field.empty() && !subQuery) {
 			const auto range = parser.Where(tok);
 			throw SqlParserError(range, "Expected field name, but found '{}', {}", tok.Text(), range);
 		}
 		point = parseGeomFromText(parser);
 	} else {
-		if (!field.empty()) {
+		if (!field.empty() || subQuery) {
 			const auto range = parser.Where(tok);
 			throw SqlParserError(range, "Expected geometry object, but found '{}', {}", tok.Text(), range);
 		}
-		field = std::string(tok.Text());
+		if (isSubQuery(tok)) {
+			subQuery = parseSubQuery(parser);
+		} else {
+			field = std::string(tok.Text());
+		}
 	}
 
 	tok = parser.NextToken();
@@ -1747,7 +1753,12 @@ void SQLParser::parseDWithin(OpType nextOp, Tokenizer& parser) {
 		const auto range = parser.Where(tok);
 		throw SqlParserError(range, "Expected ')', but found '{}', {}", tok.Text(), range);
 	}
-	query_.AddCondition<QueryEntry>(nextOp, field, CondDWithin, VariantArray::Create(point, distance.As<double>()));
+	if (subQuery) {
+		query_.AddComparison(nextOp, comparison::SubQuery{&*subQuery}, CondDWithin,
+							 comparison::Values{VariantArray::Create(point, distance.As<double>())});
+	} else {
+		query_.AddCondition<QueryEntry>(nextOp, field, CondDWithin, VariantArray::Create(point, distance.As<double>()));
+	}
 }
 
 void SQLParser::parseJoin(OpType op, JoinType type, Tokenizer& parser) {

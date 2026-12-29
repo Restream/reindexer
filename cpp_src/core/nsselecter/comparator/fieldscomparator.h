@@ -5,7 +5,6 @@
 #include "core/id_type.h"
 #include "core/payload/fieldsset.h"
 #include "core/payload/payloadtype.h"
-#include "core/payload/payloadtypeimpl.h"
 #include "core/payload/payloadvalue.h"
 
 namespace reindexer {
@@ -33,11 +32,11 @@ public:
 		double cost = 1.0;
 		bool hasNonIdxFields = true;
 		if (ctx_.size()) {
-			if (ctx_[0].lCtx_.fields_.getTagsPathsLength() > 0) {
+			if (!ctx_[0].lCtx_.fields_.Paths().empty()) {
 				cost += double(expectedIterations) * comparators::kNonIdxFieldComparatorCostMultiplier;
 				hasNonIdxFields = false;
 			}
-			if (ctx_[0].rCtx_.fields_.getTagsPathsLength() > 0) {
+			if (!ctx_[0].rCtx_.fields_.Paths().empty()) {
 				cost += double(expectedIterations) * comparators::kNonIdxFieldComparatorCostMultiplier;
 				hasNonIdxFields = false;
 			}
@@ -73,7 +72,7 @@ private:
 	};
 
 	void validateFieldsSizes(const FieldsSet& newFields);
-	void setField(const TagsPath& tpath, FieldContext& fctx) { fctx.fields_.push_back(tpath); }
+	void setField(const TagsPath& tpath, FieldContext& fctx) { fctx.fields_.PushBack(tpath); }
 	void setField(const FieldsSet& fields, FieldContext& fctx);
 	void setField(FieldContext& fctx, FieldsSet fset, KeyValueType type, IsArray isArray);
 	template <bool left>

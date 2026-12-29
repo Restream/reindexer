@@ -1,6 +1,5 @@
 #pragma once
 
-#include <memory>
 #include <string_view>
 #include "core/cjson/tagsmatcher.h"
 #include "core/cjson/tagspath.h"
@@ -9,6 +8,9 @@
 #include "gason/gason.h"
 
 namespace reindexer {
+
+void SetTreeNodeJson(TreeNode& node, TreeNode& root, ConstPayload& oldPayload, const VariantArray& values, TagsMatcher& tm,
+					 const TagsPath& path, IntermediateIndexesData& indexData);
 
 class [[nodiscard]] JsonTreeLoader {
 public:

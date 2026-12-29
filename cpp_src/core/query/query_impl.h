@@ -95,7 +95,22 @@ public:
 	bool CanAddSelectFilter() const noexcept { return q_->canAddSelectFilter(); }
 	void Set(UpdateEntry&& entry) { q_->set(std::move(entry)); }
 	void ClearSorting() noexcept { q_->clearSorting(); }
+	void CopySortingFrom(ConstQueryImpl src) { q_->copySortingFrom(*src); }
 	void ClearAggregations() noexcept { q_->clearAggregations(); }
+	void RewriteAsExistenceCheck(CondType cond, VariantArray values) {
+		auto field = std::move(q_->selectFilter_.Fields()[0]);
+		q_->selectFilter_.Clear();
+		q_->clearSorting();
+		const bool separateFromEqualPositions = !q_->entries_.equalPositions.empty();
+		if (separateFromEqualPositions) {
+			q_->entries_.OpenBracket(OpAnd);
+		}
+		q_->addCondition<QueryEntry>(OpAnd, std::move(field), cond, std::move(values));
+		if (separateFromEqualPositions) {
+			q_->entries_.CloseBracket();
+		}
+		q_->Limit(0);
+	}
 	void ReserveQueryEntries(size_t s) { q_->reserveQueryEntries(s); }
 	template <typename T, typename... Args>
 	void AddCondition(OpType op, Args&&... args) {
@@ -168,6 +183,8 @@ public:
 	void ReplaceMergeQuery(size_t i, JoinedQuery&& query) { q_->replaceMergeQuery(i, std::move(query)); }
 	const std::vector<JoinedQuery>& JoinQueries() const& noexcept { return q_->joinQueries(); }
 	std::span<JoinedQuery> GetJoinQueriesSpan() noexcept { return q_->getJoinQueriesSpan(); }
+	std::span<Query> GetSubQueriesSpan() noexcept { return q_->getSubQueriesSpan(); }
+	SubQueryEntry& GetSubQueryEntry(size_t i) noexcept { return q_->entries_.Get<SubQueryEntry>(i); }
 	const std::vector<JoinedQuery>& MergeQueries() const& noexcept { return q_->mergeQueries(); }
 	const std::vector<Query>& SubQueries() const& noexcept { return q_->subQueries(); }
 	const std::vector<AggregateEntry>& Aggregations() const& noexcept { return q_->aggregations(); }

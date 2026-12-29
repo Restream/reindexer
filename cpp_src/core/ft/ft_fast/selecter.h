@@ -1,5 +1,16 @@
 #pragma once
-#include "merger.h"
+
+#include <string>
+#include <utility>
+#include "core/ft/ftdsl.h"
+#include "core/index/ft_preselect.h"
+#include "core/rdxcontext.h"
+#include "core/type_consts.h"
+#include "dataholder.h"
+#include "estl/h_vector.h"
+#include "querymergedata.h"
+#include "sort/pdqsort.hpp"
+#include "tools/stringstools.h"
 
 namespace reindexer {
 

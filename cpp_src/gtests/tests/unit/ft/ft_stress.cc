@@ -2,6 +2,7 @@
 #include <thread>
 #include "core/system_ns_names.h"
 #include "estl/condition_variable.h"
+#include "estl/fast_hash_set.h"
 #include "estl/lock.h"
 #include "estl/mutex.h"
 #include "ft_api.h"

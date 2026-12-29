@@ -71,7 +71,6 @@ function(rx_add_embedding_stub STUB_TARGET)
   else()
     target_compile_options(${STUB_TARGET} PRIVATE -ffunction-sections -fdata-sections)
     if (APPLE)
-      # TODO: the real module targets Linux first, so this branch is only exercised by the stub itself.
       target_link_options(${STUB_TARGET} PRIVATE -Wl,-dead_strip -Wl,-exported_symbols_list,${EMBEDDING_STUB_SYMBOLS_LIST})
       set_target_properties(${STUB_TARGET} PROPERTIES LINK_DEPENDS ${EMBEDDING_STUB_SYMBOLS_LIST})
     else()
@@ -85,6 +84,9 @@ function(rx_add_embedding_stub STUB_TARGET)
 endfunction()
 
 rx_add_embedding_stub(embedding_stub)
+# A second copy of the working stub. The model registry tests reach it through Module, while the ABI tests in the same binary call init on
+# embedding_stub directly. init succeeds once per loaded library, and a separate file is a separate instance.
+rx_add_embedding_stub(embedding_stub_registry)
 rx_add_embedding_stub(embedding_stub_unsupported_abi RX_EMBED_STUB_UNSUPPORTED_ABI=1)
 rx_add_embedding_stub(embedding_stub_extended_abi RX_EMBED_STUB_EXTENDED_ABI=1)
 rx_add_embedding_stub(embedding_stub_short_table RX_EMBED_STUB_BROKEN_ABI=1)

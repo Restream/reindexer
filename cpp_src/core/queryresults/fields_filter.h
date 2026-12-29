@@ -19,32 +19,31 @@ public:
 	FieldsFilter(std::span<const std::string> fields, const NamespaceMetadataView&);
 
 	template <unsigned hvSize>
-	bool Match(const IndexedTagsPathImpl<hvSize>& tagsPath) const noexcept {
-		return allRegularFields_ || regularFields_.match(tagsPath);
+	bool Match(const TagsPathWithSubscriptsImpl<hvSize>& tagsPath) const noexcept {
+		return allRegularFields_ || regularFields_.Match(tagsPath);
 	}
 	bool HasTagsPaths() const noexcept {
-		return (!allRegularFields_ && regularFields_.getTagsPathsLength()) || (!allVectorFields_ && vectorFields_.getTagsPathsLength());
+		return (!allRegularFields_ && !regularFields_.Paths().empty()) || (!allVectorFields_ && !vectorFields_.Paths().empty());
 	}
 	bool HasStars() const noexcept { return allRegularFields_ || allVectorFields_; }
-	bool HasVectors() const noexcept { return allVectorFields_ || !vectorFields_.empty(); }
+	bool HasVectors() const noexcept { return allVectorFields_ || !vectorFields_.Empty(); }
 
-	bool ContainsVector(int idx) const noexcept { return allVectorFields_ || vectorFields_.contains(idx); }
-	bool ContainsVector(const TagsPath& path) const { return allVectorFields_ || vectorFields_.contains(path); }
+	bool ContainsVector(int idx) const noexcept { return allVectorFields_ || vectorFields_.Contains(idx); }
 	template <unsigned hvSize>
-	bool ContainsVector(const IndexedTagsPathImpl<hvSize>& tagsPath) const noexcept {
-		return allVectorFields_ || (!vectorFields_.empty() && vectorFields_.match(tagsPath));
+	bool ContainsVector(const TagsPathWithSubscriptsImpl<hvSize>& tagsPath) const noexcept {
+		return allVectorFields_ || (!vectorFields_.Empty() && vectorFields_.Match(tagsPath));
 	}
 
-	const FieldsSet& RegularFields() const& noexcept {
+	const FieldsSetWithSubscripts& RegularFields() const& noexcept {
 		assertrx_dbg(!allRegularFields_);
 		return regularFields_;
 	}
-	const FieldsSet* TryRegularFields() const& noexcept { return allRegularFields_ ? nullptr : &regularFields_; }
-	const FieldsSet& VectorFields() const& noexcept {
+	const FieldsSetWithSubscripts* TryRegularFields() const& noexcept { return allRegularFields_ ? nullptr : &regularFields_; }
+	const FieldsSetWithSubscripts& VectorFields() const& noexcept {
 		assertrx_dbg(!allVectorFields_);
 		return vectorFields_;
 	}
-	const FieldsSet* TryVectorFields() const& noexcept { return allVectorFields_ ? nullptr : &vectorFields_; }
+	const FieldsSetWithSubscripts* TryVectorFields() const& noexcept { return allVectorFields_ ? nullptr : &vectorFields_; }
 
 	static const FieldsFilter& AllFields();
 	static std::shared_ptr<const FieldsFilter> AllFieldsPtr();
@@ -54,14 +53,17 @@ public:
 	static const std::shared_ptr<const FieldsFilter>& EmptyPtr() noexcept;
 
 	template <typename P>
+		requires concepts::OneOf<std::remove_cvref_t<P>, TagsPath, TagsPathView, TagsPathWithSubscripts>
 	static FieldsFilter FromPath(P&& path) {
-		return std::forward<P>(path);
+		FieldsFilter result{false, false};
+		result.regularFields_.PushBack(TagsPathWithSubscripts{std::forward<P>(path)});
+		return result;
 	}
 	template <typename P>
+		requires concepts::OneOf<std::remove_cvref_t<P>, TagsPath, TagsPathWithSubscripts>
 	static FieldsFilter FromVectorPath(P&& path) {
-		FieldsFilter result;
-		result.allRegularFields_ = false;
-		result.vectorFields_ = FieldsSet{path};
+		FieldsFilter result{false, false};
+		result.vectorFields_.PushBack(TagsPathWithSubscripts{std::forward<P>(path)});
 		return result;
 	}
 
@@ -75,16 +77,13 @@ public:
 private:
 	FieldsFilter(bool allReg, bool allVec) noexcept : allRegularFields_{allReg}, allVectorFields_{allVec} {}
 
-	template <typename P, typename = std::enable_if_t<!std::is_same_v<std::decay_t<P>, FieldsFilter>>>
-	FieldsFilter(P&& path) : regularFields_{{std::forward<P>(path)}}, allRegularFields_{false} {}
-
 	template <concepts::ConvertibleToString Str>
 	void add(const Str& field, const NamespaceMetadataView&);
 
 	void fill(std::span<const std::string> fields, const NamespaceMetadataView&);
 
-	FieldsSet regularFields_;
-	FieldsSet vectorFields_;
+	FieldsSetWithSubscripts regularFields_;
+	FieldsSetWithSubscripts vectorFields_;
 	bool allRegularFields_{true};
 	bool allVectorFields_{false};
 };

@@ -11,6 +11,7 @@
 #include "estl/shared_mutex.h"
 #include "tools/fsops.h"
 #include "tools/logger.h"
+#include "tools/scope_guard.h"
 #include "tools/stringstools.h"
 
 namespace {
@@ -145,8 +146,14 @@ void EmbeddersLRUCache::Put(const embedding::Adapter& srcAdapter, const embeddin
 		} else {
 			if (queue_.size() == capacity_) {
 				const auto keyToRemove = queue_.back().first;
-				map_.erase(keyToRemove);
+				const auto mapIt = map_.find(keyToRemove);
+				if (mapIt == map_.end()) [[unlikely]] {
+					throw Error(errLogic, "Embedders cache '{}': queue key is missing from map", tag_.Tag());
+				}
+				const auto removedSize = calculateItemSize(queue_.back().first, mapIt->first);
+				map_.erase(mapIt);
 				queue_.pop_back();
+				totalCacheSize_ -= removedSize;
 
 				shared_lock lckStorage(storageMtx_);
 				auto err = storage_->Delete(opts, keyToRemove);
@@ -160,9 +167,11 @@ void EmbeddersLRUCache::Put(const embedding::Adapter& srcAdapter, const embeddin
 
 			static constexpr uint32_t kInitCounterValue{1};
 			std::ignore = queue_.emplace_front(key, kInitCounterValue);
-			map_.emplace(key, queue_.begin());
+			auto rollbackQueue = MakeScopeGuard([this]() noexcept { queue_.pop_front(); });
+			const auto mapIt = map_.emplace(key, queue_.begin()).first;
+			rollbackQueue.Disable();
 
-			totalCacheSize_ += calculateItemSize(key);
+			totalCacheSize_ += calculateItemSize(queue_.front().first, mapIt->first);
 			hitToCache = kInitCounterValue;
 		}
 	}
@@ -191,13 +200,13 @@ void EmbeddersLRUCache::Clear(NeedCreate createStorage) noexcept {
 	}
 
 	try {
-		totalCacheSize_ = initBaseSize();
 		SearchMap emptySearchMap;
 		OrderQueue emptyOrderQueue;
 		{
 			scoped_lock lck{cacheMtx_, storageMtx_};
 			emptySearchMap.swap(map_);
 			emptyOrderQueue.swap(queue_);
+			totalCacheSize_ = initBaseSize();
 			if (storage_) {
 				totalStorageSize_.store(0, std::memory_order_relaxed);
 				storage_->Destroy(storagePath_);
@@ -287,10 +296,11 @@ uint32_t EmbeddersLRUCache::initBaseSize() const noexcept {
 	return sizeof(EmbeddersLRUCache) + sizeof(CacheTag) + tag_.Tag().capacity() * sizeof(tag_.Tag().front());
 }
 
-uint32_t EmbeddersLRUCache::calculateItemSize(const embedding::StrorageKeyT& key) const noexcept {
-	static constexpr uint32_t kListDataConstSize = sizeof(std::pair<embedding::StrorageKeyT, uint32_t>) + 2 * sizeof(void*);
-	size_t keySize = sizeof(embedding::StrorageKeyT) + key.capacity() * sizeof(embedding::StrorageKeyT::value_type);
-	return 2 * keySize + kListDataConstSize + sizeof(OrderQueue::iterator);
+uint32_t EmbeddersLRUCache::calculateItemSize(const embedding::StrorageKeyT& queueKey,
+											  const embedding::StrorageKeyT& mapKey) const noexcept {
+	static constexpr size_t kListDataConstSize = sizeof(OrderQueue::value_type) + 2 * sizeof(void*);
+	const size_t keyBuffersSize = HeapStringSize(queueKey) + HeapStringSize(mapKey);
+	return sizeof(SearchMap::value_type) + kListDataConstSize + keyBuffersSize;
 }
 
 uint32_t EmbeddersLRUCache::calculateStorageItemSize(std::string_view key, std::string_view value) noexcept {
@@ -320,10 +330,12 @@ void EmbeddersLRUCache::loadStorage() {
 		}
 
 		queue_.emplace_back(storageKey, hitToCache_);
+		auto rollbackQueue = MakeScopeGuard([this]() noexcept { queue_.pop_back(); });
 		auto iter = queue_.end();
 		--iter;
-		map_[storageKey] = iter;
-		totalCacheSize_ += calculateItemSize(storageKey);
+		const auto mapIt = map_.insert_or_assign(storageKey, iter).first;
+		rollbackQueue.Disable();
+		totalCacheSize_ += calculateItemSize(iter->first, mapIt->first);
 		totalStorageSize_.fetch_add(calculateStorageItemSize(storageKey, dbIter->Value()), std::memory_order_relaxed);
 	}
 

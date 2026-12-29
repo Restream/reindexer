@@ -1,4 +1,5 @@
 #include "reindexertestapi.h"
+#include <gtest/gtest.h>
 #include <thread>
 #include "core/system_ns_names.h"
 #include "gtests/tests/gtest_cout.h"

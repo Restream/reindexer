@@ -30,7 +30,13 @@ Snapshot::Snapshot(PayloadType pt, TagsMatcher tm, lsn_t nsVersion, lsn_t lastLs
 	if (raw.Items().Size()) {
 		rawData_.AddItem(ItemRef(IdType::NotSet(), createTmItem(), 0, true));
 	} else {
-		walData_.AddItem(ItemRef(IdType::NotSet(), createTmItem(), 0, true));
+		// Validate the WAL position before replacing the tags matcher, even for 'empty' snapshot.
+		auto tmLsn = wal.Count() ? wal.begin().GetLSN() : lsn_t{};
+		if (tmLsn.isEmpty() && !lastLsn.isEmpty()) {
+			tmLsn = lastLsn;
+			++tmLsn;
+		}
+		walData_.AddItem(ItemRef(IdType::NotSet(), createTmItem(tmLsn), 0, true));
 	}
 
 	addRawData(std::move(raw));
@@ -163,7 +169,7 @@ void Snapshot::lockItems(bool lock) {
 	walData_.LockItems(pt_, lock);
 }
 
-PayloadValue Snapshot::createTmItem() const {
+PayloadValue Snapshot::createTmItem(lsn_t lsn) const {
 	WrSerializer ser;
 	ser.PutVarint(tm_.version());
 	ser.PutVarint(tm_.stateToken());
@@ -172,7 +178,7 @@ PayloadValue Snapshot::createTmItem() const {
 	PackedWALRecord wr;
 	wr.Pack(wrec);
 	PayloadValue val(wr.size(), wr.data());
-	val.SetLSN(lsn_t());
+	val.SetLSN(lsn);
 	return val;
 }
 

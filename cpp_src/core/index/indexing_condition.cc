@@ -1,14 +1,16 @@
 #include "indexing_condition.h"
 
 #include <algorithm>
+#include <tuple>
 #include <type_traits>
 #include "core/definitions/collateopts.h"
 #include "core/definitions/indexdef.h"
-#include "core/formatters/tokenizer_range.h"
+#include "core/formatters/tokenizer_range_fmt.h"
 #include "core/function/function.h"
 #include "core/index/index.h"
 #include "core/namespace/indexes/target_state.h"
 #include "core/payload/payloadiface.h"
+#include "core/query/expression/internal/expression_bindings.h"
 #include "core/query/query.h"
 #include "core/query/query_impl.h"
 #include "core/type_consts.h"
@@ -57,7 +59,37 @@ TagsPath resolvePath(State& st, std::string_view path) {
 	}
 }
 
-void verifyIndexingConditionField(const QueryField& qField, const ns_indexes::TargetState& st) {
+void setQueryIndex(QueryField& qField, int idxNo, const ns_indexes::TargetState& st) {
+	const Index& idx = st.At(idxNo);
+	QueryField::CompositeTypesVecT compositeFieldsTypes;
+	if (idxNo >= st.FirstCompositePos()) {
+		const auto& fields = st.FieldsAt(idxNo);
+		compositeFieldsTypes.reserve(fields.Size());
+		for (const auto field : fields) {
+			if (const auto* fieldIdx = field.TryIndex()) {
+				assertrx_throw(*fieldIdx < st.FirstCompositePos());
+				compositeFieldsTypes.emplace_back(st.At(*fieldIdx).SelectKeyType());
+			} else {
+				compositeFieldsTypes.emplace_back(KeyValueType::String{});
+			}
+		}
+	}
+	qField.SetIndexData(idxNo, idx.Name(), FieldsSet(st.FieldsAt(idxNo)), idx.KeyType(), idx.SelectKeyType(), idx.Opts().IsArray(),
+						std::move(compositeFieldsTypes));
+}
+
+void setQueryField(QueryField& qField, auto& st) {
+	if (const auto idxNo = st.TryGetIndexByNameOrJsonPath(qField.FieldName())) {
+		setQueryIndex(qField, *idxNo, st);
+	} else {
+		FieldsSet fields;
+		fields.PushBack(resolvePath(st, qField.FieldName()));
+		qField.SetField(std::move(fields));
+	}
+}
+
+void bindConditionField(QueryField& qField, auto& st) {
+	setQueryField(qField, st);
 	if (qField.IsFieldIndexed()) {
 		const auto& index = st.At(qField.IndexNo());
 		if (index.IsFulltext()) {
@@ -72,62 +104,90 @@ void verifyIndexingConditionField(const QueryField& qField, const ns_indexes::Ta
 	}
 }
 
-void setQueryIndex(QueryField& qField, int idxNo, const ns_indexes::TargetState& st) {
-	const Index& idx = st.At(idxNo);
-	QueryField::CompositeTypesVecT compositeFieldsTypes;
-	if (idxNo >= st.FirstCompositePos()) {
-		const auto& fields = st.FieldsAt(idxNo);
-		compositeFieldsTypes.reserve(fields.size());
-		for (const auto f : fields) {
-			if (f != IndexValueType::SetByJsonPath) {
-				assertrx_throw(f < st.FirstCompositePos());
-				compositeFieldsTypes.emplace_back(st.At(f).SelectKeyType());
-			} else {
-				compositeFieldsTypes.emplace_back(KeyValueType::String{});
-			}
-		}
-	}
-	qField.SetIndexData(idxNo, idx.Name(), FieldsSet(st.FieldsAt(idxNo)), idx.KeyType(), idx.SelectKeyType(),
-						std::move(compositeFieldsTypes));
-}
-
-void setQueryField(QueryField& qField, auto& st) {
-	if (const auto idxNo = st.TryGetIndexByNameOrJsonPath(qField.FieldName())) {
-		setQueryIndex(qField, *idxNo, st);
-	} else {
-		qField.SetField({resolvePath(st, qField.FieldName())});
+void verifyFunctionField(const QueryField& field) {
+	expressions::VerifyFlatArrayLenField(field);
+	if (field.FieldType().Is<KeyValueType::Composite>()) {
+		throw Error(errParams, "flat_array_len() requires a single field: '{}'", field.FieldName());
 	}
 }
 
-[[noreturn]] void rejectIndexingConditionFunction(const QueryFunctionEntry& entry) {
-	throw Error(errParams, "Invalid indexing_condition: Function '{}' is not supported", entry.Function().Name());
+ArithmeticConditionBindings::Operand bindExpression(const expressions::ArithmeticExpression& expression, auto& st) {
+	return expressions::BindExpression(
+		expression, st.GetPayloadType(),
+		[&st](std::string_view name) {
+			QueryField field{name};
+			bindConditionField(field, st);
+			return field;
+		},
+		verifyFunctionField);
 }
 
-[[noreturn]] void rejectIndexingConditionArithmetic(const QueryArithmeticEntry&) {
-	throw Error(errParams, "Invalid indexing_condition: arithmetic expressions are not supported");
-}
-
-void validateAndBindEntriesRange(QueryEntries::iterator begin, QueryEntries::iterator end, auto& st) {
-	for (auto it = begin; it != end; ++it) {
-		it->Visit([](const JoinQueryEntry&) { throw_as_assert; },
-				  [&it, &st](QueryEntriesBracket&) { validateAndBindEntriesRange(it.begin(), it.end(), st); },
-				  [&st](QueryEntry& qe) {
-					  setQueryField(qe.FieldData(), st);
-					  verifyIndexingConditionField(qe.FieldData(), st);
-					  IndexingCondition::VerifyQueryEntry(qe, qe.IsFieldIndexed() ? &st.At(qe.IndexNo()) : nullptr, st.GetPayloadType());
-				  },
-				  [](const QueryFunctionEntry& entry) { rejectIndexingConditionFunction(entry); },
-				  [](const QueryArithmeticEntry& entry) { rejectIndexingConditionArithmetic(entry); },
-				  [&st](BetweenFieldsQueryEntry& qe) {
-					  setQueryField(qe.LeftFieldData(), st);
-					  setQueryField(qe.RightFieldData(), st);
-					  verifyIndexingConditionField(qe.LeftFieldData(), st);
-					  verifyIndexingConditionField(qe.RightFieldData(), st);
-				  },
-				  [](const AlwaysFalse&) {}, [](const AlwaysTrue&) {}, [](const MultiDistinctQueryEntry&) { throw_as_assert; },
-				  [](const KnnQueryEntry&) { throw Error(errParams, "indexing_condition must not contain KNN conditions"); },
-				  [](const AnySubQueryEntry auto&) { throw_as_assert; });
+std::vector<ArithmeticConditionBindings> validateAndBindEntries(QueryEntries& entries, auto& st) {
+	std::vector<ArithmeticConditionBindings> bindings;
+	struct [[nodiscard]] Context {
+		decltype(st)& state;
+		std::vector<ArithmeticConditionBindings>& bindings;
+		size_t size;
+		size_t position{0};
+	} ctx{.state = st, .bindings = bindings, .size = entries.Size()};
+	for (size_t i = 0; i < entries.Size(); ++i) {
+		ctx.position = i;
+		entries.Visit(
+			i, [](const concepts::OneOf<JoinQueryEntry, QueryFunctionEntry> auto&) { throw_as_assert; }, [](const QueryEntriesBracket&) {},
+			[&st](QueryEntry& qe) {
+				bindConditionField(qe.FieldData(), st);
+				IndexingCondition::VerifyQueryEntry(qe, qe.IsFieldIndexed() ? &st.At(qe.IndexNo()) : nullptr, st.GetPayloadType());
+			},
+			[&ctx](QueryArithmeticEntry& entry) {
+				if (entry.UsesNow()) {
+					throw Error(errParams, "Invalid indexing_condition: Function 'now' is not supported");
+				}
+				if (ctx.bindings.empty()) {
+					ctx.bindings.resize(ctx.size);
+				}
+				auto& bound = ctx.bindings[ctx.position];
+				switch (entry.GetLeftKind()) {
+					case QueryArithmeticEntry::LeftKind::Field:
+						bindConditionField(entry.LeftField(), ctx.state);
+						break;
+					case QueryArithmeticEntry::LeftKind::Arithmetic:
+						bound.leftExpr = bindExpression(entry.LeftExpr(), ctx.state);
+						break;
+					case QueryArithmeticEntry::LeftKind::Values:
+						break;
+				}
+				switch (entry.GetRightKind()) {
+					case QueryArithmeticEntry::RightKind::Field:
+						bindConditionField(entry.RightField(), ctx.state);
+						if (entry.RightField().IsFieldIndexed()) {
+							const auto& opts = ctx.state.At(entry.RightField().IndexNo()).Opts();
+							bound.SetRightFieldCollate(entry, opts.collateOpts_);
+							if (entry.Condition() == CondRange) {
+								ThrowIfRangeRightFieldIsNotArray(entry.RightField(), &opts, errParams);
+							}
+						}
+						break;
+					case QueryArithmeticEntry::RightKind::Arithmetic:
+						bound.rightExpr = bindExpression(entry.RightExpr(), ctx.state);
+						break;
+					case QueryArithmeticEntry::RightKind::Values:
+						break;
+				}
+				bound.numericValues = expressions::NumericValues::Prepare(entry);
+			},
+			[&st](BetweenFieldsQueryEntry& qe) {
+				bindConditionField(qe.LeftFieldData(), st);
+				bindConditionField(qe.RightFieldData(), st);
+				if (qe.Condition() == CondRange) {
+					ThrowIfRangeRightFieldIsNotArray(qe.RightFieldData(),
+													 qe.IsRightFieldIndexed() ? &st.At(qe.RightIdxNo()).Opts() : nullptr, errParams);
+				}
+			},
+			[](const AlwaysFalse&) {}, [](const AlwaysTrue&) {}, [](const MultiDistinctQueryEntry&) { throw_as_assert; },
+			[](const KnnQueryEntry&) { throw Error(errParams, "indexing_condition must not contain KNN conditions"); },
+			[](const AnySubQueryEntry auto&) { throw_as_assert; });
 	}
+	return bindings;
 }
 
 void visitQueryEntries(QueryEntries::const_iterator begin, QueryEntries::const_iterator end, const auto& visitor) {
@@ -135,9 +195,34 @@ void visitQueryEntries(QueryEntries::const_iterator begin, QueryEntries::const_i
 		it->Visit(
 			[&](const JoinQueryEntry&) { throw Error(errParams, "indexing_condition must not contain join conditions"); },
 			[&it, &visitor](const QueryEntriesBracket&) { visitQueryEntries(it.cbegin(), it.cend(), visitor); },
-			[&](const QueryEntry& qe) { visitor(qe.FieldData()); },
-			[](const QueryFunctionEntry& entry) { rejectIndexingConditionFunction(entry); },
-			[](const QueryArithmeticEntry& entry) { rejectIndexingConditionArithmetic(entry); },
+			[&](const QueryEntry& qe) { visitor(qe.FieldData()); }, [](const QueryFunctionEntry&) { throw_as_assert; },
+			[&](const QueryArithmeticEntry& entry) {
+				const auto visitExpression = [&visitor](const expressions::ArithmeticExpression& expression) {
+					for (const auto name : expression.Ast().ReferencedFields()) {
+						visitor(QueryField{name});
+					}
+				};
+				switch (entry.GetLeftKind()) {
+					case QueryArithmeticEntry::LeftKind::Field:
+						visitor(entry.LeftField());
+						break;
+					case QueryArithmeticEntry::LeftKind::Arithmetic:
+						visitExpression(entry.LeftExpr());
+						break;
+					case QueryArithmeticEntry::LeftKind::Values:
+						break;
+				}
+				switch (entry.GetRightKind()) {
+					case QueryArithmeticEntry::RightKind::Field:
+						visitor(entry.RightField());
+						break;
+					case QueryArithmeticEntry::RightKind::Arithmetic:
+						visitExpression(entry.RightExpr());
+						break;
+					case QueryArithmeticEntry::RightKind::Values:
+						break;
+				}
+			},
 			[&](const BetweenFieldsQueryEntry& qe) {
 				visitor(qe.LeftFieldData());
 				visitor(qe.RightFieldData());
@@ -214,7 +299,14 @@ Expected<QueryEntries> parseIndexingConditionEntries(std::string_view sql) noexc
 	}
 
 	validateIndexingConditionQuery(queryImpl);
-	return QueryEntries(queryImpl.Entries());
+	QueryEntries entries{queryImpl.Entries()};
+	for (size_t i = 0; i < entries.Size(); ++i) {
+		if (entries.Is<QueryFunctionEntry>(i)) {
+			throw Error(errParams, "Invalid indexing_condition: Function '{}' is not supported",
+						entries.Get<QueryFunctionEntry>(i).Function().Name());
+		}
+	}
+	return entries;
 } catch (const std::exception& err) {
 	return Unexpected{Error{err}};
 } catch (...) {
@@ -235,10 +327,10 @@ Expected<IndexingCondition> IndexingCondition::parse(std::string_view sql, State
 	}
 	IndexingCondition result;
 	result.entries_ = std::move(*entries);
-	validateAndBindEntriesRange(result.entries_.begin(), result.entries_.end(), state);
-	result.evaluator_ =
-		QueryConditionsEvaluator::PrepareForEvaluation(result.entries_, state.GetPayloadType(), collectCollateOpts(result.entries_, state));
-	result.collectReferences(state.GetPayloadType(), state.GetTagsMatcher());
+	auto bindings = validateAndBindEntries(result.entries_, state);
+	result.evaluator_ = QueryConditionsEvaluator::PrepareForEvaluation(result.entries_, state.GetPayloadType(),
+																	   collectCollateOpts(result.entries_, state), std::move(bindings));
+	result.collectReferences(state);
 	return result;
 } catch (const std::exception& err) {
 	return Unexpected{Error{err}};
@@ -283,8 +375,8 @@ bool IndexingCondition::IsAffectedByIndexChange(std::string_view sql, ns_indexes
 
 	IndexingCondition condition;
 	condition.entries_ = std::move(*entries);
-	validateAndBindEntriesRange(condition.entries_.begin(), condition.entries_.end(), st);
-	condition.collectReferences(st.GetPayloadType(), st.GetTagsMatcher());
+	std::ignore = validateAndBindEntries(condition.entries_, st);
+	condition.collectReferences(st);
 
 	if (previous &&
 		!previous->Compare(indexDef).AnyOfIsDifferent(IndexDef::Diff::JsonPaths, IndexDef::Diff::FieldType,
@@ -302,7 +394,7 @@ bool IndexingCondition::IsAffectedByIndexChange(std::string_view sql, ns_indexes
 		}
 		const auto& paths = def.JsonPaths();
 		return std::any_of(paths.begin(), paths.end(), [&condition, &st](const std::string& path) {
-			return condition.IsAffectedBy(IndexedTagsPath{st.GetTagsMatcher().path2tag(path)});
+			return condition.IsAffectedBy(TagsPathWithSubscripts{st.GetTagsMatcher().path2tag(path)});
 		});
 	};
 	return ctx.affected || affectsPaths(indexDef) || (previous && affectsPaths(*previous));
@@ -321,14 +413,17 @@ void IndexingCondition::VerifyQueryEntry(QueryEntry& entry, const Index* index, 
 		}
 	}
 	entry.ConvertValuesToFieldType(pt);
+	if (index && index->Opts().GetCollateMode() == CollateUTF8) {
+		entry.Values().EnsureUTF8();
+	}
 }
 
-void IndexingCondition::collectReferences(const PayloadType& pt, const TagsMatcher& tm) {
-	struct [[nodiscard]] Context {
-		const PayloadType& payloadType;
-		const TagsMatcher& tagsMatcher;
-	} ctx{.payloadType = pt, .tagsMatcher = tm};
-	visitQueryEntries(entries_.cbegin(), entries_.cend(), [this, &ctx](const QueryField& field) {
+void IndexingCondition::collectReferences(const ns_indexes::TargetState& state) {
+	visitQueryEntries(entries_.cbegin(), entries_.cend(), [this, &state](const QueryField& source) {
+		QueryField field{source};
+		if (!field.FieldsHaveBeenSet()) {
+			setQueryField(field, state);
+		}
 		appendUniqueFieldName(referencedFieldNames_, field.FieldName());
 		const auto appendPath = [this](const auto& path) {
 			if (!path.empty()) {
@@ -336,27 +431,24 @@ void IndexingCondition::collectReferences(const PayloadType& pt, const TagsMatch
 			}
 		};
 		const auto& fields = field.Fields();
-		for (const auto fieldNo : fields) {
-			if (fieldNo == IndexValueType::SetByJsonPath) {
+		for (const auto entry : fields) {
+			const auto* fieldNo = entry.TryIndex();
+			if (!fieldNo) {
 				continue;
 			}
-			for (const auto& jsonPath : ctx.payloadType.Field(fieldNo).JsonPaths()) {
-				appendPath(ctx.tagsMatcher.path2tag(jsonPath));
+			for (const auto& jsonPath : state.GetPayloadType().Field(*fieldNo).JsonPaths()) {
+				appendPath(state.GetTagsMatcher().path2tag(jsonPath));
 			}
 		}
-		for (size_t i = 0; i < fields.getTagsPathsLength(); ++i) {
-			if (fields.isTagsPathIndexed(i)) {
-				appendPath(fields.getIndexedTagsPath(i));
-			} else {
-				appendPath(fields.getTagsPath(i));
-			}
+		for (const auto& path : fields.Paths()) {
+			appendPath(path);
 		}
 	});
 }
 
-bool IndexingCondition::IsAffectedBy(const IndexedTagsPath& path) const noexcept {
+bool IndexingCondition::IsAffectedBy(const TagsPathWithSubscripts& path) const noexcept {
 	return !path.empty() && std::any_of(referencedTagsPaths_.begin(), referencedTagsPaths_.end(),
-										[&path](const IndexedTagsPath& refPath) { return path.ComparePrefix(refPath); });
+										[&path](const TagsPathWithSubscripts& refPath) { return path.ComparePrefix(refPath); });
 }
 
 bool IndexingCondition::Evaluate(const ConstPayload& pl) const {

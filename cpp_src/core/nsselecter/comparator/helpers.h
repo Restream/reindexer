@@ -84,4 +84,11 @@ T GetValue(CondType cond, const VariantArray& values, size_t i) {
 	return GetValue<T>(val);
 }
 
+inline constexpr auto approximateHeapSizeOrZero = [](const auto& impl) noexcept -> size_t {
+	if constexpr (requires { impl.ApproximateHeapSize(); }) {
+		return impl.ApproximateHeapSize();
+	}
+	return 0;
+};
+
 }  // namespace reindexer::comparators

@@ -1,5 +1,6 @@
 #include "nsselecter.h"
 #include <sstream>
+#include <tuple>
 #include <utility>
 #include "helpers.h"
 #include "resulthandler.h"
@@ -10,6 +11,7 @@
 #include "core/namespace/namespaceimpl.h"
 #include "core/nsselecter/joins/iterators.h"
 #include "core/nsselecter/joins/results.h"
+// NOLINTNEXTLINE(misc-include-cleaner)
 #include "core/nsselecter/joins/select_strategy.h"
 #include "core/queryresults/fields_filter.h"
 #include "core/sorting/reranker.h"
@@ -65,6 +67,14 @@ RankSortType determineRankSortType(QueryRankType queryRankType, IsRanked isRanke
 	}
 }
 
+StrictMode queryStrictMode(const SelectCtx& ctx, StrictMode nsMode) noexcept {
+	if (ctx.inTransaction) {
+		return StrictModeNone;
+	}
+	const auto mode = ctx.query.GetStrictMode();
+	return mode == StrictModeNotSet ? nsMode : mode;
+}
+
 bool isLeftJoin(const joins::ItemsProcessor& selector, const SelectCtx& sctx) {
 	return (selector.Type() == JoinType::LeftJoin) && (selector.LeftNsId() == sctx.nsid);
 }
@@ -89,6 +99,17 @@ bool haveRank(LocalQueryResults& result, IsMergeQuery isMergeSubQuery, bool hasS
 	return curRanked;
 }
 
+template <typename SelectCtxT>
+QueryPreprocessor::AllowForcedSortOptimization allowForcedSortOptimization(const SelectCtxT& ctx) noexcept {
+	if constexpr (IsJoinSelectCtx<SelectCtxT>) {
+		// The forced stage selects without the sort index, while a JOIN select must keep the ordered index of its preselect
+		if (ctx.preSelect.Result().sortOrder.index) {
+			return QueryPreprocessor::AllowForcedSortOptimization::No;
+		}
+	}
+	return QueryPreprocessor::AllowForcedSortOptimization::Yes;
+}
+
 }  // namespace
 
 template <typename JoinPreSelectCtx>
@@ -96,6 +117,11 @@ void NsSelecter::operator()(LocalQueryResults& result, SelectAndPreSelectCtx<Joi
 	// const std::string sql = ctx.query.GetSQL();
 	// std::cout << sql << std::endl;
 	using SelectCtxT = SelectAndPreSelectCtx<JoinPreSelectCtx>;
+
+	// A local OFFSET could cause FirstSortKeyTracker to discard rows and joined items from previous MERGE branches.
+	if (ctx.isMergeQuery && ctx.HasOffset()) [[unlikely]] {
+		throw Error(errLogic, "MERGE must apply OFFSET to the combined result");
+	}
 
 	const size_t resultInitSize = result.Count();
 	ctx.sortingContext.enableSortOrders = ns_->SortOrdersBuilt();
@@ -148,7 +174,14 @@ void NsSelecter::operator()(LocalQueryResults& result, SelectAndPreSelectCtx<Joi
 	}
 
 	auto aggregators = getAggregators(aggregationQueryRef.Aggregations(), aggregationQueryRef.GetStrictMode());
-	QueryPreprocessor qPreproc(QueryEntries{ctx.query.Entries()}, ns_, ctx);
+	QueryPreprocessor qPreproc(QueryEntries{ctx.query.Entries()},
+							   {.metadata = ns_->metadataView(),
+								.indexes = ns_->indexes(),
+								.itemsCount = ns_->itemsCount(),
+								.nsName = ns_->name_,
+								.strictMode = queryStrictMode(ctx, ns_->config_.strictMode),
+								.allowForcedSortOptimization = allowForcedSortOptimization(ctx)},
+							   ctx);
 	qPreproc.InitIndexedQueries();
 
 	OnConditionInsertions explainInsertedOnConditions;
@@ -164,6 +197,10 @@ void NsSelecter::operator()(LocalQueryResults& result, SelectAndPreSelectCtx<Joi
 	if constexpr (IsJoinPreSelectCtx<SelectCtxT>) {
 		if (rankedQueryEntry.queryRankType != QueryRankType::No) [[unlikely]] {
 			throw Error(errQueryExec, "Ranked search (fulltext, KNN, hybrid) cannot be in joined subquery");
+		}
+		// Only cached preselect iterators can outlive the query that supplied the condition strings.
+		if (ns_->config().cacheMode != CacheModeOff) {
+			qPreproc.HoldStrings();
 		}
 	}
 	if (rankedQueryEntry.queryRankType != QueryRankType::No && rdxCtx.IsShardingParallelExecution()) [[unlikely]] {
@@ -187,8 +224,9 @@ void NsSelecter::operator()(LocalQueryResults& result, SelectAndPreSelectCtx<Joi
 	}
 	// Prepare data for select functions
 	if (ctx.functions) {
-		ftFunc_ = ctx.functions->AddNamespace(ctx.query, NsFtFuncInterface{ns_->indexRegistry_}, ctx.nsid,
-											  rankedQueryEntry.queryRankType != QueryRankType::No);
+		const bool hasFT =
+			rankedQueryEntry.queryRankType == QueryRankType::FullText || rankedQueryEntry.queryRankType == QueryRankType::Hybrid;
+		ftFunc_ = ctx.functions->AddNamespace(ctx.query, NsFtFuncInterface{ns_->indexRegistry_}, ctx.nsid, hasFT);
 	}
 
 	if (!ctx.skipIndexesLookup) {
@@ -277,6 +315,9 @@ void NsSelecter::operator()(LocalQueryResults& result, SelectAndPreSelectCtx<Joi
 		} else {
 			joinSelectStrategy.DisableBtreeIndexOptimization();
 		}
+		if (qPreproc.Count() == 0) {
+			ctx.isForceAll = false;
+		}
 
 		joinSelectStrategy.FetchPreSelectResults(qres);
 
@@ -302,6 +343,7 @@ void NsSelecter::operator()(LocalQueryResults& result, SelectAndPreSelectCtx<Joi
 													.payloadType = ns_->payloadType(),
 													.tagsMatcher = ns_->tagsMatcher(),
 													.nsName = ns_->name_})) {
+				ctx.preSelect.Result().compositeStrings = std::move(qPreproc).TakeCompositeStrings(qres);
 				return;
 			}
 		}
@@ -438,6 +480,14 @@ void NsSelecter::operator()(LocalQueryResults& result, SelectAndPreSelectCtx<Joi
 		}
 	} while (qPreproc.NeedNextEvaluation(lctx.start, lctx.count, ctx.matchedAtLeastOnce, qresHolder, needCalcTotal, ctx));
 
+	if constexpr (IsJoinSelectCtx<SelectCtxT>) {
+		// MIN/MAX can return no item rows even when their input fills the preselect limit.
+		if (ctx.preSelect.Mode() == joins::PreSelectMode::ForInsertion && lctx.count == 0) {
+			ctx.preSelect.Reject();
+			return;
+		}
+	}
+
 	// Aggregations should be recalculated if they were not calculated during selectLoop.
 	// There is special case for single AggDistinct, because it also contains result items and was not included into aggregationsOnlyOrig
 	// flags.
@@ -455,7 +505,7 @@ void NsSelecter::operator()(LocalQueryResults& result, SelectAndPreSelectCtx<Joi
 		}
 	}
 
-	if constexpr (!IsJoinPreSelectCtx<SelectCtxT>) {
+	if (joinSelectStrategy.ShouldCollectJoinedItems()) {
 		processLeftJoins(result, ctx, resultInitSize, rdxCtx);
 	}
 	if (!ctx.sortingContext.expressions.empty()) {
@@ -509,17 +559,16 @@ void NsSelecter::operator()(LocalQueryResults& result, SelectAndPreSelectCtx<Joi
 		if (logLevel >= LogTrace) [[unlikely]] {
 			logFmt(LogInfo, "[{}] put totalCount value into query cache: {} ", ns_->name_, result.totalCount);
 		}
-		ns_->queryCountCache_.Put(ckey, {static_cast<size_t>(result.totalCount - initTotalCount)});
+		std::ignore = ns_->queryCountCache_.Put(ckey, {static_cast<size_t>(result.totalCount - initTotalCount)});
 	}
 }
 
 template <>
 void NsSelecter::holdFloatVectors(LocalQueryResults&, JoinPreSelectCtx& ctx, size_t, const FieldsFilter& filter) const {
 	if (ctx.floatVectorsHolder) {
-		std::visit(
-			overloaded{[&](joins::PreSelect::Values& values) { ctx.floatVectorsHolder->Add(*ns_, values.begin(), values.end(), filter); },
-					   []<concepts::OneOf<IdSetPlain, SelectIteratorContainer> T>(const T&) noexcept {}},
-			ctx.preSelect.Result().payload);
+		if (auto* values = std::get_if<joins::PreSelect::Values>(&ctx.preSelect.Result().payload)) {
+			ctx.floatVectorsHolder->Add(*ns_, values->begin(), values->end(), filter);
+		}
 	}
 }
 
@@ -720,7 +769,7 @@ It NsSelecter::applyForcedSortImpl(const NamespaceMetadataView& metadata, It beg
 				assertrx_dbg(!value.IsNullValue());
 				inserter.Insert(value.convert(fieldType));
 			}
-			const auto& tagsPath = index.Fields().getTagsPath(0);
+			const auto& tagsPath = index.Fields().Paths().front();
 			const auto kvt = index.KeyType();
 
 			// clang-tidy reports that std::get_temporary_buffer is deprecated
@@ -812,7 +861,7 @@ void NsSelecter::processLeftJoins(LocalQueryResults& qr, SelectCtx& sctx, size_t
 		ConstPayload pl(ns_->payloadType(), ns_->items_[rowid]);
 		for (auto& joinItemsProcessor : sctx.joinItemsProcessors) {
 			if (isLeftJoin(joinItemsProcessor, sctx)) {
-				std::ignore = joinItemsProcessor.Process(rowid, sctx.nsid, pl, sctx.floatVectorsHolder, true);
+				std::ignore = joinItemsProcessor.Process(rowid, pl, sctx.floatVectorsHolder, true);
 			}
 		}
 		if (!sctx.inTransaction && (i % kCancelCheckFrequency == 0)) {
@@ -870,6 +919,94 @@ void NsSelecter::sortResults(LoopCtx<SelectCtxT>& ctx, It begin, It end, const S
 	ctx.explain.StopSort();
 }
 
+/// Tracks the value of the first sort key during multi-column sort by btree index.
+/// Rows come from the index already ordered by this key, and only the rows with equal key require additional sorting. So:
+///  - rows collected inside of OFFSET are dropped, when the key changes;
+///  - after LIMIT is reached, rows are collected until the key changes.
+/// For any other kind of sort the tracker is finished from the start.
+class [[nodiscard]] NsSelecter::FirstSortKeyTracker {
+public:
+	FirstSortKeyTracker(NsSelecter& selecter, const SelectCtx& sctx, const SortingOptions& sortingOptions, unsigned count, int shardId)
+		: selecter_{selecter},
+		  sctx_{sctx},
+		  shardId_{shardId},
+		  scalarField_{sortingOptions.multiColumnByBtreeIndex ? selecter.getSortIndexScalarField(sctx.sortingContext)
+															  : IndexValueType::NotSet},
+		  finished_{!sortingOptions.multiColumnByBtreeIndex || count == 0} {}
+
+	/// @returns true if there is no need to collect rows out of the OFFSET/LIMIT range
+	bool IsFinished() const noexcept { return finished_; }
+	/// @returns count of the collected rows, which belong to OFFSET and have the current key
+	size_t OffsetRowsCount() const noexcept { return offsetRowsCount_; }
+	void CountOffsetRow() noexcept { ++offsetRowsCount_; }
+
+	/// Compare key of the row with the current one and handle its change
+	/// @param start - rows left to skip
+	/// @param count - rows left to select
+	RX_ALWAYS_INLINE void Check(IdType properRowId, unsigned start, unsigned count, LocalQueryResults& result) {
+		if (finished_ || (!start && count)) {
+			return;
+		}
+		check(properRowId, start, result);
+	}
+
+	/// Make key of the row the current one
+	void StoreKey(IdType properRowId, RankT rank) {
+		selecter_.getSortIndexValue(sctx_.sortingContext, properRowId, key_, rank, joins::LeftNsJoinedResults(sctx_.joinItemsProcessors),
+									sctx_.joinItemsProcessors, shardId_);
+	}
+
+private:
+	void check(IdType properRowId, unsigned start, LocalQueryResults& result) {
+		if (!collateOpts_) {
+			collateOpts_ = &selecter_.getSortIndexCollateOpts(sctx_.sortingContext, sctx_.joinItemsProcessors);
+		}
+		if (scalarField_ != IndexValueType::NotSet && !key_.empty()) {
+			// Fast path without VariantArray
+			const auto& ns = *selecter_.ns_;
+			Variant value = ConstPayload(ns.payloadType(), ns.items_[properRowId]).Field(scalarField_).Get();
+			if (value.Compare<NotComparable::Return, kDefaultNullsHandling>(key_.front(), *collateOpts_) != ComparationResult::Eq) {
+				onKeyChanged(VariantArray{std::move(value)}, start, result);
+			}
+			return;
+		}
+		VariantArray key;
+		// First sort key belongs to the main namespace here, so neither rank, nor joined items are required
+		selecter_.getSortIndexValue(sctx_.sortingContext, properRowId, key, RankT{}, nullptr, sctx_.joinItemsProcessors, shardId_);
+		if (key_.empty() && result.Items().Empty()) {
+			key_ = std::move(key);
+		} else if (key.CompareNoExcept<kDefaultNullsHandling>(key_, *collateOpts_) != ComparationResult::Eq) {
+			onKeyChanged(std::move(key), start, result);
+		}
+	}
+
+	void onKeyChanged(VariantArray&& key, unsigned start, LocalQueryResults& result) {
+		if (start) {
+			result.Items().Clear<false>();
+			if (!sctx_.joinItemsProcessors.empty()) {
+				// MERGE applies OFFSET to the combined result, and per-item JOIN queries use OFFSET 0.
+				// Only a non-MERGE root query can reach this point, so we can clear all joined rows.
+				assertrx_dbg(sctx_.nsid == 0 && !sctx_.isMergeQuery);
+				result.Joined().ClearItems();
+			}
+			offsetRowsCount_ = 0;
+			key_ = std::move(key);
+		} else {
+			// LIMIT is already reached
+			finished_ = true;
+		}
+	}
+
+	NsSelecter& selecter_;
+	const SelectCtx& sctx_;
+	const int shardId_;
+	const int scalarField_;
+	const CollateOpts* collateOpts_ = nullptr;
+	VariantArray key_;
+	size_t offsetRowsCount_ = 0;
+	bool finished_;
+};
+
 template <bool reverse, bool aggregationsOnly, typename ResultsT, typename SelectCtxT>
 void NsSelecter::selectLoop(LoopCtx<SelectCtxT>& ctx, ResultsT& result, const RdxContext& rdxCtx) {
 	static constexpr bool kPreprocessingBeforeFT = !std::is_same_v<ResultsT, LocalQueryResults>;
@@ -898,14 +1035,12 @@ void NsSelecter::selectLoop(LoopCtx<SelectCtxT>& ctx, ResultsT& result, const Rd
 		}
 	}
 
-	bool finish = (ctx.count == 0) && !sctx.reqMatchedOnceFlag && !ctx.calcTotal && !sctx.matchedAtLeastOnce;
+	const bool calcTotal = ctx.calcTotal;
+	bool finish = (ctx.count == 0) && !sctx.reqMatchedOnceFlag && !calcTotal && !sctx.matchedAtLeastOnce;
 
 	const SortingOptions sortingOptions(sctx.sortingContext);
 	const Index* const firstSortIndex = sctx.sortingContext.sortIndexIfOrdered();
-	bool multiSortFinished = !(sortingOptions.multiColumnByBtreeIndex && ctx.count > 0);
-
-	VariantArray prevValues;
-	size_t multisortLimitLeft = 0;
+	FirstSortKeyTracker firstSortKeyTracker{*this, sctx, sortingOptions, ctx.count, rdxCtx.ShardId()};
 
 	const auto distinctNodeIndexes = qres.CollectDistinctConditions();
 
@@ -914,9 +1049,15 @@ void NsSelecter::selectLoop(LoopCtx<SelectCtxT>& ctx, ResultsT& result, const Rd
 	SelectIterator& firstIterator = qres.begin()->Value<SelectIterator>();
 	auto* streamingKnnIterator = firstIterator.TryGetKnnStreamingIterator();
 	IdType rowId = firstIterator.Val();
-	const CollateOpts* multisortCollateOpts = nullptr;
 	const auto& nsItems = ns_->items_;
 	const auto nsItemsSize = ns_->items_.size();
+	const bool shouldCollectJoinedItems =
+		!sctx.joinItemsProcessors.empty() && joins::SelectStrategy<SelectCtxT>{sctx}.ShouldCollectJoinedItems();
+	const bool checkFirstSortKeyBeforeJoins = std::ranges::any_of(
+		sctx.joinItemsProcessors,
+		[](const joins::ItemsProcessor& itemsProcessor) noexcept { return itemsProcessor.Type() != JoinType::LeftJoin; });
+	const std::span<const IdType> sortOrders =
+		firstSortIndex ? std::span<const IdType>{firstSortIndex->SortOrders()} : std::span<const IdType>{};
 	while (firstIterator.Next(rowId) && !finish) {
 		if ((rowId.ToNumber() % kCancelCheckFrequency == 0) && !sctx.inTransaction) {
 			ThrowOnCancel(rdxCtx);
@@ -925,10 +1066,10 @@ void NsSelecter::selectLoop(LoopCtx<SelectCtxT>& ctx, ResultsT& result, const Rd
 		IdType properRowId = rowId;
 
 		if (firstSortIndex) {
-			if (firstSortIndex->SortOrders().size() <= static_cast<size_t>(rowId.ToNumber())) [[unlikely]] {
+			if (sortOrders.size() <= static_cast<size_t>(rowId.ToNumber())) [[unlikely]] {
 				throwIncorrectRowIdInSortOrders(rowId.ToNumber(), *firstSortIndex, firstIterator);
 			}
-			properRowId = firstSortIndex->SortOrders()[rowId.ToNumber()];
+			properRowId = sortOrders[rowId.ToNumber()];
 		}
 
 		if (static_cast<size_t>(properRowId.ToNumber()) > nsItemsSize) [[unlikely]] {
@@ -938,8 +1079,12 @@ void NsSelecter::selectLoop(LoopCtx<SelectCtxT>& ctx, ResultsT& result, const Rd
 		if (pv.IsFree()) {
 			continue;
 		}
-		const bool withJoinedItems = !IsJoinPreSelectCtx<SelectCtxT> &&
-									 ((!ctx.start && ctx.count) || (sortingOptions.multiColumnByBtreeIndex && !multiSortFinished));
+		if constexpr (!kPreprocessingBeforeFT) {
+			if (checkFirstSortKeyBeforeJoins) {
+				firstSortKeyTracker.Check(properRowId, ctx.start, ctx.count, result);
+			}
+		}
+		const bool withJoinedItems = shouldCollectJoinedItems && ((!ctx.start && ctx.count) || !firstSortKeyTracker.IsFinished());
 		if (qres.Process<reverse>(pv, &finish, &rowId, properRowId, withJoinedItems, distinctNodeIndexes)) {
 			if (streamingKnnIterator) {
 				streamingKnnIterator->NotifyFilterMatch();
@@ -947,41 +1092,22 @@ void NsSelecter::selectLoop(LoopCtx<SelectCtxT>& ctx, ResultsT& result, const Rd
 
 			sctx.matchedAtLeastOnce = true;
 			if constexpr (!kPreprocessingBeforeFT) {
+				if (calcTotal && !ctx.count && !ctx.start && firstSortKeyTracker.IsFinished()) {
+					++result.totalCount;
+					continue;
+				}
+				if (!checkFirstSortKeyBeforeJoins) {
+					firstSortKeyTracker.Check(properRowId, ctx.start, ctx.count, result);
+				}
 				const RankT rank = streamingKnnIterator ? streamingKnnIterator->CurrentRank()
 														: (ranks_ ? ranks_->GetRank(firstIterator.PosUnsorted()) : RankT{});
-				if ((ctx.start || !ctx.count) && sortingOptions.multiColumnByBtreeIndex && !multiSortFinished) {
-					VariantArray recentValues;
-					size_t lastResSize = result.Count();
-					if (!multisortCollateOpts) {
-						multisortCollateOpts = &getSortIndexCollateOpts(sctx.sortingContext, sctx.joinItemsProcessors);
-					}
-					getSortIndexValue(sctx.sortingContext, properRowId, recentValues, rank,
-									  sctx.nsid < result.Joined().size() ? &result.Joined()[sctx.nsid] : nullptr, sctx.joinItemsProcessors,
-									  rdxCtx.ShardId());
-					if (prevValues.empty() && result.Items().Empty()) {
-						prevValues = recentValues;
-					} else if (recentValues.CompareNoExcept<kDefaultNullsHandling>(prevValues, *multisortCollateOpts) !=
-							   ComparationResult::Eq) {
-						if (ctx.start) {
-							result.Items().template Clear<false>();
-							for (auto& joined : result.Joined()) {
-								joined.ClearJoinedItemsExceptFor(properRowId);
-							}
-							multisortLimitLeft = 0;
-							lastResSize = 0;
-							prevValues = recentValues;
-						} else if (!ctx.count) {
-							multiSortFinished = true;
-						}
-					}
-
-					if (!multiSortFinished) {
-						addSelectResult<aggregationsOnly, ResultsT>(sctx, resultHandler, rank, rowId, properRowId, ctx.aggregators,
-																	ctx.calcAggsImmediately, ctx.preselectForFt);
-					}
+				if ((ctx.start || !ctx.count) && !firstSortKeyTracker.IsFinished()) {
+					const size_t lastResSize = result.Count();
+					addSelectResult<aggregationsOnly, ResultsT>(sctx, resultHandler, rank, rowId, properRowId, ctx.aggregators,
+																ctx.calcAggsImmediately, ctx.preselectForFt);
 					if (lastResSize < result.Count()) {
 						if (ctx.start) {
-							++multisortLimitLeft;
+							firstSortKeyTracker.CountOffsetRow();
 						}
 					}
 				}
@@ -991,16 +1117,14 @@ void NsSelecter::selectLoop(LoopCtx<SelectCtxT>& ctx, ResultsT& result, const Rd
 					addSelectResult<aggregationsOnly, ResultsT>(sctx, resultHandler, rank, rowId, properRowId, ctx.aggregators,
 																ctx.calcAggsImmediately, ctx.preselectForFt);
 					--ctx.count;
-					if (!ctx.count && sortingOptions.multiColumnByBtreeIndex && !multiSortFinished) {
-						getSortIndexValue(sctx.sortingContext, properRowId, prevValues, rank,
-										  sctx.nsid < result.Joined().size() ? &result.Joined()[sctx.nsid] : nullptr,
-										  sctx.joinItemsProcessors, rdxCtx.ShardId());
+					if (!ctx.count && !firstSortKeyTracker.IsFinished()) {
+						firstSortKeyTracker.StoreKey(properRowId, rank);
 					}
 				}
-				if (!ctx.count && !ctx.calcTotal && multiSortFinished) {
+				if (!ctx.count && !calcTotal && firstSortKeyTracker.IsFinished()) {
 					break;
 				}
-				result.totalCount += int(ctx.calcTotal);
+				result.totalCount += int(calcTotal);
 			} else {
 				assertrx_dbg(result.rowId2VdocId);
 				assertrx_dbg(result.rowIds.size() == result.rowId2VdocId->size());
@@ -1017,7 +1141,7 @@ void NsSelecter::selectLoop(LoopCtx<SelectCtxT>& ctx, ResultsT& result, const Rd
 	}
 
 	if constexpr (!kPreprocessingBeforeFT) {
-		bool toPreSelectValues = sortPreSelectBuildValues(ctx, initCount, sortingOptions, result);
+		bool toPreSelectValues = sortPreSelectBuildValues(ctx, initCount, sortingOptions);
 		if (!toPreSelectValues) {
 			if (sctx.isForceAll) {
 				assertrx_throw(!ctx.qPreproc.Start() || !initCount);
@@ -1028,10 +1152,9 @@ void NsSelecter::selectLoop(LoopCtx<SelectCtxT>& ctx, ResultsT& result, const Rd
 				}
 			}
 			if (sortingOptions.postLoopSortingRequired()) {
-				const size_t offset = sctx.isForceAll ? ctx.qPreproc.Start() : multisortLimitLeft;
+				const size_t offset = sctx.isForceAll ? ctx.qPreproc.Start() : firstSortKeyTracker.OffsetRowsCount();
 				if (result.Count() > offset) {
-					const auto& joined = std::as_const(result).Joined();
-					const auto* joinedNs = sctx.nsid < joined.size() ? &joined[sctx.nsid] : nullptr;
+					const auto* joinedNs = joins::LeftNsJoinedResults(sctx.joinItemsProcessors);
 					if (result.haveRank) {
 						sortResults(ctx, result.Items().begin().Ranked() + initCount, result.Items().end().Ranked(), sortingOptions,
 									joinedNs);
@@ -1053,9 +1176,8 @@ void NsSelecter::selectLoop(LoopCtx<SelectCtxT>& ctx, ResultsT& result, const Rd
 	}
 }
 
-template <typename SelectCtxT, typename Results>
-bool NsSelecter::sortPreSelectBuildValues(LoopCtx<SelectCtxT>& ctx, size_t initSize, const SortingOptions& sortingOptions,
-										  Results& results) {
+template <typename SelectCtxT>
+bool NsSelecter::sortPreSelectBuildValues(LoopCtx<SelectCtxT>& ctx, size_t initSize, const SortingOptions& sortingOptions) {
 	if constexpr (IsJoinPreSelectCtx<SelectCtxT>) {
 		JoinPreSelectCtx& sctx = ctx.sctx;
 		if (auto values = std::get_if<joins::PreSelect::Values>(&sctx.preSelect.Result().payload); values) {
@@ -1069,10 +1191,10 @@ bool NsSelecter::sortPreSelectBuildValues(LoopCtx<SelectCtxT>& ctx, size_t initS
 			}
 			if (values->IsRanked()) {
 				sortResults(ctx, values->begin().Ranked() + initSize, values->end().Ranked(), sortingOptions,
-							sctx.nsid < results.Joined().size() ? &results.Joined()[sctx.nsid] : nullptr);
+							joins::LeftNsJoinedResults(sctx.joinItemsProcessors));
 			} else {
 				sortResults(ctx, values->begin().NotRanked() + initSize, values->end().NotRanked(), sortingOptions,
-							sctx.nsid < results.Joined().size() ? &results.Joined()[sctx.nsid] : nullptr);
+							joins::LeftNsJoinedResults(sctx.joinItemsProcessors));
 			}
 
 			const size_t countChange = values->Size() - initSize;
@@ -1145,12 +1267,12 @@ void NsSelecter::getSortIndexValue(const SortingContext& sortCtx, IdType rowId, 
 						   value.Clear();
 						   const auto& fields = idx.Fields();
 						   VariantArray tmp;
-						   for (unsigned i = 0, s = fields.size(); i < s; ++i) {
-							   const auto field(fields[i]);
-							   if (field == SetByJsonPath) [[unlikely]] {
+						   for (const auto field : fields) {
+							   const auto* fieldIdx = field.TryIndex();
+							   if (!fieldIdx) [[unlikely]] {
 								   throw Error(errQueryExec, "Unexpected non-indexed field in the composite index");
 							   }
-							   pv.Get(field, tmp);
+							   pv.Get(*fieldIdx, tmp);
 							   if (tmp.IsArrayValue()) [[unlikely]] {
 								   throw Error(errQueryExec, "Unexpected array field in the composite index");
 							   }
@@ -1163,6 +1285,18 @@ void NsSelecter::getSortIndexValue(const SortingContext& sortCtx, IdType rowId, 
 		// Treat empty values (missing fields) as 'null' in this context
 		value.emplace_back();
 	}
+}
+
+int NsSelecter::getSortIndexScalarField(const SortingContext& sortCtx) const {
+	const auto* entry = std::get_if<SortingContext::FieldEntry>(&sortCtx.getFirstColumnEntry().AsVariant());
+	if (!entry || entry->data.index < 0) {
+		return IndexValueType::NotSet;
+	}
+	const Index& index = *ns_->indexes()[entry->data.index];
+	if (index.Opts().IsSparse() || IsComposite(index.Type()) || ns_->payloadType().Field(entry->data.index).IsArray()) {
+		return IndexValueType::NotSet;
+	}
+	return entry->data.index;
 }
 
 const CollateOpts& NsSelecter::getSortIndexCollateOpts(const SortingContext& sortCtx,
@@ -1253,7 +1387,7 @@ h_vector<Aggregator, 4> NsSelecter::getAggregators(const std::vector<AggregateEn
 			sortingEntries.emplace_back((iequals("count"sv, s.expression) ? Aggregator::SortingEntry::Count : NotFilled), s.desc);
 		}
 		for (size_t i = 0; i < ag.Fields().size(); ++i) {
-			size_t fieldsCount = fields.size();
+			size_t fieldsCount = fields.Size();
 			checkStrictModeAgg(strictMode == StrictModeNotSet ? ns_->config_.strictMode : strictMode, ag.Fields()[i], ns_->name_,
 							   ns_->tagsMatcher());
 
@@ -1272,8 +1406,8 @@ h_vector<Aggregator, 4> NsSelecter::getAggregators(const std::vector<AggregateEn
 				}
 				if (idxRef.Opts().IsSparse()) {
 					auto& idxFields = idxRef.Fields();
-					assertrx_throw(idxFields.getTagsPathsLength() == 1);
-					fields.push_back(idxFields.getTagsPath(0));
+					assertrx_throw(idxFields.Paths().size() == 1);
+					fields.PushBack(idxFields.Paths().front());
 				} else if (IsComposite(idxRef.Type())) {
 					if (ag.Type() == AggDistinct) [[likely]] {
 						if (ag.Fields().size() > 1) [[unlikely]] {
@@ -1285,12 +1419,12 @@ h_vector<Aggregator, 4> NsSelecter::getAggregators(const std::vector<AggregateEn
 						throw Error(errQueryExec, "Only DISTINCT aggregations are allowed over composite fields");
 					}
 				} else {
-					fields.push_back(*idx);
+					fields.PushBack(*idx);
 				}
 			} else {
-				fields.push_back(ns_->tagsMatcher().path2tag(ag.Fields()[i]));
+				fields.PushBack(ns_->tagsMatcher().path2tag(ag.Fields()[i]));
 			}
-			if (fieldsCount == fields.size()) [[unlikely]] {
+			if (fieldsCount == fields.Size()) [[unlikely]] {
 				throw Error(errQueryExec, "Aggregation function fields use one field twice. Field name '{}'", ag.Fields()[i]);
 			}
 		}
@@ -1371,9 +1505,7 @@ static void rejectDuplicateSortExpression(const SortExpression& expr, std::strin
 void NsSelecter::prepareSortingContext(SortingEntries& sortBy, SelectCtx& ctx, QueryRankType queryRankType, int rankedIndexNo,
 									   bool availableSelectBySortIndex, bool installSort) const {
 	using namespace SortExprFuncs;
-	const auto strictMode = ctx.inTransaction
-								? StrictModeNone
-								: ((ctx.query.GetStrictMode() == StrictModeNotSet) ? ns_->config_.strictMode : ctx.query.GetStrictMode());
+	const auto strictMode = queryStrictMode(ctx, ns_->config_.strictMode);
 	if (installSort) {
 		ctx.sortingContext.entries.clear();
 		ctx.sortingContext.expressions.clear();

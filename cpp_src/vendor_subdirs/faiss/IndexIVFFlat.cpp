@@ -91,7 +91,7 @@ void IndexIVFFlat::add_core(
 
     DirectMapAdd dm_adder(direct_map, n, xids);
 
-#pragma omp parallel reduction(+ : n_add)
+#pragma omp parallel if (n > 1) reduction(+ : n_add)
     {
 #ifdef FAISS_WITH_OPENMP
         int nt = omp_get_num_threads();

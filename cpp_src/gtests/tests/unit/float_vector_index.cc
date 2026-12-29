@@ -7,7 +7,6 @@
 #include "core/cjson/jsonbuilder.h"
 #include "core/id_type.h"
 #include "core/index/float_vector/hnswlib/type_consts.h"
-#include "core/query/query_impl.h"
 #include "gtests/tests/gtest_cout.h"
 #include "gtests/tools.h"
 #include "tools/fsops.h"
@@ -1744,6 +1743,46 @@ TEST_F(FloatVector, CheckPKDuringUpdateFVIndex) try {
 										 kFieldNameId, kNsName, kFvField));
 }
 CATCH_AND_ASSERT
+
+TEST_F(FloatVector, SubqueryRejectsFloatVectorProjection) {
+	constexpr auto kNs = "subquery_vector_projection"sv;
+	constexpr auto kIndex = "vec_idx";
+	constexpr auto kPath = "embedding";
+	rt.OpenNamespace(kNs);
+	rt.AddIndex(kNs, reindexer::IndexDef{kFieldNameId, "hash", "int", IndexOpts{}.PK()});
+	rt.AddIndex(kNs, reindexer::IndexDef{kIndex,
+										 {kPath},
+										 IndexVectorBruteforce,
+										 IndexOpts{}.SetFloatVector(IndexVectorBruteforce, FloatVectorIndexOpts{}.SetDimension(2))});
+
+	for (const auto field : {kIndex, kPath}) {
+		const std::string queries[] = {
+			fmt::format("SELECT * FROM {0} WHERE id ALLSET (SELECT {1} FROM {0})", kNs, field),
+			fmt::format("SELECT * FROM {0} WHERE (SELECT {1} FROM {0}) ALLSET id", kNs, field),
+		};
+		for (const auto& sql : queries) {
+			SCOPED_TRACE(sql);
+			reindexer::QueryResults qr;
+			const auto err = rt.SelectErr(reindexer::Query::FromSQL(sql), qr);
+			EXPECT_EQ(err.code(), errQueryExec) << err.what();
+			EXPECT_THAT(err.what(), ::testing::HasSubstr(
+										fmt::format("Returning float vector field '{}' from a WHERE subquery is not supported", field)));
+		}
+
+		const auto expectIndexError = [&](const std::string& sql, std::string_view op) {
+			SCOPED_TRACE(sql);
+			reindexer::QueryResults qr;
+			const auto err = rt.SelectErr(reindexer::Query::FromSQL(sql), qr);
+			EXPECT_EQ(err.code(), errParams) << err.what();
+			EXPECT_THAT(err.what(),
+						::testing::HasSubstr(fmt::format(
+							"Valid conditions for float vector index are KNN, Empty, Any; attempt to use '{}' on field '{}'", op, kIndex)));
+		};
+		expectIndexError(fmt::format("SELECT * FROM {0} WHERE {1} > (SELECT id FROM {0})", kNs, field), ">");
+		expectIndexError(fmt::format("SELECT * FROM {0} WHERE (SELECT COUNT(*) FROM {0}) ALLSET {1}", kNs, field), "ALLSET");
+		expectIndexError(fmt::format("SELECT * FROM {0} WHERE (SELECT {1} FROM {0} LIMIT 0) ALLSET (1, 2)", kNs, field), "ALLSET");
+	}
+}
 
 TEST_F(FloatVector, KnnConditionInJoinedSubquery) try {
 	constexpr static auto kNsMain = "knn_join_main_ns"sv;

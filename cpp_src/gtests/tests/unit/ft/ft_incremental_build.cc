@@ -1,3 +1,4 @@
+#include "estl/fast_hash_set.h"
 #include "ft_api.h"
 #include "gtests/tests/gtest_cout.h"
 

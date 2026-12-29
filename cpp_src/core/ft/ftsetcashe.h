@@ -7,13 +7,16 @@ namespace reindexer {
 
 struct [[nodiscard]] FtIdSetCacheVal {
 	FtIdSetCacheVal() noexcept = default;
-	FtIdSetCacheVal(IdSetPlain::Ptr&& i) noexcept : ids(std::move(i)) {}
-	FtIdSetCacheVal(IdSetPlain::Ptr&& i, FtCtxData::Ptr&& c) noexcept : ids(std::move(i)), ctx(std::move(c)) {}
-	size_t Size() const noexcept { return ids ? (sizeof(*ids.get()) + ids->HeapSize()) : 0; }
+	FtIdSetCacheVal(IdSetPlain::Ptr i, FtCtxData::Ptr c, size_t ctxSize) noexcept
+		: ids(std::move(i)), ctx(std::move(c)), size_(IdSetHeapSize(ids) + ctxSize) {}
+	size_t ApproximateHeapSize() const noexcept { return size_; }
 	bool IsInitialized() const noexcept { return bool(ids); }
 
 	IdSetPlain::Ptr ids;
 	FtCtxData::Ptr ctx;
+
+private:
+	size_t size_ = 0;
 };
 
 using FtIdSetCache =

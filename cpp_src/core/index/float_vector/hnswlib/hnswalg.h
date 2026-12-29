@@ -886,6 +886,8 @@ public:
 					state.top_candidates.emplace(dist, id);
 				} else if (state.lowerBound > dist) {
 					state.top_candidates_extras.push(state.top_candidates.replace_top(dist, id));
+				} else {
+					state.top_candidates_extras.emplace(dist, id);
 				}
 				state.lowerBound = state.top_candidates.top().first;
 			}

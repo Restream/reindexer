@@ -14,7 +14,7 @@ struct [[nodiscard]] QueryCountCacheVal {
 	QueryCountCacheVal() = default;
 	QueryCountCacheVal(size_t total) noexcept : totalCount(total) {}
 
-	size_t Size() const noexcept { return 0; }
+	size_t ApproximateHeapSize() const noexcept { return 0; }
 	bool IsInitialized() const noexcept { return totalCount >= 0; }
 
 	int totalCount = -1;
@@ -42,7 +42,7 @@ public:
 		}
 		buf_.assign(ser.Buf(), ser.Buf() + ser.Len());
 	}
-	size_t Size() const noexcept { return sizeof(QueryCacheKey) + (buf_.is_hdata() ? 0 : buf_.size()); }
+	size_t HeapSize() const noexcept { return buf_.heap_size(); }
 
 	QueryCacheKey(WrSerializer& ser) : buf_(ser.Buf(), ser.Buf() + ser.Len()) {}
 	const BufT& buf() const noexcept { return buf_; }

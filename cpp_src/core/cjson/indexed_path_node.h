@@ -1,7 +1,5 @@
 #pragma once
 
-#include <cstdlib>
-
 #include "core/tag_name_index.h"
 #include "tools/assertrx.h"
 

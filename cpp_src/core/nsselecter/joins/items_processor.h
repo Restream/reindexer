@@ -1,5 +1,6 @@
 #pragma once
 
+#include <memory>
 #include "core/nsselecter/explaincalc.h"
 #include "core/nsselecter/joins/cache.h"
 #include "core/queryresults/fields_filter.h"
@@ -20,6 +21,7 @@ struct QueryResultsContext;
 namespace joins {
 
 class ItemsProcessor;
+class NamespaceResults;
 using ItemsProcessors = std::vector<ItemsProcessor>;
 
 class [[nodiscard]] ItemsProcessor {
@@ -34,12 +36,6 @@ public:
 		const NamespaceName& nsName;
 	};
 
-	ItemsProcessor(JoinType joinType, NamespaceImplPtr leftNs, NamespaceImplPtr rightNs, const QueryResultsContext* rightNsCtx,
-				   int leftNsId, int rightNsId, CacheRes&& joinRes, Query&& itemQuery, FieldsFilter fieldsFilter, LocalQueryResults& result,
-				   const JoinedQuery& joinQuery, size_t joinEntriesStart, PreSelectExecuteCtx&& preSelCtx, uint16_t joinedFieldIdx,
-				   ItemsProcessors&& childItemsProcessors, FtFunctionsHolder& selectFunctions, bool inTransaction, int64_t lastUpdateTime,
-				   SetLimit0ForChangeJoin limit0, const RdxContext& rdxCtx);
-
 	template <typename Locker>
 	static ItemsProcessors BuildForQuery(int nsid, ConstQueryImpl q, LocalQueryResults&, Locker&, FtFunctionsHolder&,
 										 std::vector<QueryResultsContext>&, IsModifyQuery isModifyQuery, const RdxContext&);
@@ -50,7 +46,7 @@ public:
 	ItemsProcessor(const ItemsProcessor&) = delete;
 	ItemsProcessor& operator=(const ItemsProcessor&) = delete;
 
-	bool Process(IdType rowId, int nsId, ConstPayload pv, FloatVectorsHolderMap*, bool withJoinedItems);
+	bool Process(IdType rowId, ConstPayload pv, FloatVectorsHolderMap*, bool withJoinedItems);
 	void BuildSelectIteratorsOfIndexedFields(int* maxIterations, unsigned sortId, const FtFunction::Ptr&, const RdxContext&,
 											 SelectIteratorContainer& dst);
 
@@ -66,42 +62,40 @@ public:
 		assertrx_dbg(called_ >= matched_);
 		return invert ? (called_ - matched_) : matched_;
 	}
-	const PreSelect& PreSelectResults() const& noexcept { return preSelectCtx_.Result(); }
-	const PreSelect::CPtr& PreSelectResultPtr() const& noexcept { return preSelectCtx_.ResultPtr(); }
-	PreSelectMode PreSelectStrategy() const noexcept { return preSelectCtx_.Mode(); }
+	const PreSelect& PreSelectResults() const& noexcept { return *preSelect_; }
 	// Borrows the metadata of the active preselect representation; its lifetime and namespace locks must be retained.
 	ResultMetadataView ResultMetadata() const& noexcept;
 	// Borrows index metadata; requires a locked right namespace and a preselect other than Values.
 	NamespaceMetadataView RightNsMetadata() const& noexcept;
-	const NamespaceImplPtr& RightNs() const noexcept { return rightNs_; }
+	const NamespaceResults* LeftNsJoinedResults() const& noexcept;
 	Explain::Duration SelectTime() const noexcept { return selectTime_; }
-	const std::string& ExplainOneSelect() const& noexcept { return explainOneSelect_; }
-	std::span<const ItemsProcessor> ChildItemsProcessors() const noexcept {
-		return std::span<const ItemsProcessor>{childItemsProcessors_.data(), childItemsProcessors_.size()};
-	}
+	const std::string& ExplainSelect() const& noexcept { return explainSelect_; }
+	std::span<const ItemsProcessor> ChildItemsProcessors() const noexcept { return childItemsProcessors_; }
 
-	auto ExplainOneSelect() const&& = delete;
+	auto ExplainSelect() const&& = delete;
 	auto PreSelectResults() const&& = delete;
-	auto PreSelectResultPtr() const&& = delete;
 	auto ResultMetadata() const&& = delete;
 	auto RightNsMetadata() const&& = delete;
+	auto LeftNsJoinedResults() const&& = delete;
 
 private:
-	std::span<ItemsProcessor> childItemsProcessors() {
-		return std::span<ItemsProcessor>{childItemsProcessors_.data(), childItemsProcessors_.size()};
-	}
+	enum class [[nodiscard]] SelectExplainSource : uint8_t { None, WithoutJoinedItems, WithJoinedItems };
 
+	ItemsProcessor(NamespaceImplPtr leftNs, NamespaceImplPtr rightNs, int leftNsId, int rightNsId, CacheRes&& joinRes, Query&& itemQuery,
+				   std::shared_ptr<const FieldsFilter> fieldsFilter, LocalQueryResults& result, ConstJoinedQueryImpl joinQuery,
+				   size_t joinEntriesStart, PreSelect::CPtr preSelect, uint16_t joinedFieldIdx, ItemsProcessors&& childItemsProcessors,
+				   FtFunctionsHolder& selectFunctions, int64_t lastUpdateTime, SetLimit0ForChangeJoin limit0, const RdxContext& rdxCtx);
+
+	bool isOnConditionPreselectEnabled() const noexcept;
+	bool selectForOnCondition(Query&, LocalQueryResults&, Explain&, int mainQueryMaxIterations, FloatVectorsHolderMap*, const RdxContext&);
 	VariantArray readValuesFromPreSelect(const QueryJoinEntry&) const;
 	template <typename Cont, typename Fn>
 	VariantArray readValuesOfRightNsFrom(const Cont& from, const Fn& createPayload, const QueryJoinEntry&, const PayloadType&) const;
-	void selectFromRightNs(LocalQueryResults& joinItemR, ConstQueryImpl, FloatVectorsHolderMap*, bool& found, bool& matchedAtLeastOnce);
-	void selectFromPreSelectValues(LocalQueryResults& joinItemR, ConstQueryImpl, bool& found, bool& matchedAtLeastOnce) const;
+	bool selectFromRightNs(LocalQueryResults&, ConstQueryImpl, FloatVectorsHolderMap*, SelectExplainSource);
+	static bool selectFromPreSelectValues(LocalQueryResults&, ConstQueryImpl, const PreSelect::Values&);
 
-	static PreSelect::ValuesOptimizationStatus isValuesOptimizationEnabled(ConstQueryImpl jItemQ, const NamespaceImplPtr& jns,
-																		   ConstQueryImpl mainQ);
-
-	static joins::PreSelect::CPtr buildPreSelect(int nsid, ConstQueryImpl query, size_t joinedField,
-												 std::span<ItemsProcessor> itemsProcessors, PreSelect::ValuesOptimizationStatus,
+	static joins::PreSelect::CPtr buildPreSelect(ConstQueryImpl query, ConstJoinedQueryImpl joinedQuery, size_t joinedField, int rightNsId,
+												 std::span<ItemsProcessor> itemsProcessors, const FieldsFilter& rightNsFilter,
 												 const NamespaceImplPtr& ns, const NamespaceImplPtr& jns, LocalQueryResults&,
 												 FtFunctionsHolder&, CacheRes&, const RdxContext&);
 
@@ -114,22 +108,21 @@ private:
 	int called_, matched_;
 	NamespaceImplPtr leftNs_;
 	NamespaceImplPtr rightNs_;
-	const QueryResultsContext* rightNsCtx_;
 	int leftNsId_;
 	int rightNsId_;
 	CacheRes joinRes_;
 	Query itemQuery_;
-	FieldsFilter fieldsFilter_;
+	std::shared_ptr<const FieldsFilter> fieldsFilter_;
 	LocalQueryResults& result_;
 	ConstJoinedQueryImpl joinQuery_;
 	size_t joinEntriesStart_ = 0;
-	PreSelectExecuteCtx preSelectCtx_;
-	std::string explainOneSelect_;
+	PreSelect::CPtr preSelect_;
+	std::string explainSelect_;
+	SelectExplainSource selectExplainSource_ = SelectExplainSource::None;
 	uint16_t joinedFieldIdx_;
 	FtFunctionsHolder& selectFunctions_;
 	const RdxContext& rdxCtx_;
 	bool optimized_ = false;
-	bool inTransaction_ = false;
 	int64_t lastUpdateTime_ = 0;
 	Explain::Duration selectTime_ = Explain::Duration::zero();
 	SetLimit0ForChangeJoin limit0_ = SetLimit0ForChangeJoin_False;
@@ -139,6 +132,10 @@ private:
 	ItemsProcessors childItemsProcessors_;
 	bool skipJoinCache_ = false;
 };
+
+inline const NamespaceResults* LeftNsJoinedResults(std::span<const ItemsProcessor> itemsProcessors) noexcept {
+	return itemsProcessors.empty() ? nullptr : itemsProcessors.front().LeftNsJoinedResults();
+}
 
 }  // namespace joins
 }  // namespace reindexer

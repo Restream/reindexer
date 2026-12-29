@@ -3,6 +3,7 @@
 #include <thread>
 #include <type_traits>
 #include "core/system_ns_names.h"
+#include "tools/fsops.h"
 #include "vendor/gason/gason.h"
 
 namespace reindexer_tests {

@@ -144,8 +144,13 @@ private:
 	static const unsigned kMaxScalarValue = 10000;
 	static const unsigned kCount1000 = 1000;
 	static const unsigned kStringLen = 40;
+#ifdef REINDEX_WITH_TSAN
+	static const unsigned kMaxArrayLen = 32;
+	static const unsigned kFirstArrayLen = 4;
+#else
 	static const unsigned kMaxArrayLen = 100;
 	static const unsigned kFirstArrayLen = 20;
+#endif
 	static const unsigned kSecondArrayMaxLen = 20;
 	static const unsigned kIntArrayLen = 10;
 

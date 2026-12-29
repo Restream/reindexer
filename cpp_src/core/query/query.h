@@ -116,11 +116,15 @@ public:
 	}
 	[[nodiscard]] Query&& Delete() && noexcept { return std::move(Delete()); }
 
-	/// Parses pure sql select query and initializes Query object data members as a result.
-	/// @param q - sql query.
+	/// Parses a Reindexer SQL statement.
+	/// In `WHERE` clauses, `OR` has higher precedence than `AND`. Use parentheses to group conditions explicitly.
+	/// @param q - SQL statement.
 	[[nodiscard]] static Query FromSQL(std::string_view q);
 	[[nodiscard]] std::string GetSQL(bool stripArgs = false) const;
 
+	/// Parses a JSON DSL query. In each `filters` array, `OR` has higher precedence than `AND`.
+	/// Use nested `filters` arrays to group conditions explicitly.
+	/// @param dsl - JSON DSL query string.
 	static Query FromJSON(std::string_view dsl);
 	[[nodiscard]] std::string GetJSON() const;
 
@@ -748,7 +752,9 @@ public:
 	Query& Merge(Query&& q) &;
 	[[nodiscard]] Query&& Merge(Query&& q) && { return std::move(Merge(std::move(q))); }
 
-	/// Sets next operation type to Or.
+	/// Connects the next condition or group with `OR`.
+	/// In Reindexer `WHERE` clauses, `OR` has higher precedence than `AND`.
+	/// `A AND B OR C` means `A AND (B OR C)`. To get `(A AND B) OR C`, group A and B with OpenBracket() and CloseBracket().
 	/// @return Query object.
 	Query& Or() &;
 	[[nodiscard]] Query&& Or() && { return std::move(Or()); }
@@ -757,7 +763,9 @@ public:
 	/// @return Query object.
 	Query& Not() &;
 	[[nodiscard]] Query&& Not() && { return std::move(Not()); }
-	/// Sets next operation type to And.
+
+	/// Connects the next condition or group with `AND`, the default in `WHERE` clauses.
+	/// `OR` has higher precedence than `AND`. See Or().
 	/// @return Query object.
 	Query& And() & noexcept {
 		assertrx_dbg(nextOp_ == OpAnd);
@@ -891,6 +899,10 @@ private:
 		sortingEntries_.clear();
 		forcedSortOrder_.clear();
 	}
+	void copySortingFrom(const Query& src) {
+		sortingEntries_ = src.sortingEntries_;
+		forcedSortOrder_ = src.forcedSortOrder_;
+	}
 
 	void clearAggregations() noexcept { aggregations_.clear(); }
 
@@ -969,6 +981,7 @@ private:
 
 	[[nodiscard]] const std::vector<JoinedQuery>& joinQueries() const& noexcept { return joinQueries_; }
 	[[nodiscard]] std::span<JoinedQuery> getJoinQueriesSpan() & noexcept;
+	[[nodiscard]] std::span<Query> getSubQueriesSpan() & noexcept;
 	[[nodiscard]] const std::vector<JoinedQuery>& mergeQueries() const& noexcept { return mergeQueries_; }
 	[[nodiscard]] const std::vector<Query>& subQueries() const& noexcept { return subQueries_; }
 	[[nodiscard]] const std::vector<AggregateEntry>& aggregations() const& noexcept { return aggregations_; }

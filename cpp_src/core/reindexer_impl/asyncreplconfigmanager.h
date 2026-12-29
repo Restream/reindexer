@@ -38,8 +38,8 @@ public:
 		~Lock() RX_RELEASE();
 		// Publishes the source and unlocks, if it is not unlocked yet
 		void Unlock() noexcept RX_RELEASE();
-		// For the owner, which has published the source itself
-		void UnlockPublished() noexcept RX_RELEASE();
+		// Use when the source has already been published or the configuration has not changed.
+		void UnlockWithoutPublish() noexcept RX_RELEASE();
 
 	private:
 		AsyncReplConfigManager& owner_;
@@ -52,8 +52,8 @@ public:
 	// Applies a stored async config item; the caller's lock must cover its namespace write too
 	void ApplyConfigItem(Item& item, const RdxContext& ctx) RX_REQUIRES(mtx_);
 	void HandleAction(const gason::JsonNode& action, cluster::RaftInfo::Role role, const RdxContext& ctx) RX_REQUIRES(!mtx_, !sourceMtx_);
-	// Replaces the cluster's part of the config, keeping the node's role. Is used by the RAFT cluster
-	void ApplyClusterPart(const AsyncReplConfigSource& source, const RdxContext& lockCtx) RX_REQUIRES(!mtx_, !sourceMtx_);
+	// Replaces the cluster's part of the config under the caller's lock, keeping the node's role.
+	void ApplyClusterPart(const AsyncReplConfigSource& source, const RdxContext& ctx) RX_REQUIRES(mtx_);
 	std::shared_ptr<const AsyncReplConfigSource> GetSource() const RX_REQUIRES(!sourceMtx_);
 
 private:
@@ -74,7 +74,6 @@ private:
 	// expected here: it uses its own context, and the calls in it must not fail otherwise
 	void publish() noexcept RX_REQUIRES(mtx_, !sourceMtx_);
 	void revokeSource(const cluster::AsyncReplConfigData& applied, const RdxContext& ctx) RX_REQUIRES(mtx_);
-	void applyClusterPartLocked(const AsyncReplConfigSource& source, const RdxContext& ctx) RX_REQUIRES(mtx_);
 	void upsertConfig(const cluster::AsyncReplConfigData& config, const RdxContext& ctx) RX_REQUIRES(mtx_);
 	SavedConfig loadSource(const RdxContext& ctx) RX_REQUIRES(mtx_);
 	void saveSource(const AsyncReplConfigSource& source, const RdxContext& ctx) RX_REQUIRES(mtx_);

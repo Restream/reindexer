@@ -2,6 +2,7 @@
 
 #include <cstdlib>
 #include <functional>
+#include <span>
 
 #include "core/tag_name_index.h"
 #include "estl/h_vector.h"
@@ -14,21 +15,22 @@ namespace reindexer {
 class TagsMatcher;
 
 using TagsPath = h_vector<TagName, 16>;
+using TagsPathView = std::span<const TagName>;
 void Dump(auto& os, const TagsPath&, const TagsMatcher* = nullptr);
 
-enum [[nodiscard]] IndexedTagsPathCompareType { IgnoreAllOmittedIndexes, NotIgnoreLeftTrailingIndexes, NotIgnoreTrailingIndexes };
+enum [[nodiscard]] TagsPathWithSubscriptsCompareType { IgnoreAllOmittedIndexes, NotIgnoreLeftTrailingIndexes, NotIgnoreTrailingIndexes };
 
-class [[nodiscard]] IndexedTagsPathView : public std::span<const IndexedPathNode> {
+class [[nodiscard]] TagsPathWithSubscriptsView : public std::span<const IndexedPathNode> {
 	using Base = std::span<const IndexedPathNode>;
 
 public:
 	using Base::Base;
 	template <size_t Count>
-	IndexedTagsPathView(std::span<const IndexedPathNode, Count> other) noexcept : Base{other} {}
-	IndexedTagsPathView(std::span<const IndexedPathNode, std::dynamic_extent> other) noexcept : Base{other} {}
+	TagsPathWithSubscriptsView(std::span<const IndexedPathNode, Count> other) noexcept : Base{other} {}
+	TagsPathWithSubscriptsView(std::span<const IndexedPathNode, std::dynamic_extent> other) noexcept : Base{other} {}
 };
 
-inline auto ComparePrefix(IndexedTagsPathView lhs, IndexedTagsPathView rhs) noexcept {
+inline auto ComparePrefix(TagsPathWithSubscriptsView lhs, TagsPathWithSubscriptsView rhs) noexcept {
 	struct [[nodiscard]] PrefixCompRes {
 		size_t leftPos;
 		size_t rightPos;
@@ -58,14 +60,14 @@ inline auto ComparePrefix(IndexedTagsPathView lhs, IndexedTagsPathView rhs) noex
 	return PrefixCompRes{lI, rI, result};
 }
 
-bool Compare(IndexedTagsPathView lhs, const TagsPath& rhs) noexcept;
+bool Compare(TagsPathWithSubscriptsView lhs, const TagsPath& rhs) noexcept;
 
 template <unsigned hvSize>
-class [[nodiscard]] IndexedTagsPathImpl : public h_vector<IndexedPathNode, hvSize> {
+class [[nodiscard]] TagsPathWithSubscriptsImpl : public h_vector<IndexedPathNode, hvSize> {
 public:
 	using Base = h_vector<IndexedPathNode, hvSize>;
 	using Base::Base;
-	explicit IndexedTagsPathImpl(const TagsPath& tp) {
+	explicit TagsPathWithSubscriptsImpl(TagsPathView tp) {
 		this->reserve(tp.size());
 		for (auto t : tp) {
 			this->emplace_back(t);
@@ -98,18 +100,18 @@ public:
 	}
 
 	template <unsigned otherHvSize>
-	bool ComparePrefix(const IndexedTagsPathImpl<otherHvSize>& other) const noexcept {
+	bool ComparePrefix(const TagsPathWithSubscriptsImpl<otherHvSize>& other) const noexcept {
 		return reindexer::ComparePrefix(*this, other).res;
 	}
 
 	void Dump(auto& os, TagsMatcher* = nullptr) const;
 
-	bool operator==(const IndexedTagsPathImpl&) = delete;  // use Compare
+	bool operator==(const TagsPathWithSubscriptsImpl&) = delete;  // use Compare
 };
-using IndexedTagsPath = IndexedTagsPathImpl<6>;
+using TagsPathWithSubscripts = TagsPathWithSubscriptsImpl<6>;
 
-template <IndexedTagsPathCompareType compareType>
-bool Compare(IndexedTagsPathView lhs, IndexedTagsPathView rhs) noexcept {
+template <TagsPathWithSubscriptsCompareType compareType>
+bool Compare(TagsPathWithSubscriptsView lhs, TagsPathWithSubscriptsView rhs) noexcept {
 	const size_t lSize = lhs.size();
 	const size_t rSize = rhs.size();
 	size_t lPrefixCompareSize = lSize;

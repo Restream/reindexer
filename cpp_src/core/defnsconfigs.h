@@ -54,6 +54,7 @@ constexpr std::string_view kDefNamespacesConfig = R"json({
 				"max_iterations_idset_preresult":20000,
 				"index_updates_counting_mode":false,
 				"sync_storage_flush_limit":20000,
+				"storage_flush_chunk_size_bytes":0,
 				"ann_storage_cache_build_timeout_ms": 5000,
 				"cache":{
 					"index_idset_cache_size":134217728,
@@ -139,7 +140,13 @@ const NamespaceDef kSystemNsDefs[] = {
 		.AddIndex("transactions.avg_steps_count", "-", "int64", IndexOpts().Dense().NoIndexColumn())
 		.AddIndex("transactions.avg_prepare_time_us", "-", "int64", IndexOpts().Dense().NoIndexColumn())
 		.AddIndex("transactions.avg_commit_time_us", "-", "int64", IndexOpts().Dense().NoIndexColumn())
-		.AddIndex("transactions.avg_copy_time_us", "-", "int64", IndexOpts().Dense().NoIndexColumn()),
+		.AddIndex("transactions.avg_copy_time_us", "-", "int64", IndexOpts().Dense().NoIndexColumn())
+		.AddIndex("flushes.total_count", "-", "int64", IndexOpts().Dense().NoIndexColumn())
+		.AddIndex("flushes.total_avg_latency_us", "-", "int64", IndexOpts().Dense().NoIndexColumn())
+		.AddIndex("flushes.total_flushed_updates_count", "-", "int64", IndexOpts().Dense().NoIndexColumn())
+		.AddIndex("flushes.last_sec_count", "-", "int64", IndexOpts().Dense().NoIndexColumn())
+		.AddIndex("flushes.last_sec_avg_latency_us", "-", "int64", IndexOpts().Dense().NoIndexColumn())
+		.AddIndex("flushes.last_sec_flushed_updates_count", "-", "int64", IndexOpts().Dense().NoIndexColumn()),
 	NamespaceDef(kActivityStatsNamespace, StorageOpts())
 		.AddIndex("query_id", "hash", "int", IndexOpts().PK())
 		.AddIndex("client", "-", "string", IndexOpts().Dense().NoIndexColumn())
@@ -167,6 +174,8 @@ const NamespaceDef kSystemNsDefs[] = {
 		.AddIndex("total.data_size", "-", "int64", IndexOpts().Dense().NoIndexColumn())
 		.AddIndex("total.indexes_size", "-", "int64", IndexOpts().Dense().NoIndexColumn())
 		.AddIndex("total.cache_size", "-", "int64", IndexOpts().Dense().NoIndexColumn())
+		.AddIndex("storage.async_batches_size", "-", "int64", IndexOpts().Dense().NoIndexColumn())
+		.AddIndex("storage.async_updates_count", "-", "int64", IndexOpts().Dense().NoIndexColumn())
 		.AddIndex("strings_waiting_to_be_deleted_size", "-", "int64", IndexOpts().Dense().NoIndexColumn())
 		.AddIndex("storage_ok", "-", "bool", IndexOpts().Dense().NoIndexColumn())
 		.AddIndex("storage_enabled", "-", "bool", IndexOpts().Dense().NoIndexColumn())

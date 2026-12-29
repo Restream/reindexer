@@ -58,7 +58,7 @@ public:
 		IndexedSkipFilter MakeCleanCopy() const noexcept { return IndexedSkipFilter(*f_); }
 		IndexedSkipFilter MakeSkipFilter() const noexcept { return IndexedSkipFilter(*f_); }
 
-		RX_ALWAYS_INLINE bool contains(int field) const noexcept { return f_->contains(field); }
+		RX_ALWAYS_INLINE bool contains(int field) const noexcept { return f_->Contains(field); }
 		RX_ALWAYS_INLINE bool match(const TagsPath&) const noexcept { return false; }
 
 	private:
@@ -72,8 +72,8 @@ public:
 		RestrictingFilter MakeCleanCopy() const noexcept { return RestrictingFilter(*f_); }
 		IndexedSkipFilter MakeSkipFilter() const noexcept { return IndexedSkipFilter(*f_); }
 		RX_ALWAYS_INLINE bool HasArraysFields(const PayloadTypeImpl& pt) const noexcept {
-			for (auto f : *f_) {
-				if (f >= 0 && pt.Field(f).IsArray()) {
+			for (const auto field : *f_) {
+				if (const auto* fieldIdx = field.TryIndex(); fieldIdx && pt.Field(*fieldIdx).IsArray()) {
 					return true;
 				}
 			}
@@ -81,11 +81,11 @@ public:
 		}
 
 		RX_ALWAYS_INLINE bool contains(int field) noexcept {
-			match_ = f_->contains(field);
+			match_ = f_->Contains(field);
 			return match_;
 		}
 		RX_ALWAYS_INLINE bool match(const TagsPath& tagsPath) noexcept {
-			match_ = match_ && f_->getTagsPathsLength() && f_->match(tagsPath);
+			match_ = match_ && !f_->Paths().empty() && f_->Match(tagsPath);
 			return match_;
 		}
 

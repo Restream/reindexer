@@ -204,8 +204,8 @@ bool BaseEncoder<Builder>::encode(ConstPayload* pl, Serializer& rdser, BuilderT&
 	}
 
 	PathScopeT pathScope(curTagsPath_, tagName);
-	TagsPathScope<IndexedTagsPathInternalT> indexedPathScope(indexedTagsPath_,
-															 kIsNotDummy ? IndexedPathNode{indexedTag} : IndexedPathNode{TagName::Empty()});
+	TagsPathScope<TagsPathWithSubscriptsInternalT> indexedPathScope(
+		indexedTagsPath_, kIsNotDummy ? IndexedPathNode{indexedTag} : IndexedPathNode{TagName::Empty()});
 
 	if (tagField >= 0) {
 		if (!pl) [[unlikely]] {

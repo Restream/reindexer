@@ -2,6 +2,7 @@
 #include <gtest/gtest.h>
 #include <fstream>
 #include <future>
+#include "auth_tools.h"
 #include "cluster/sharding/ranges.h"
 #include "core/cjson/csvbuilder.h"
 #include "core/cjson/jsonbuilder.h"

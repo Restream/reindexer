@@ -4,6 +4,7 @@
 #include <functional>
 #include <ostream>
 #include <string>
+#include <utility>
 #include "cluster/config.h"
 #include "core/namespace/namespacenamemap.h"
 #include "estl/fast_hash_map.h"
@@ -125,6 +126,7 @@ struct [[nodiscard]] NamespaceConfigData {
 	int64_t maxIterationsIdSetPreSelect = 20'000;
 	bool idxUpdatesCountingMode = false;
 	int syncStorageFlushLimit = 20'000;
+	int storageFlushChunkSizeBytes = 0;
 	int annStorageCacheBuildTimeout = 5'000;
 	NamespaceCacheConfigData cacheConfig;
 
@@ -214,7 +216,14 @@ public:
 	int setHandler(std::function<void(const ReplicationConfigData&)> handler) RX_REQUIRES(!mtx_);
 	void unsetHandler(int id) RX_REQUIRES(!mtx_);
 
-	const fast_hash_map<std::string, EmbedderConfigData, hash_str, equal_str, less_str>& GetEmbeddersConfig() const RX_REQUIRES(!mtx_);
+	// The handler must not retain the config reference.
+	template <typename Handler>
+	void SetEmbeddersHandler(Handler handler) RX_REQUIRES(!mtx_) {
+		setHandler(EmbeddersConf,
+				   [this, handler = std::move(handler)]() RX_REQUIRES_SHARED(mtx_) { handler(std::as_const(embeddersData_)); });
+	}
+
+	fast_hash_map<std::string, EmbedderConfigData, hash_str, equal_str, less_str> GetEmbeddersConfig() const RX_REQUIRES(!mtx_);
 	cluster::AsyncReplConfigData GetAsyncReplicationConfig() const RX_REQUIRES(!mtx_);
 	ReplicationConfigData GetReplicationConfig() const RX_REQUIRES(!mtx_);
 	void GetNamespaceConfig(std::string_view nsName, NamespaceConfigData& data) const RX_REQUIRES(!mtx_);
@@ -244,8 +253,8 @@ private:
 	Error replicationDataLoadResult_;
 	Error embeddersDataLoadResult_;
 	fast_hash_map<std::string, NamespaceConfigData, nocase_hash_str, nocase_equal_str, nocase_less_str> namespacesData_;
-	fast_hash_map<std::string, EmbedderConfigData, hash_str, equal_str, less_str> embeddersData_;
-	std::array<std::function<void()>, kConfigTypesTotalCount> handlers_;
+	fast_hash_map<std::string, EmbedderConfigData, hash_str, equal_str, less_str> embeddersData_ RX_GUARDED_BY(mtx_);
+	std::array<std::function<void()>, kConfigTypesTotalCount> handlers_ RX_GUARDED_BY(mtx_);
 	fast_hash_map<int, std::function<void(const ReplicationConfigData&)>> replicationConfigDataHandlers_;
 	int handlersCounter_ = 0;
 	mutable shared_timed_mutex mtx_;

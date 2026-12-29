@@ -1,6 +1,5 @@
 #include "function_invoker.h"
 #include "core/namespace/namespaceimpl.h"
-#include "core/payload/payloadvalue.h"
 
 namespace reindexer {
 namespace functions {

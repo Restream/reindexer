@@ -19,7 +19,7 @@
 #include "core/item_tree/data_extractor.h"
 #include "core/namespace/namespaceimpl.h"
 #include "core/payload/payloadfieldtype.h"
-#include "core/type_consts_helpers.h"
+#include "core/payload/payloadiface.h"
 #include "tools/float_comparison.h"
 #include "tools/overflow.h"
 #include "tools/serilize/wrserializer.h"
@@ -88,7 +88,7 @@ VariantArray asArrayResult(VariantArray values) {
 	return values;
 }
 
-VariantArray& fieldBuf(ExprEvalContext& ctx) {
+VariantArray& fieldBuf(auto& ctx) {
 	ctx.fieldScratch.Clear();
 	return ctx.fieldScratch;
 }
@@ -109,26 +109,47 @@ bool hasExplicitElementIndex(std::string_view path) noexcept {
 	return false;
 }
 
-ExprScalar scalarFromIndexedField(ExprEvalContext& ctx, int fieldIdx, std::string_view name) {
-	const auto& fieldType = ctx.dataExtractor.Type().Field(fieldIdx);
-	if (fieldType.IsArray()) {
-		if (ctx.whereMode) {
-			throwWrongFieldType(name);
-		}
-		throw Error(errParams, kArrayNullOutsideConcatError);
-	}
-	if (fieldType.Type().Is<KeyValueType::FloatVector>()) {
+enum class [[nodiscard]] ScalarContext { Condition, Update };
+
+[[noreturn]] void throwArrayField(std::string_view name, ScalarContext context) {
+	if (context == ScalarContext::Condition) {
 		throwWrongFieldType(name);
 	}
-	VariantArray values;
-	ctx.dataExtractor.Get(fieldIdx, values);
+	throw Error(errParams, kArrayNullOutsideConcatError);
+}
+
+ExprScalar scalarFromFieldValues(const VariantArray& values, std::string_view name) {
+	if (values.empty() || values.IsNullValue()) {
+		return {};
+	}
+	if (values.size() != 1) {
+		throwWrongFieldType(name);
+	}
+	return scalarFromNumeric(values.front(), name);
+}
+
+ExprScalar scalarFromIndexedField(const auto& extractor, int fieldIdx, VariantArray& values, std::string_view name, ScalarContext context) {
+	const auto& fieldType = extractor.Type().Field(fieldIdx);
+	if (fieldType.IsArray()) {
+		throwArrayField(name, context);
+	}
+	if (fieldType.IsFloatVector()) {
+		throwWrongFieldType(name);
+	}
+	extractor.Get(fieldIdx, values);
 	if (values.empty() || values.IsNullValue()) {
 		throw Error(errParams, "Calculating value of an empty field is impossible: '{}'", name);
 	}
 	return scalarFromNumeric(values.front(), name);
 }
 
-ExprScalar evaluateScalar(const ExprNode& node, ExprEvalContext& ctx);
+ExprScalar scalarFromBoundField(const auto& extractor, const ExprFieldBinding& binding, VariantArray& values, std::string_view name) {
+	extractor.GetByFieldsSet(binding.fields, values, binding.fieldType, binding.compositeFieldsTypes);
+	return scalarFromFieldValues(values, name);
+}
+
+template <typename Context>
+ExprScalar evaluateScalar(const ExprNode& node, Context& ctx);
 
 std::string literalToken(const Variant& v) {
 	if (v.Type().Is<KeyValueType::Bool>()) {
@@ -254,7 +275,8 @@ ExprScalar evaluateScalarNumber(const ExprNumber& node) {
 	throwWrongFieldType(literalToken(node.value));
 }
 
-ExprScalar evaluateScalarUnary(const ExprUnaryMinus& node, ExprEvalContext& ctx) {
+template <typename Context>
+ExprScalar evaluateScalarUnary(const ExprUnaryMinus& node, Context& ctx) {
 	const auto v = evaluateScalar(*node.child, ctx);
 	if (v.empty()) {
 		return {};
@@ -269,7 +291,8 @@ ExprScalar evaluateScalarUnary(const ExprUnaryMinus& node, ExprEvalContext& ctx)
 	return ExprScalar::FromDouble(-v.d);
 }
 
-ExprScalar evaluateScalarBinary(const ExprBinary& node, ExprEvalContext& ctx) {
+template <typename Context>
+ExprScalar evaluateScalarBinary(const ExprBinary& node, Context& ctx) {
 	if (node.op == ExprBinOp::Concat) {
 		throw Error(errParams, kArrayInArithmeticError);
 	}
@@ -324,19 +347,13 @@ ExprScalar evaluateScalarBinary(const ExprBinary& node, ExprEvalContext& ctx) {
 	return {};
 }
 
-ExprScalar evaluateScalar(const ExprNode& node, ExprEvalContext& ctx) {
+template <typename Context>
+ExprScalar evaluateScalar(const ExprNode& node, Context& ctx) {
 	switch (node.Type()) {
 		case ExprNodeType::Number:
 			return evaluateScalarNumber(static_cast<const ExprNumber&>(node));
-		case ExprNodeType::Field: {
-			const auto& field = static_cast<const ExprField&>(node);
-			if (ctx.payloadData && field.slot < ctx.fieldBindings.size()) {
-				if (const auto& binding = ctx.fieldBindings[field.slot]; binding.directRead != ExprFieldBinding::DirectRead::None) {
-					return readPayloadScalar(binding, ctx.payloadData);
-				}
-			}
-			return field.EvaluateScalar(ctx);
-		}
+		case ExprNodeType::Field:
+			return static_cast<const ExprField&>(node).EvaluateScalar(ctx);
 		case ExprNodeType::UnaryMinus:
 			return evaluateScalarUnary(static_cast<const ExprUnaryMinus&>(node), ctx);
 		case ExprNodeType::Binary:
@@ -350,7 +367,7 @@ ExprScalar evaluateScalar(const ExprNode& node, ExprEvalContext& ctx) {
 	return {};
 }
 
-void appendConcatOperand(const ExprNode& node, ExprEvalContext& ctx, VariantArray& out) {
+void appendConcatOperand(const ExprNode& node, UpdateExprContext& ctx, VariantArray& out) {
 	if (isConcatNode(node)) {
 		const auto& binary = static_cast<const ExprBinary&>(node);
 		appendConcatOperand(*binary.left, ctx, out);
@@ -447,18 +464,22 @@ ExpressionAst ExpressionAst::Parse(std::string_view expr, bool whereMode) {
 	return ExpressionAst{std::move(root), ctx.TakeFieldNames()};
 }
 
-VariantArray ExpressionAst::Evaluate(ExprEvalContext& ctx) const {
+VariantArray ExpressionAst::Evaluate(UpdateExprContext& ctx) const {
 	assertrx_throw(root_);
-	assertrx_throw(!ctx.whereMode);
 	return root_->Evaluate(ctx);
 }
 
-ExprScalar ExpressionAst::EvaluateScalar(ExprEvalContext& ctx) const {
+ExprScalar ExpressionAst::EvaluateScalar(UpdateExprContext& ctx) const {
 	assertrx_throw(root_);
 	return evaluateScalar(*root_, ctx);
 }
 
-VariantArray ExprNumber::Evaluate(ExprEvalContext&) const { return VariantArray{value}; }
+ExprScalar ExpressionAst::EvaluateScalar(ConditionExprContext& ctx) const {
+	assertrx_throw(root_);
+	return evaluateScalar(*root_, ctx);
+}
+
+VariantArray ExprNumber::Evaluate(UpdateExprContext&) const { return VariantArray{value}; }
 
 std::string ExprNode::Dump() const {
 	WrSerializer ser;
@@ -482,78 +503,41 @@ ExprFieldBinding::ExprFieldBinding(int idx, const PayloadFieldType& fieldType) n
 		});
 }
 
-ExprField::FieldAccess ExprField::resolveAccess(ExprEvalContext& ctx, int& fieldIdx, const ExprFieldBinding*& binding) const {
-	binding = nullptr;
-	if (!ctx.updateIndexBindings.empty()) {
-		assertrx_throw(slot < ctx.updateIndexBindings.size());
-		if (const int indexNo = ctx.updateIndexBindings[slot]; indexNo != IndexValueType::NotSet) {
-			fieldIdx = indexNo;
-			return FieldAccess::Indexed;
+bool ExprField::tryGetIndex(const UpdateExprContext& ctx, int& fieldIdx) const {
+	if (!ctx.updateFieldBindings.empty()) {
+		assertrx_throw(slot < ctx.updateFieldBindings.size());
+		if (const auto* indexNo = std::get_if<int>(&ctx.updateFieldBindings[slot])) {
+			fieldIdx = *indexNo;
+			return true;
 		}
-		return FieldAccess::JsonPath;
+		return false;
 	}
-	if (!ctx.fieldBindings.empty()) {
-		assertrx_throw(slot < ctx.fieldBindings.size());
-		binding = &ctx.fieldBindings[slot];
-		if (!binding->compositeFieldsTypes.empty()) {
-			throwWrongFieldType(name);
-		}
-		if (binding->payloadFieldIdx) {
-			fieldIdx = *binding->payloadFieldIdx;
-			return FieldAccess::Indexed;
-		}
-		return FieldAccess::BindingFields;
-	}
-	if (ctx.dataExtractor.Type().FieldByName(name, fieldIdx)) {
-		return FieldAccess::Indexed;
-	}
-	return FieldAccess::JsonPath;
+	return ctx.dataExtractor.Type().FieldByName(name, fieldIdx);
 }
 
-void ExprField::getByJsonPath(ExprEvalContext& ctx, VariantArray& out) const {
-	const std::string_view jsonPath = ctx.updateIndexBindings.empty() ? jsonPathForEval(ctx.ns) : std::string_view{name};
-	if (ctx.dataExtractor.ContainsMultidimensionalArray(jsonPath)) {
+void ExprField::getByJsonPath(UpdateExprContext& ctx, VariantArray& out) const {
+	if (ctx.dataExtractor.ContainsMultidimensionalArray(ctx.ns.tagsMatcher().path2tag(name))) {
 		throwMultidimensionalArray(name);
 	}
-	ctx.dataExtractor.GetByJsonPath(jsonPath, out, KeyValueType::Undefined{});
+	TagsPathWithSubscripts unboundPath;
+	auto& path = ctx.updateFieldBindings.empty() ? unboundPath : std::get<TagsPathWithSubscripts>(ctx.updateFieldBindings[slot]);
+	if (path.empty()) {
+		// Earlier SET clauses can introduce tags by assigning a JSON object.
+		path = ctx.ns.tagsMatcher().path2indexedtag(name);
+	}
+	ctx.dataExtractor.GetByPath(path, out, KeyValueType::Undefined{});
 }
 
-std::string_view ExprField::jsonPathForEval(const NamespaceImpl& ns) const {
-	std::string_view jsonPath{name};
-	if (name.find('[') != std::string::npos) {
-		return jsonPath;
-	}
-	if (const auto fieldIdx = ns.tryGetIndexByNameOrJsonPath(jsonPath)) {
-		const auto& index{ns.indexes()[*fieldIdx]};
-		if (IsComposite(index->Type())) {
-			throwWrongFieldType(name);
-		}
-		if (index->Opts().IsSparse()) {
-			const auto& fields{index->Fields()};
-			if (fields.getJsonPathsLength() > 0) {
-				jsonPath = fields.getJsonPath(0);
-			} else {
-				throw Error(errParams, "Field '{}' doesn't have json path", name);
-			}
-		}
-	}
-	return jsonPath;
-}
-
-VariantArray ExprField::Evaluate(ExprEvalContext& ctx) const {
+VariantArray ExprField::Evaluate(UpdateExprContext& ctx) const {
 	int fieldIdx = 0;
-	[[maybe_unused]] const ExprFieldBinding* binding = nullptr;
-	const auto access = resolveAccess(ctx, fieldIdx, binding);
-	assertrx_throw(access != FieldAccess::BindingFields);
-
 	VariantArray fieldValues;
-	if (access == FieldAccess::Indexed) {
+	if (tryGetIndex(ctx, fieldIdx)) {
 		if (fieldIdx >= ctx.dataExtractor.Type().NumFields()) {
 			const auto& index = *ctx.ns.indexes()[fieldIdx];
 			if (index.Opts().IsArray()) {
 				const auto& fields = index.Fields();
-				for (size_t i = 0; i < fields.getJsonPathsLength(); ++i) {
-					if (ctx.dataExtractor.ContainsMultidimensionalArray(fields.getJsonPath(i))) {
+				for (const auto& path : fields.Paths()) {
+					if (ctx.dataExtractor.ContainsMultidimensionalArray(path)) {
 						throwMultidimensionalArray(name);
 					}
 				}
@@ -577,7 +561,7 @@ VariantArray ExprField::Evaluate(ExprEvalContext& ctx) const {
 		if (fieldType.IsArray()) {
 			const auto& jsonPaths = fieldType.JsonPaths();
 			for (const auto& jsonPath : jsonPaths) {
-				if (ctx.dataExtractor.ContainsMultidimensionalArray(jsonPath)) {
+				if (ctx.dataExtractor.ContainsMultidimensionalArray(ctx.ns.tagsMatcher().path2tag(jsonPath))) {
 					throwMultidimensionalArray(name);
 				}
 			}
@@ -631,11 +615,9 @@ void ExprField::Print(WrSerializer& ser) const {
 	}
 }
 
-ExprScalar ExprField::EvaluateScalar(ExprEvalContext& ctx) const {
+ExprScalar ExprField::EvaluateScalar(UpdateExprContext& ctx) const {
 	int fieldIdx = 0;
-	const ExprFieldBinding* binding = nullptr;
-	const auto access = resolveAccess(ctx, fieldIdx, binding);
-	if (access == FieldAccess::Indexed) {
+	if (tryGetIndex(ctx, fieldIdx)) {
 		if (fieldIdx >= ctx.dataExtractor.Type().NumFields()) {
 			const auto& index = *ctx.ns.indexes()[fieldIdx];
 			if (index.Opts().IsArray()) {
@@ -643,30 +625,13 @@ ExprScalar ExprField::EvaluateScalar(ExprEvalContext& ctx) const {
 			}
 			VariantArray values;
 			ctx.dataExtractor.Get(fieldIdx, values);
-			if (values.empty() || values.IsNullValue()) {
-				return {};
-			}
-			if (values.size() != 1) {
-				throwWrongFieldType(name);
-			}
-			return scalarFromNumeric(values.front(), name);
+			return scalarFromFieldValues(values, name);
 		}
-		return scalarFromIndexedField(ctx, fieldIdx, name);
+		VariantArray values;
+		return scalarFromIndexedField(ctx.dataExtractor, fieldIdx, values, name, ScalarContext::Update);
 	}
 
 	auto& fieldValues = fieldBuf(ctx);
-	if (access == FieldAccess::BindingFields) {
-		assertrx_throw(binding);
-		ctx.dataExtractor.GetByFieldsSet(binding->fields, fieldValues, binding->fieldType, binding->compositeFieldsTypes);
-		if (fieldValues.empty() || fieldValues.IsNullValue()) {
-			return {};
-		}
-		if (fieldValues.size() != 1) {
-			throwWrongFieldType(name);
-		}
-		return scalarFromNumeric(fieldValues.front(), name);
-	}
-
 	getByJsonPath(ctx, fieldValues);
 	if (fieldValues.IsNullValue() || fieldValues.empty()) {
 		return {};
@@ -675,15 +640,28 @@ ExprScalar ExprField::EvaluateScalar(ExprEvalContext& ctx) const {
 		if (fieldValues.size() == 1 && hasExplicitElementIndex(name)) {
 			return scalarFromNumeric(fieldValues.front(), name);
 		}
-		if (ctx.whereMode) {
-			throwWrongFieldType(name);
-		}
-		throw Error(errParams, kArrayNullOutsideConcatError);
+		throwArrayField(name, ScalarContext::Update);
 	}
-	if (fieldValues.size() != 1) {
+	return scalarFromFieldValues(fieldValues, name);
+}
+
+ExprScalar ExprField::EvaluateScalar(ConditionExprContext& ctx) const {
+	assertrx_throw(slot < ctx.bindings.fields.size());
+	const auto& binding = ctx.bindings.fields[slot];
+	if (binding.directRead != ExprFieldBinding::DirectRead::None) {
+		const auto* value = ctx.payload.Value();
+		if (const auto* data = value && !value->IsFree() ? value->Ptr() : nullptr) {
+			return readPayloadScalar(binding, data);
+		}
+	}
+	if (!binding.compositeFieldsTypes.empty()) {
 		throwWrongFieldType(name);
 	}
-	return scalarFromNumeric(fieldValues.front(), name);
+	auto& values = fieldBuf(ctx);
+	if (binding.payloadFieldIdx) {
+		return scalarFromIndexedField(ctx.payload, *binding.payloadFieldIdx, values, name, ScalarContext::Condition);
+	}
+	return scalarFromBoundField(ctx.payload, binding, values, name);
 }
 
 void ExprUnaryMinus::Print(WrSerializer& ser) const {
@@ -692,7 +670,7 @@ void ExprUnaryMinus::Print(WrSerializer& ser) const {
 	printOperand(ser, *child, precedence(*child) < ExprPrecedence::Unary || startsWithMinus(*child));
 }
 
-VariantArray ExprUnaryMinus::Evaluate(ExprEvalContext& ctx) const {
+VariantArray ExprUnaryMinus::Evaluate(UpdateExprContext& ctx) const {
 	const auto result = evaluateScalarUnary(*this, ctx);
 	if (result.empty()) {
 		throw Error(errParams, kArrayNullOutsideConcatError);
@@ -707,7 +685,7 @@ void ExprBinary::Print(WrSerializer& ser) const {
 	printOperand(ser, *right, precedence(*right) <= precedence(op) || (op == ExprBinOp::Sub && startsWithMinus(*right)));
 }
 
-VariantArray ExprBinary::Evaluate(ExprEvalContext& ctx) const {
+VariantArray ExprBinary::Evaluate(UpdateExprContext& ctx) const {
 	if (op != ExprBinOp::Concat) {
 		const auto result = evaluateScalarBinary(*this, ctx);
 		if (result.empty()) {
@@ -734,7 +712,7 @@ void ExprArrayLiteral::Print(WrSerializer& ser) const {
 	ser << ']';
 }
 
-VariantArray ExprArrayLiteral::Evaluate(ExprEvalContext&) const {
+VariantArray ExprArrayLiteral::Evaluate(UpdateExprContext&) const {
 	VariantArray out = values;
 	std::ignore = out.MarkArray();
 	return out;
@@ -783,9 +761,11 @@ void ExprFunction::Print(WrSerializer& ser) const {
 	ser << ')';
 }
 
-VariantArray ExprFunction::Evaluate(ExprEvalContext& ctx) const { return fn_->Execute(ctx, *this); }
+VariantArray ExprFunction::Evaluate(UpdateExprContext& ctx) const { return fn_->Execute(ctx, *this); }
 
-ExprScalar ExprFunction::EvaluateScalar(ExprEvalContext& ctx) const { return fn_->ExecuteScalar(ctx, *this); }
+ExprScalar ExprFunction::EvaluateScalar(UpdateExprContext& ctx) const { return fn_->ExecuteScalar(ctx, *this); }
+
+ExprScalar ExprFunction::EvaluateScalar(ConditionExprContext& ctx) const { return fn_->ExecuteScalar(ctx, *this); }
 
 void ExprFunction::CollectReferencedFields(ExprReferencedFields& fields) const {
 	fn_->CollectReferencedFields(stringArgs, fields);

@@ -1,13 +1,14 @@
 #pragma once
 
 #include <string_view>
+#include "core/payload/fieldsset.h"
 
 namespace reindexer {
 
 class AsyncStorage;
-class FieldsSet;
 class ItemImpl;
 class PayloadValue;
+class TagsMatcher;
 class WrSerializer;
 class lsn_t;
 template <typename T>
@@ -24,7 +25,7 @@ public:
 	explicit ItemStorageWriter(AsyncStorage& storage) noexcept : storage_{storage} {}
 
 	/** @brief Resets the buffer and returns the encoded key; the view remains valid until the buffer changes. */
-	static std::string_view EncodeKey(const PayloadIface<const PayloadValue>&, const FieldsSet& pk, WrSerializer&);
+	static std::string_view EncodeKey(const PayloadIface<const PayloadValue>&, const FieldsSet& pk, const TagsMatcher&, WrSerializer&);
 	/** @brief Resets the buffer and prefixes the already serialized CJSON with its LSN. */
 	static std::string_view EncodeValue(lsn_t, std::string_view cjson, WrSerializer&);
 	/** @brief Appends CJSON directly after the LSN header; indexed vectors must already be materialized in the item. */

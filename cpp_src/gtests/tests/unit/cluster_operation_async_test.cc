@@ -1,3 +1,4 @@
+#include "auth_tools.h"
 #include "cluster/consts.h"
 #include "cluster_operation_async_api.h"
 #include "core/system_ns_names.h"

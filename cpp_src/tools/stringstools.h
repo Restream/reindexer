@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cctype>
+#include <cstdint>
 #include <cstring>
 #include <optional>
 #include <string>
@@ -79,6 +80,22 @@ std::string escapeString(std::string_view str);
 std::string unescapeString(std::string_view str);
 KeyValueType detectValueType(std::string_view value);
 Variant stringToVariant(std::string_view value);
+
+// Allocated character buffer size in bytes, including the terminator, without the string object itself.
+template <typename CharT, typename Traits, typename Allocator>
+[[nodiscard]] size_t HeapStringSize(const std::basic_string<CharT, Traits, Allocator>& str) noexcept {
+	const size_t capacity = str.capacity();
+	if (capacity == 0) {
+		return 0;
+	}
+	const auto data = reinterpret_cast<std::uintptr_t>(str.data());
+	const auto object = reinterpret_cast<std::uintptr_t>(&str);
+	// SSO buffers reside inside the string object.
+	if (data >= object && data - object < sizeof(str)) {
+		return 0;
+	}
+	return (capacity + 1) * sizeof(CharT);
+}
 
 RX_ALWAYS_INLINE constexpr bool isalpha(char c) noexcept { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); }
 RX_ALWAYS_INLINE constexpr bool isdigit(char c) noexcept { return (c >= '0' && c <= '9'); }
@@ -407,6 +424,10 @@ struct [[nodiscard]] hash_str {
 RX_ALWAYS_INLINE void deepCopy(std::string& dst, const std::string& src) {
 	dst.resize(src.size());
 	std::memcpy(&dst[0], &src[0], src.size());
+}
+
+inline size_t approximateStringHeapSize(const std::string& str) noexcept {
+	return str.capacity() > std::string{}.capacity() ? str.capacity() + 1 : 0;
 }
 
 constexpr size_t kTmpNsPostfixLen = 20;

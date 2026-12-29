@@ -1,5 +1,4 @@
 #include "indexopts.h"
-#include <ostream>
 #include "core/cjson/jsonbuilder.h"
 #include "core/embedding/embeddingconfig.h"
 #include "core/embedding/protocol/iembed_protocol.h"

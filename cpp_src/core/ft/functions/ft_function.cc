@@ -2,7 +2,6 @@
 #include <algorithm>
 #include <cctype>
 #include "core/function/function_parser.h"
-#include "core/nsselecter/ranks_holder.h"
 #include "core/payload/fieldsset.h"
 #include "core/query/query_impl.h"
 #include "core/queryresults/localqueryresults.h"
@@ -35,11 +34,6 @@ inline void trim(std::string& s) {
 	s.erase(std::find_if(s.rbegin(), s.rend(), [](int ch) { return !std::isspace(ch); }).base(), s.end());
 }
 
-bool FtFunction::Empty() const noexcept {
-	return std::all_of(functions_.begin(), functions_.end(),
-					   [](const auto& fn) noexcept { return std::holds_alternative<FuncNone>(fn.second.func); });
-}
-
 FtFunction::Ptr FtFunctionsHolder::AddNamespace(ConstQueryImpl q, NsFtFuncInterface nm, uint32_t nsid, bool force) {
 	if (q.SelectFunctions().empty() && !force) {
 		return nullptr;
@@ -54,8 +48,7 @@ FtFunction::Ptr FtFunctionsHolder::AddNamespace(ConstQueryImpl q, NsFtFuncInterf
 	return queries_[nsid];
 }
 
-FtFunction::FtFunction(ConstQueryImpl q, NsFtFuncInterface nm)
-	: cjsonFieldIdxBase_(nm.getIndexesCount()), currCjsonFieldIdx_(cjsonFieldIdxBase_) {
+FtFunction::FtFunction(ConstQueryImpl q, NsFtFuncInterface nm) {
 	for (auto& func : q.SelectFunctions()) {
 		auto result = functions::FunctionParser::Parse(func);
 		if (!result.isFunction) {
@@ -65,104 +58,85 @@ FtFunction::FtFunction(ConstQueryImpl q, NsFtFuncInterface nm)
 	}
 }
 
-void FtFunction::createFunc(NsFtFuncInterface nm, FtFuncStruct&& data) {
-	int indexNo = data.indexNo;
-	if (indexNo == IndexValueType::NotSet) {
-		auto fieldIndex = nm.getIndexByName(data.field);
-		if (!fieldIndex) {
-			trim(data.field);
-			fieldIndex = nm.getIndexByName(data.field);
-			if (!fieldIndex) {
-				throw Error(errParams, kErrorFullTextIndexRequired, data.field);
-			}
+FtFuncStruct* FtFunction::findFunction(FieldsSet::Field field) noexcept {
+	const auto* index = field.TryIndex();
+	const auto* path = field.TryPath();
+	const int key = index ? *index : IndexValueType::SetByJsonPath;
+	for (auto& [id, fn] : functions_) {
+		if (id == key && (index || (path && fn.tagsPath == *path))) {
+			return &fn;
 		}
-		indexNo = *fieldIndex;
 	}
+	return nullptr;
+}
 
-	if (!IsFullText(nm.getIndexType(indexNo))) {
+void FtFunction::createFunc(NsFtFuncInterface nm, FtFuncStruct&& data) {
+	auto index = nm.getIndexByName(data.field);
+	if (!index) {
+		trim(data.field);
+		index = nm.getIndexByName(data.field);
+	}
+	if (!index || !IsFullText(nm.getIndexType(*index))) {
 		throw Error(errParams, kErrorFullTextIndexRequired, data.field);
 	}
+	if (std::holds_alternative<FuncNone>(data.func)) {
+		return;
+	}
 
-	// if index is composite then create function for inner use only
-	if (IsComposite(nm.getIndexType(indexNo))) {
-		int fieldNo = 0;
-		const FieldsSet& fields = nm.getIndexFields(indexNo);
-
-		int jsPathIdx = 0;
-		for (auto field : fields) {
-			data.fieldNo = fieldNo;
-			if (field == IndexValueType::SetByJsonPath) {
-				data.field = fields.getJsonPath(jsPathIdx);
-				data.tagsPath = nm.getTagsPathForField(data.field);
-				data.indexNo = currCjsonFieldIdx_++;
-				functions_.emplace(data.indexNo, data);
+	if (IsComposite(nm.getIndexType(*index))) {
+		const auto& fields = nm.getIndexFields(*index);
+		functions_.reserve(fields.Size());
+		for (const auto field : fields) {
+			if (findFunction(field)) {
+				continue;
+			}
+			if (const auto* fieldIndex = field.TryIndex()) {
+				auto& fn = functions_.emplace_back(*fieldIndex, data).second;
+				fn.field = nm.getIndexName(*fieldIndex);
 			} else {
-				data.field = nm.getIndexName(field);
-				data.indexNo = field;
-				functions_.emplace(field, data);
+				auto& fn = functions_.emplace_back(IndexValueType::SetByJsonPath, data).second;
+				fn.tagsPath = field.GetPath();
+				fn.field = nm.GetPathName(fn.tagsPath);
 			}
 		}
-	} else {
-		data.indexNo = indexNo;
-		data.field = nm.getIndexName(indexNo);
-		data.fieldNo = 0;
-		functions_.emplace(std::make_pair(indexNo, data));
+	} else if (!findFunction(*index)) {
+		data.field = nm.getIndexName(*index);
+		functions_.emplace_back(*index, std::move(data));
 	}
 }
 
-FtCtx::Ptr FtFunction::createFuncForRank(NsFtFuncInterface nm, int indexNo, const RanksHolder::Ptr& ranks) {
-	const int lastCjsonIdx = currCjsonFieldIdx_;
-	{
-		FtFuncStruct data{functions::ParsedFunction{}};
-		data.isFunction = true;
-		data.indexNo = indexNo;
-		createFunc(nm, std::move(data));
-	}
-	if (IsComposite(nm.getIndexType(indexNo))) {
-		auto field = nm.getIndexFields(indexNo)[0];
-		if (field == IndexValueType::SetByJsonPath) {
-			field = lastCjsonIdx;
-		}
-		auto it = functions_.find(field);
-		assertrx(it != functions_.end());
-		return createCtx(nm, it->second, nullptr, nm.getIndexType(indexNo), ranks);
-	} else {
-		auto it = functions_.find(indexNo);
-		assertrx(it != functions_.end());
-		return createCtx(nm, it->second, nullptr, nm.getIndexType(indexNo), ranks);
-	}
-}
-
-FtCtx::Ptr FtFunction::CreateCtx(NsFtFuncInterface nm, int indexNo, const RanksHolder::Ptr& ranks) {
+FtCtxData::Ptr FtFunction::CreateCtx(NsFtFuncInterface nm, int indexNo, const FtCtxData::Ptr& cached) {
 	const auto indexType = nm.getIndexType(indexNo);
 	assertrx_throw(IsFullText(indexType));
 	if (functions_.empty()) {
-		// we use this hack because ft always needs ctx to generate rank in response
-		return createFuncForRank(nm, indexNo, ranks);
+		return cached ? cached : FtCtxData::Create(FtCtxType::kFtCtx);
 	}
-	FtCtx::Ptr ctx;
+
+	FtCtxData::Ptr ctx;
+	const auto bindField = [&](FieldsSet::Field field, int fieldNo) {
+		if (auto* fn = findFunction(field)) {
+			const auto ctxType = std::holds_alternative<DebugRank>(fn->func) ? FtCtxType::kFtAreaDebug : FtCtxType::kFtArea;
+			if (!ctx) {
+				ctx = cached && cached->type == ctxType ? cached : FtCtxData::Create(ctxType);
+			} else if (ctx->type != ctxType) {
+				throw Error(errLogic, "The existing calling context type '{}' does not allow this function", int(ctx->type));
+			}
+			fn->fieldNo = fieldNo;
+			fn->ctx = ctx;
+		}
+	};
 	if (IsComposite(indexType)) {
 		int fieldNo = 0;
-		int cjsonFieldIdx = cjsonFieldIdxBase_;
-		for (auto field : nm.getIndexFields(indexNo)) {
-			if (field == IndexValueType::SetByJsonPath) {
-				field = cjsonFieldIdx++;
-			}
-			auto it = functions_.find(field);
-			if (it != functions_.end()) {
-				it->second.fieldNo = fieldNo;
-				ctx = createCtx(nm, it->second, ctx, indexType, ranks);
-			}
-			fieldNo++;
+		for (const auto field : nm.getIndexFields(indexNo)) {
+			bindField(field, fieldNo++);
 		}
 	} else {
-		auto it = functions_.find(indexNo);
-		if (it != functions_.end()) {
-			it->second.fieldNo = 0;
-			ctx = createCtx(nm, it->second, ctx, indexType, ranks);
-		}
+		bindField(indexNo, 0);
 	}
-	return ctx ? ctx : createFuncForRank(nm, indexNo, ranks);
+	if (ctx) {
+		return ctx;
+	}
+	return cached ? cached : FtCtxData::Create(FtCtxType::kFtCtx);
 }
 
 void FtFunctionsHolder::Process(LocalQueryResults& res) const {
@@ -196,65 +170,12 @@ void FtFunctionsHolder::Process(LocalQueryResults& res) const {
 
 bool FtFunction::ProcessItem(ItemRef& res, const PayloadType& pl_type, std::vector<key_string>& stringsHolder) {
 	bool changed = false;
-	for (auto& func : functions_) {
-		if (func.second.ctx &&
-			std::visit([&](auto& f) -> bool { return f.Process(res, pl_type, func.second, stringsHolder); }, func.second.func)) {
+	for (auto& [index, fn] : functions_) {
+		if (fn.ctx && std::visit([&](auto& f) { return f.Process(res, pl_type, fn, stringsHolder); }, fn.func)) {
 			changed = true;
 		}
 	}
 	return changed;
-}
-
-FtCtx::Ptr FtFunction::createCtx(NsFtFuncInterface nm, FtFuncStruct& data, FtCtx::Ptr ctx, IndexType index_type,
-								 const RanksHolder::Ptr& ranks) {
-	if (IsFullText(index_type)) {
-		if (!ctx) {
-			switch (FtFuncType(data.func.index())) {
-				case FtFuncType::None:
-					data.ctx = make_intrusive<FtCtx>(FtCtxType::kFtCtx, ranks);
-					break;
-				case FtFuncType::Snippet:
-				case FtFuncType::Highlight:
-				case FtFuncType::SnippetN:
-					data.ctx = make_intrusive<FtCtx>(FtCtxType::kFtArea, ranks);
-					break;
-				case FtFuncType::DebugRank:
-					data.ctx = make_intrusive<FtCtx>(FtCtxType::kFtAreaDebug, ranks);
-					break;
-				default:
-					throw reindexer::Error(errLogic, "incorrect function type 'Max'");
-			}
-		} else {
-			switch (FtFuncType(data.func.index())) {
-				case FtFuncType::None:
-					if (ctx->Type() != FtCtxType::kFtCtx) {
-						throw reindexer::Error(errLogic, "The existing calling context type '{}' does not allow this function",
-											   int(ctx->Type()));
-					}
-					break;
-				case FtFuncType::Snippet:
-				case FtFuncType::Highlight:
-				case FtFuncType::SnippetN:
-					if (ctx->Type() != FtCtxType::kFtArea) {
-						throw reindexer::Error(errLogic, "The existing calling context type '{}' does not allow this function",
-											   int(ctx->Type()));
-					}
-					break;
-				case FtFuncType::DebugRank:
-					if (ctx->Type() != FtCtxType::kFtAreaDebug) {
-						throw reindexer::Error(errLogic, "The existing calling context type '{}' does not allow this function",
-											   int(ctx->Type()));
-					}
-					break;
-				default:
-					throw reindexer::Error(errLogic, "incorrect function type 'Max'");
-			}
-			data.ctx = std::move(ctx);
-		}
-		const std::string& indexName = (data.indexNo >= cjsonFieldIdxBase_) ? data.field : nm.getIndexName(data.indexNo);
-		data.ctx->AddFunction(indexName, FtFuncType(data.func.index()));
-	}
-	return data.ctx;
 }
 
 }  // namespace reindexer

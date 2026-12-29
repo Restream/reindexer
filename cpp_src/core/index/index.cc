@@ -80,7 +80,7 @@ static std::unique_ptr<Index> createANNIfAvailable(const IndexDef& idef, [[maybe
 	throw Error(errLogic, "Unexpected ANN index type: {} for '{}'", int(itype), idef.Name());
 }
 
-std::unique_ptr<Index> Index::New(const IndexDef& idef, PayloadType&& payloadType, FieldsSet&& fields,
+std::unique_ptr<Index> Index::New(const IndexDef& idef, PayloadType&& payloadType, FieldsSet&& fields, const TagsMatcher& tm,
 								  const NamespaceCacheConfigData& cacheCfg, size_t currentNsSize, LogCreation log) {
 	switch (idef.IndexType()) {
 		case IndexStrBTree:
@@ -103,7 +103,7 @@ std::unique_ptr<Index> Index::New(const IndexDef& idef, PayloadType&& payloadTyp
 			return IndexStore_New(idef, std::move(payloadType), std::move(fields));
 		case IndexFastFT:
 		case IndexCompositeFastFT:
-			return IndexText_New(idef, std::move(payloadType), std::move(fields), cacheCfg);
+			return IndexText_New(idef, std::move(payloadType), std::move(fields), tm, cacheCfg);
 		case IndexTtl:
 			return TtlIndex_New(idef, std::move(payloadType), std::move(fields), cacheCfg);
 		case ::IndexRTree:

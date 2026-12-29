@@ -1,6 +1,5 @@
 #include "shardingkeys.h"
 #include "cluster/config.h"
-#include "sharding.h"
 
 namespace reindexer::sharding {
 

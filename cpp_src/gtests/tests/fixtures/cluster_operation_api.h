@@ -1,11 +1,11 @@
 #pragma once
 
+#include <gtest/gtest.h>
 #include <concepts>
 #include <thread>
 #include "client/raftclient.h"
 #include "cluster/config.h"
 #include "net/ev/ev.h"
-#include "reindexer_api.h"
 #include "servercontrol.h"
 
 namespace reindexer::net::ev {

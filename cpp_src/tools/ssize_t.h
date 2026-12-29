@@ -1,8 +1,11 @@
 #pragma once
 
-namespace reindexer {
 #ifdef _MSC_VER
-typedef intptr_t ssize_t;
-#endif
 
+#include <cstdint>
+
+namespace reindexer {
+typedef std::intptr_t ssize_t;
 }  // namespace reindexer
+
+#endif	// _MSC_VER

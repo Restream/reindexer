@@ -1,6 +1,7 @@
 #pragma once
 
-#ifdef _MSC_VER
+// Apple pthreads lack timed read and write locks.
+#if defined(_MSC_VER) || defined(__APPLE__)
 #define REINDEX_USE_STD_SHARED_MUTEX 1
 #elif __cplusplus >= 201402
 // refuse to use std::shared_timed_mutex - it's much slower, than pthread_rwlock implementaion on systems without VDSO
@@ -9,12 +10,6 @@
 #else
 #define REINDEX_USE_STD_SHARED_MUTEX 0
 #endif
-
-#ifdef __APPLE__
-#define PTHREAD_TIMED_LOCK_AVAILABLE 0
-#else  // __APPLE__
-#define PTHREAD_TIMED_LOCK_AVAILABLE 1
-#endif	// __APPLE__
 
 #include <chrono>
 #include "thread_annotation_attributes.h"
@@ -84,6 +79,23 @@ namespace reindexer {
 class [[nodiscard]] RX_CAPABILITY("mutex") shared_timed_mutex : private std::shared_timed_mutex {
 	using Base = std::shared_timed_mutex;
 
+#ifdef __APPLE__
+	// Keep libc++'s capability annotations local to the adapter. Contexted locks can acquire the
+	// mutex in one method and release it in another, including after a successful timed attempt.
+	void lock() RX_NO_THREAD_SAFETY_ANALYSIS { Base::lock(); }
+	void unlock() RX_NO_THREAD_SAFETY_ANALYSIS { Base::unlock(); }
+	void lock_shared() RX_NO_THREAD_SAFETY_ANALYSIS { Base::lock_shared(); }
+	void unlock_shared() RX_NO_THREAD_SAFETY_ANALYSIS { Base::unlock_shared(); }
+	template <typename Rep, typename Period>
+	bool try_lock_for(const std::chrono::duration<Rep, Period>& timeout) {
+		return Base::try_lock_for(timeout);
+	}
+	template <typename Rep, typename Period>
+	bool try_lock_shared_for(const std::chrono::duration<Rep, Period>& timeout) {
+		return Base::try_lock_shared_for(timeout);
+	}
+#endif	// __APPLE__
+
 	friend shared_lock<shared_timed_mutex>;
 	friend lock_guard<shared_timed_mutex>;
 	friend unique_lock<shared_timed_mutex>;
@@ -112,6 +124,9 @@ public:
 	~shared_lock() RX_RELEASE() = default;
 	RX_ALWAYS_INLINE void lock() RX_ACQUIRE_SHARED() { Base::lock(); }
 	RX_ALWAYS_INLINE void unlock() RX_RELEASE() { Base::unlock(); }
+#ifdef __APPLE__
+	using Base::owns_lock;
+#endif	// __APPLE__
 };
 
 template <typename Mtx>
@@ -232,7 +247,6 @@ class [[nodiscard]] RX_CAPABILITY("mutex") shared_timed_mutex : RX_MUTEX_ACCESS 
 	template <class Rep, class Period>
 	bool try_lock_until(const std::chrono::time_point<Rep, Period>& absTime) {
 		int __ret;
-#if PTHREAD_TIMED_LOCK_AVAILABLE
 		auto __sec = std::chrono::time_point_cast<std::chrono::seconds>(absTime);
 		auto __nsec = std::chrono::duration_cast<std::chrono::nanoseconds>(absTime - __sec);
 		struct timespec __ts = {static_cast<time_t>(__sec.time_since_epoch().count()), static_cast<long>(__nsec.count())};
@@ -243,10 +257,6 @@ class [[nodiscard]] RX_CAPABILITY("mutex") shared_timed_mutex : RX_MUTEX_ACCESS 
 		if (ETIMEDOUT == __ret || EDEADLK == __ret) {
 			return false;
 		}
-#else	// PTHREAD_TIMED_LOCK_AVAILABLE
-		(void)absTime;
-		__ret = pthread_rwlock_wrlock(static_cast<pthread_rwlock_t*>(native_handle()));
-#endif	// PTHREAD_TIMED_LOCK_AVAILABLE
 		assertrx(__ret == 0);
 		return true;
 	}
@@ -259,7 +269,6 @@ class [[nodiscard]] RX_CAPABILITY("mutex") shared_timed_mutex : RX_MUTEX_ACCESS 
 	template <class Clock, class Duration>
 	bool try_lock_shared_until(const std::chrono::time_point<Clock, Duration>& absTime) {
 		int __ret;
-#if PTHREAD_TIMED_LOCK_AVAILABLE
 		auto __sec = std::chrono::time_point_cast<std::chrono::seconds>(absTime);
 		auto __nsec = std::chrono::duration_cast<std::chrono::nanoseconds>(absTime - __sec);
 		struct timespec __ts = {static_cast<time_t>(__sec.time_since_epoch().count()), static_cast<long>(__nsec.count())};
@@ -270,10 +279,6 @@ class [[nodiscard]] RX_CAPABILITY("mutex") shared_timed_mutex : RX_MUTEX_ACCESS 
 		if (ETIMEDOUT == __ret || EDEADLK == __ret) {
 			return false;
 		}
-#else	// PTHREAD_TIMED_LOCK_AVAILABLE
-		(void)absTime;
-		__ret = pthread_rwlock_rdlock(static_cast<pthread_rwlock_t*>(native_handle()));
-#endif	// PTHREAD_TIMED_LOCK_AVAILABLE
 		assertrx(__ret == 0);
 		return true;
 	}

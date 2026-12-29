@@ -1,9 +1,13 @@
 #pragma once
 
+#include <memory>
 #include <optional>
+#include <span>
+#include <string_view>
 #include "aggregator.h"
 #include "core/enums.h"
 #include "core/index/ft_preselect.h"
+#include "core/keyvalue/key_string.h"
 #include "core/nsselecter/joins/items_processor.h"
 #include "core/query/queryentry.h"
 #include "estl/h_vector.h"
@@ -12,8 +16,9 @@
 
 namespace reindexer {
 
-class NamespaceImpl;
+class Index;
 class QresExplainHolder;
+class SelectIteratorContainer;
 
 class [[nodiscard]] QueryPreprocessor : private QueryEntries {
 	class Merger;
@@ -28,8 +33,18 @@ class [[nodiscard]] QueryPreprocessor : private QueryEntries {
 
 public:
 	enum class [[nodiscard]] ValuesType : bool { Scalar, Composite };
+	enum class [[nodiscard]] AllowForcedSortOptimization : bool { No = false, Yes = true };
 
-	QueryPreprocessor(QueryEntries&&, NamespaceImpl*, const SelectCtx&);
+	struct [[nodiscard]] Context {
+		NamespaceMetadataView metadata;
+		std::span<const std::unique_ptr<Index>> indexes;
+		size_t itemsCount;
+		std::string_view nsName;
+		StrictMode strictMode;
+		AllowForcedSortOptimization allowForcedSortOptimization;
+	};
+
+	QueryPreprocessor(QueryEntries&&, Context&&, const SelectCtx&);
 	const QueryEntries& GetQueryEntries() const& noexcept { return *this; }
 	auto GetQueryEntries() const&& = delete;
 	Changed LookupQueryIndexes() {
@@ -50,6 +65,8 @@ public:
 		return forcedSortOrder_;
 	}
 	Changed SubstituteCompositeIndexes() { return Changed{substituteCompositeIndexes(0, container_.size()) != 0}; }
+	void HoldStrings();
+	h_vector<key_string, 1> TakeCompositeStrings(const SelectIteratorContainer&) &&;
 	void InitIndexedQueries() { initIndexedQueries(0, Size()); }
 	void AddDistinctEntries(const h_vector<Aggregator, 4>&);
 	bool NeedNextEvaluation(unsigned start, unsigned count, bool& matchedAtLeastOnce, QresExplainHolder& qresHolder, bool needCalcTotal,
@@ -148,7 +165,6 @@ private:
 	MergeResult mergeQueryEntriesRangeGe(NeedSwitch, QueryEntry& range, QueryEntry& ge, IsDistinct, size_t position, const CmpArgs&...);
 	template <ValuesType, typename... CmpArgs>
 	MergeResult mergeQueryEntriesRange(QueryEntry& range, QueryEntry& ge, IsDistinct, size_t position, const CmpArgs&...);
-	const std::vector<int>* getCompositeIndex(int field) const noexcept;
 	void initIndexedQueries(size_t begin, size_t end);
 	/** @brief recurrently checks and injects Join ON conditions
 	 *  @returns inserted conditions and EntryBrackets count
@@ -164,6 +180,8 @@ private:
 																 const joins::ItemsProcessor& joinItemsProcessor, const CollateOpts&);
 	void checkStrictMode(const QueryField&) const;
 	void checkAllowedCondition(const QueryField&, CondType) const;
+	void checkRangeRightField(const QueryField&) const;
+	void checkNotFulltext(const QueryField&, std::string_view conditionKind) const;
 	int calculateMaxIterations(size_t from, size_t to, int maxMaxIters, std::span<int>& maxIterations, bool inTransaction,
 							   bool enableSortOrders, const RdxContext&) const;
 	Changed removeBrackets();
@@ -178,11 +196,9 @@ private:
 	template <typename JS>
 	size_t briefDump(size_t from, size_t to, std::span<JS> joinItemsProcessors, WrSerializer& ser) const;
 
-	NamespaceImpl& ns_;
+	Context context_;
 	QueryFieldResolver fieldResolver_;
-	const int nsid_;
 	ConstQueryImpl query_;
-	StrictMode strictMode_;
 	Desc desc_ = Desc_False;
 	bool forcedSortOrder_ = false;
 	bool reqMatchedOnce_ = false;
@@ -193,7 +209,7 @@ private:
 	std::optional<FtPreselectT> ftPreselect_;
 	FloatVectorsHolderMap* floatVectorsHolder_ = nullptr;
 	bool hasForcedSortOptimizationEntry_ = false;
-	h_vector<Variant, 16> compositeStringsContainer_;
+	h_vector<key_string, 16> compositeStringsContainer_;
 };
 
 }  // namespace reindexer

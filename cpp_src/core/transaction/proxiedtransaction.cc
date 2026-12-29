@@ -29,7 +29,7 @@ void ProxiedTransaction::Modify(Item&& item, ItemModifyMode mode, lsn_t lsn) {
 		if (!clientItem.Status().ok()) [[unlikely]] {
 			throw clientItem.Status();
 		}
-		std::string_view serverCJson = item.impl_->GetCJSON(WithTagsMatcher_True);
+		std::string_view serverCJson = item.GetCJSON(true);
 		auto err = clientItem.Unsafe().FromCJSON(serverCJson);
 		if (!err.ok()) [[unlikely]] {
 			throw err;
@@ -44,7 +44,7 @@ void ProxiedTransaction::Modify(Item&& item, ItemModifyMode mode, lsn_t lsn) {
 		if (!clientItem.Status().ok()) [[unlikely]] {
 			throw clientItem.Status();
 		}
-		std::string_view serverCJson = item.impl_->GetCJSON(WithTagsMatcher_True);
+		std::string_view serverCJson = item.GetCJSON(true);
 		auto err = clientItem.Unsafe().FromCJSON(serverCJson);
 		if (!err.ok()) [[unlikely]] {
 			throw err;

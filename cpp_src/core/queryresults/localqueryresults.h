@@ -214,9 +214,6 @@ public:
 
 	void SaveItemData(ItemImplRawData&&);
 
-	// Add owning ns pointer
-	// noLock has always to be 'true' (i.e. this method can only be called under Namespace's lock)
-	void AddNamespace(NamespaceImplPtr, bool noLock);
 	void RemoveNamespace(const NamespaceImpl* ns);
 	bool IsNamespaceAdded(const NamespaceImpl* ns) const noexcept {
 		return std::ranges::any_of(nsData_, [ns](const NsDataHolder& nsData) { return nsData.HoldsPointerTo(ns); });
@@ -226,9 +223,13 @@ public:
 	std::string explainResults;
 
 private:
+	friend class NamespaceImpl;
+
 	template <typename Builder>
 	class EncoderDatasourceWithJoins;
 
+	// The namespace and its current strings holder must be retained together under the namespace lock.
+	void addNamespace(NamespaceImplPtr, StringsHolderPtr);
 	void encodeJSON(int idx, WrSerializer& ser, ConstIterator::NsNamesCache&) const;
 	ItemRefVector items_;
 	std::vector<ItemImplRawData> itemDataHolder_;

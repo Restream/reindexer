@@ -1,16 +1,40 @@
-
 #include "tree_json_loader.h"
-#include <variant>
 #include "core/cjson/cjsontools.h"
 #include "core/keyvalue/float_vector.h"
 #include "core/keyvalue/variant.h"
 #include "core/tag_name_index.h"
-#include "estl/overloaded.h"
 #include "gason/gason.h"
 #include "item_tree.h"
 #include "tools/json2kv.h"
 
 namespace reindexer {
+
+void SetTreeNodeJson(TreeNode& node, TreeNode& root, ConstPayload& oldPayload, const VariantArray& values, TagsMatcher& tm,
+					 const TagsPath& path, IntermediateIndexesData& indexData) {
+	if (!values.IsArrayValue() && values.size() != 1) {
+		throw Error(errParams, "SetObject expects exactly one JSON object");
+	}
+	if (values.IsArrayValue()) {
+		if (node.NeedsTypeChange<ArrayNode>()) {
+			node.ChangeToArray();
+		}
+		node.Clear();
+		node.SetIndex(0);
+		node.SetHomogeneousArray(false);
+		for (const Variant& value : values) {
+			TreeNode& element = node.AddObject(TagName::Empty());
+			JsonTreeLoader(element, root, oldPayload, tm, TagsPath{path}, indexData).Load(std::string_view(value));
+		}
+	} else {
+		if (node.NeedsTypeChange<ObjectNode>()) {
+			node.ChangeToObject();
+		}
+		node.Clear();
+		node.SetIndex(0);
+		JsonTreeLoader(node, root, oldPayload, tm, TagsPath{path}, indexData).Load(std::string_view(values.front()));
+	}
+	node.MarkArraysForNormalization();
+}
 
 void JsonTreeLoader::Load(std::string_view json) {
 	gason::JsonParser parser;
@@ -31,14 +55,14 @@ void JsonTreeLoader::addValue(TreeNode& node, TagName tag, Variant&& v, int inde
 			std::ignore = node.AddValue(tag, std::move(v), index, true);
 		} else if (tm_.tags2field(pathForIndexedField_).IsSparseIndex()) {
 			TreeNode& target = node.AddObject(tag);
-			indexData_.SaveOldIndexData(target.IsSparseIndex(), oldPayload_, root_);
+			indexData_.SaveOldIndexData(target.GetSparseIndexIdForTracking(), oldPayload_, root_);
 			target.ChangeToValue();
 			target.UpdateValue(std::move(v));
 		} else {
 			std::ignore = node.AddValue(tag, std::move(v), index, true);
 		}
 	} else if (node.IsType<ArrayNode>()) {
-		std::ignore = node.AddValue(TagName::Empty(), std::move(v), index);
+		std::ignore = node.AddValue(TagName::Empty(), std::move(v), index, true);
 	} else {
 		assertrx(false);
 	}
@@ -75,12 +99,14 @@ void JsonTreeLoader::loadFloatVectorArray(const gason::JsonValue& value, TreeNod
 
 void JsonTreeLoader::processFloatVectorTag(const gason::JsonNode& node, TreeNode& nodeTree, const FieldProperties& field, TagName tag) {
 	const int indexNumber = field.IndexNumber();
-	const std::string fieldName = tm_.Path2Name(pathForIndexedField_);
 
 	if (node.value.isNull()) {
 		addValue(nodeTree, tag, field.IsArray() ? Variant{} : Variant{ConstFloatVectorView{}}, indexNumber);
 		return;
 	}
+	const auto& jsonPaths = oldPayload_.Type().Field(indexNumber).JsonPaths();
+	assertrx_dbg(jsonPaths.size() == 1);
+	const std::string_view fieldName = jsonPaths.front();
 	if (!node.value.isArray()) {
 		std::ignore =
 			jsonValue2Variant(node.value, KeyValueType::FloatVector{}, fieldName, nullptr, ConvertToString_False, ConvertNull_True);
@@ -138,7 +164,7 @@ void JsonTreeLoader::processJsonTag(const gason::JsonNode& node, TreeNode& nodeT
 				arr.SetHomogeneousArray(true);
 				arr.SetIndex(changedIndex);
 			} else {
-				changedIndex = arr.IsSparseIndex();
+				changedIndex = arr.GetSparseIndexIdForTracking();
 			}
 			if (changedIndex > 0) {
 				indexData_.SaveOldIndexData(changedIndex, oldPayload_, root_);
@@ -149,6 +175,11 @@ void JsonTreeLoader::processJsonTag(const gason::JsonNode& node, TreeNode& nodeT
 			break;
 		}
 		case gason::JsonTag::OBJECT: {
+			if (field.IsIndexed()) [[unlikely]] {
+				const std::string_view fieldName =
+					field.IsRegularIndex() ? indexData_.IndexName(indexNumber) : tm_.SparseName(field.SparseNumber());
+				throwUnexpectedObjectInIndex(fieldName, kJSONFmt);
+			}
 			TreeNode& newNode = [&]() -> TreeNode& {
 				if (nodeTree.IsType<ObjectNode>()) {
 					return nodeTree.AddObject(tag);
@@ -172,7 +203,7 @@ void JsonTreeLoader::processJsonTag(const gason::JsonNode& node, TreeNode& nodeT
 
 void JsonTreeLoader::loadJsonInternal(const gason::JsonNode& node, TreeNode& nodeTree) {
 	TagName tag = TagName::Empty();
-	if (node.key.size()) {
+	if (nodeTree.IsType<ObjectNode>()) {
 		tag = tm_.name2tag(std::string_view(node.key.data(), node.key.size()), CanAddField_True);
 
 		TagsPathLevel tpl(pathForIndexedField_, tag);

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <gtest/gtest.h>
 #include "estl/mutex.h"
 #include "estl/shared_mutex.h"
 #include "servercontrol.h"

@@ -1,5 +1,4 @@
 #include "core/index/indexfastupdate.h"
-#include "core/formatters/namespacesname_fmt.h"
 #include "core/index/index.h"
 #include "core/namespace/indexes/validator.h"
 #include "core/namespace/namespaceimpl.h"
@@ -31,17 +30,18 @@ bool IndexFastUpdate::Try(NamespaceImpl& ns, const IndexDef& from, const IndexDe
 		const auto& index = ns.indexes()[idxNo];
 		const auto& fields = index->Fields();
 		const auto isSparse = index->Opts().IsSparse();
-		if (isSparse && fields.getJsonPathsLength() != 1) {
+		if (isSparse && fields.Paths().size() != 1) {
 			assertrx_dbg(false);  // Currently we do not support sparse indexes with multiple jsonpaths
 			logFmt(LogWarning,
 				   "[{}]:{} Index '{}' was not updated using a fast strategy: got {} jsonpaths in sparse index, but exactly 1 jsonpath was "
 				   "expected",
-				   ns.name_, ns.wal_.GetServer(), from.Name(), fields.getJsonPathsLength());
+				   ns.name_, ns.wal_.GetServer(), from.Name(), fields.Paths().size());
 			return false;
 		}
 
 		VariantArray keys, resKeys;
-		auto newIndex = Index::New(to, PayloadType(index->GetPayloadType()), FieldsSet{fields}, ns.config_.cacheConfig, ns.itemsCount());
+		auto newIndex = Index::New(to, PayloadType(index->GetPayloadType()), FieldsSet{fields}, ns.tagsMatcher(), ns.config_.cacheConfig,
+								   ns.itemsCount());
 		const auto isComposite = IsComposite(index->Type());
 		for (size_t id = 0; id < ns.items_.size(); ++id) {
 			const auto rowId = IdType::FromNumber(id);
@@ -55,7 +55,8 @@ bool IndexFastUpdate::Try(NamespaceImpl& ns, const IndexDef& from, const IndexDe
 				keys.emplace_back(item);
 			} else if (isSparse) {
 				try {
-					ConstPayload(ns.payloadType(), item).GetByJsonPath(fields.getJsonPath(0), ns.tagsMatcher(), keys, index->KeyType());
+					const auto& path = fields.Paths().front();
+					ConstPayload(ns.payloadType(), item).GetByJsonPath(path, keys, index->KeyType());
 				} catch (const std::exception& e) {
 					logFmt(LogInfo, "[{}]:{} Unable to index sparse value during index fast update (index name: '{}'): '{}'", ns.name_,
 						   ns.wal_.GetServer(), index->Name(), e.what());

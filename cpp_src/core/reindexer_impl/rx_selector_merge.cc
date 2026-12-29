@@ -24,30 +24,17 @@ const VariantArray& nullIfEmpty(const VariantArray& values) {
 auto nullIfEmpty(const VariantArray&&) = delete;
 
 bool SameFieldsFilter(const std::shared_ptr<const FieldsFilter>& lhs, const std::shared_ptr<const FieldsFilter>& rhs) noexcept {
-	const FieldsSet* lhsRegular = lhs ? lhs->TryRegularFields() : nullptr;
-	const FieldsSet* rhsRegular = rhs ? rhs->TryRegularFields() : nullptr;
+	const auto* lhsRegular = lhs ? lhs->TryRegularFields() : nullptr;
+	const auto* rhsRegular = rhs ? rhs->TryRegularFields() : nullptr;
 	if ((lhsRegular == nullptr) != (rhsRegular == nullptr) || (lhsRegular && *lhsRegular != *rhsRegular)) {
 		return false;
 	}
-	const FieldsSet* lhsVectors = lhs ? lhs->TryVectorFields() : nullptr;
-	const FieldsSet* rhsVectors = rhs ? rhs->TryVectorFields() : nullptr;
+	const auto* lhsVectors = lhs ? lhs->TryVectorFields() : nullptr;
+	const auto* rhsVectors = rhs ? rhs->TryVectorFields() : nullptr;
 	return (lhsVectors == nullptr) == (rhsVectors == nullptr) && (!lhsVectors || *lhsVectors == *rhsVectors);
 }
 
 }  // namespace
-
-// Root sort is executed inside every merged namespace. The concatenated rows are not reordered by it yet.
-void RxSelector::copyParentSorting(JoinedQuery& dst, ConstQueryImpl parent) {
-	const SortingEntries& entries = parent.GetSortingEntries();
-	for (size_t i = 0; i < entries.size(); ++i) {
-		const SortOrder order = entries[i].desc ? SortOrder::Desc : SortOrder::Asc;
-		if (i == 0) {
-			dst.Sort(entries[i].expression, order, parent.ForcedSortOrder());
-		} else {
-			dst.Sort(entries[i].expression, order);
-		}
-	}
-}
 
 // Queries merged from the same namespace can return one item more than once.
 // A different select filter is a different projection, so those rows are not duplicates.
@@ -136,9 +123,9 @@ std::optional<double> RxSelector::sumMergedField(const ItemRefVector& items, std
 			if (const auto idx = ns.tryGetIndexByNameOrJsonPath(field)) {
 				const Index& index = *ns.indexes()[*idx];
 				if (index.Opts().IsSparse()) {
-					assertrx_throw(index.Fields().getTagsPathsLength() == 1);
+					assertrx_throw(index.Fields().Paths().size() == 1);
 					slot.byJson = true;
-					slot.path = index.Fields().getTagsPath(0);
+					slot.path = index.Fields().Paths().front();
 				} else {
 					slot.index = *idx;
 				}
@@ -228,9 +215,9 @@ struct [[nodiscard]] RxSelector::MergedFieldMetadata {
 		isSparse = metadata.IsSparseIndex(index);
 		isComposite = index >= metadata.GetCompositeIndexesRange().begin;
 		if (isSparse) {
-			assertrx_throw(fields->getTagsPathsLength() > 0);
+			assertrx_throw(!fields->Paths().empty());
 		} else if (isComposite) {
-			assertrx_dbg(fields->getTagsPathsLength() == 0 || metadata.IsFulltextIndex(index));
+			assertrx_dbg(fields->Paths().empty() || metadata.IsFulltextIndex(index));
 		}
 	}
 
@@ -255,20 +242,18 @@ h_vector<VariantArray, 1> RxSelector::mergedFieldValues(const MergedFieldMetadat
 	}
 	if (metadata.isSparse) {
 		values.emplace_back();
-		cpl.GetByJsonPath(metadata.fields->getTagsPath(0), values.back(), KeyValueType::Undefined{});
+		cpl.GetByJsonPath(metadata.fields->Paths().front(), values.back(), KeyValueType::Undefined{});
 		return values;
 	}
 	if (metadata.isComposite) {
 		const FieldsSet& fields = *metadata.fields;
-		unsigned jsonPathsIndex = 0;
-		values.reserve(fields.size());
-		for (size_t i = 0, size = fields.size(); i < size; ++i) {
+		values.reserve(fields.Size());
+		for (const auto field : fields) {
 			values.emplace_back();
-			const int field = fields[i];
-			if (field != IndexValueType::SetByJsonPath) {
-				cpl.Get(field, values.back());
+			if (const auto* fieldIdx = field.TryIndex()) {
+				cpl.Get(*fieldIdx, values.back());
 			} else {
-				cpl.GetByJsonPath(fields.getTagsPath(jsonPathsIndex++), values.back(), KeyValueType::Undefined{});
+				cpl.GetByJsonPath(field.GetPath(), values.back(), KeyValueType::Undefined{});
 			}
 		}
 		return values;

@@ -17,18 +17,14 @@ bool allowsArrayResult(const ExprNode* node) noexcept {
 }  // namespace
 
 VariantArray ExpressionEvaluator::Evaluate(const ExpressionAst& ast, IItemValuesExtractor& dataExtractor, std::string_view forField,
-										   const NsContext& ctx, std::span<int> updateIndexBindings) {
+										   const NsContext& ctx, std::span<UpdateExprFieldBinding> updateFieldBindings) {
 	VariantArray fieldScratch;
-	ExprEvalContext evalCtx{
+	UpdateExprContext evalCtx{
 		.ns = ns_,
-		.functionInvoker = &functionInvoker_,
-		.ctx = &ctx,
+		.functionInvoker = functionInvoker_,
+		.ctx = ctx,
 		.forField = forField,
-		.whereMode = false,
-		.fieldBindings = {},
-		.functionFieldBindings = {},
-		.updateIndexBindings = updateIndexBindings,
-		.nowTimes = nullptr,
+		.updateFieldBindings = updateFieldBindings,
 		.fieldScratch = fieldScratch,
 		.dataExtractor = dataExtractor,
 	};

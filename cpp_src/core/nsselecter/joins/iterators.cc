@@ -31,22 +31,13 @@ const ItemRefRanked& FieldIterator::GetItemRefRanked(int itemIndex) const {
 	return nsRes_->items_.GetItemRefRanked(offset_ + itemIndex);
 }
 
-LocalQueryResults FieldIterator::ToQueryResults() const {
-	if (ItemsCount() == 0) {
+LocalQueryResults FieldIterator::ToQueryResults(const JoinedItemContext& leftItemCtx) const {
+	const auto count = ItemsCount();
+	if (count == 0) {
 		return {};
 	}
 	const auto begin{nsRes_->items_.begin() + offset_};
-	const auto end{begin + ItemsCount()};
-	return LocalQueryResults{begin, end};
-}
-
-LocalQueryResults FieldIterator::ToQueryResults(JoinedItemContext& leftItemCtx) const {
-	if (ItemsCount() == 0) {
-		return {};
-	}
-	const auto begin{nsRes_->items_.begin() + offset_};
-	const auto end{begin + ItemsCount()};
-	LocalQueryResults qr{begin, end};
+	LocalQueryResults qr{begin, begin + count};
 	for (const auto& ctx : leftItemCtx.contexts) {
 		qr.addNSContext(ctx.pt, ctx.tm, ctx.filter, ctx.schema, lsn_t{});
 	}

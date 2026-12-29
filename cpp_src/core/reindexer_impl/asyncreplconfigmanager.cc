@@ -33,11 +33,11 @@ AsyncReplConfigManager::Lock::~Lock() { Unlock(); }
 void AsyncReplConfigManager::Lock::Unlock() noexcept {
 	if (lck_.owns_lock()) {
 		owner_.publish();
-		UnlockPublished();
+		UnlockWithoutPublish();
 	}
 }
 
-void AsyncReplConfigManager::Lock::UnlockPublished() noexcept {
+void AsyncReplConfigManager::Lock::UnlockWithoutPublish() noexcept {
 	owner_.writer_.store(std::thread::id(), std::memory_order_relaxed);
 	lck_.unlock();
 }
@@ -75,16 +75,18 @@ void AsyncReplConfigManager::HandleAction(const gason::JsonNode& action, cluster
 						cluster::RaftInfo::RoleToStr(role));
 		}
 		Lock lck(*this, ctx);
-		applyClusterPartLocked(source, ctx);
+		ApplyClusterPart(source, ctx);
 		return;
 	}
-	// The initial sync may wait for the lock to apply the newest config of the cluster
+	// Wait explicitly before taking the config lock. DataWLock must skip its own wait because initial sync may need this lock.
+	assertrx_throw(ctx.NoWaitSync());
 	owner_.clusterManager_->AwaitInitialSync(ctx);
 	Lock lck(*this, ctx);
 	// The leadership may be switched, while awaiting the lock. Then the new initial sync may apply the older config after the action
-	if (!owner_.clusterManager_->IsInitialSyncDone()) {
-		throw Error(errUpdateReplication,
-					"RAFT leader was switched during the command 'apply_async_replication_config'. Repeat the command");
+	constexpr auto kLeaderSwitched = "RAFT leader was switched during the command 'apply_async_replication_config'. Repeat the command";
+	const auto permission = owner_.clusterManager_->GetRaftReplPermission();
+	if (!permission.error.ok()) {
+		throw Error(errUpdateReplication, kLeaderSwitched);
 	}
 	int64_t lastSourceId = loadSource(ctx).sourceId;
 	if (const auto rejected = owner_.clusterManager_->GetRejectedAsyncReplConfig();
@@ -93,8 +95,8 @@ void AsyncReplConfigManager::HandleAction(const gason::JsonNode& action, cluster
 	}
 	source.sourceId = cluster::ConfigSourceId::Generate(owner_.configProvider_.GetReplicationConfig().serverID, lastSourceId);
 	// Is applied before the queueing, so the followers, which connect meanwhile, get it via the push
-	applyClusterPartLocked(source, ctx);
-	owner_.clusterManager_->ResetRejectedAsyncReplConfig();
+	ApplyClusterPart(source, ctx);
+	owner_.clusterManager_->ResetRejectedAsyncReplConfig(permission.epoch);
 	// The lock is released under the lock of the updates queue
 	publish();
 	UpdatesContainer recs;
@@ -102,13 +104,17 @@ void AsyncReplConfigManager::HandleAction(const gason::JsonNode& action, cluster
 	Error err;
 	{
 		auto wlck = owner_.nsLock_.DataWLock(ctx, "");
+		const auto current = owner_.clusterManager_->GetRaftReplPermission();
+		if (!current.error.ok() || current.epoch != permission.epoch) {
+			throw Error(errUpdateReplication, kLeaderSwitched);
+		}
 		const auto replWard = ctx.BeforeSimpleState(Activity::WaitReplication);
 		err = owner_.clusterManager_->Replicate(
 			std::move(recs),
 			[&wlck, &lck]() RX_RELEASE(lck) {
 				assertrx(wlck.isClusterLck());
 				wlck.unlock();
-				lck.UnlockPublished();
+				lck.UnlockWithoutPublish();
 			},
 			ctx);
 	}
@@ -164,12 +170,7 @@ void AsyncReplConfigManager::upsertConfig(const cluster::AsyncReplConfigData& co
 	ApplyConfigItem(item, ctx);
 }
 
-void AsyncReplConfigManager::ApplyClusterPart(const AsyncReplConfigSource& source, const RdxContext& lockCtx) {
-	Lock lck(*this, lockCtx);
-	applyClusterPartLocked(source, RdxContext());
-}
-
-void AsyncReplConfigManager::applyClusterPartLocked(const AsyncReplConfigSource& source, const RdxContext& ctx) {
+void AsyncReplConfigManager::ApplyClusterPart(const AsyncReplConfigSource& source, const RdxContext& ctx) {
 	cluster::AsyncReplConfigData config;
 	if (auto err = config.FromJSON(source.config); !err.ok()) {
 		throw err;
@@ -196,7 +197,7 @@ std::shared_ptr<const AsyncReplConfigSource> AsyncReplConfigManager::GetSource()
 void AsyncReplConfigManager::PublishInitial() {
 	Lock lck(*this, RdxContext());
 	publish();
-	lck.UnlockPublished();
+	lck.UnlockWithoutPublish();
 }
 
 // The saved part is distributed as it was received, until the node changes it

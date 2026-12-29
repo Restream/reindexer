@@ -44,6 +44,22 @@ type NestedJoinCountry struct {
 	CountryCode int    `reindex:"country_code"`
 }
 
+type NestedJoinMultiRoot struct {
+	ID          int                      `reindex:"id,,pk"`
+	AuthorIDFK  int                      `reindex:"authorid_fk"`
+	CountryIDFK int                      `reindex:"countryid_fk"`
+	Authors     []*NestedJoinMultiAuthor `reindex:"authors,,joined"`
+	Countries   []*NestedJoinCountry     `reindex:"countries,,joined"`
+}
+
+type NestedJoinMultiAuthor struct {
+	AuthorID     int                   `reindex:"authorid,,pk"`
+	LocationIDFK int                   `reindex:"locationid_fk"`
+	CountryIDFK  int                   `reindex:"countryid_fk"`
+	Locations1   []*NestedJoinLocation `reindex:"locations1,,joined"`
+	Countries    []*NestedJoinCountry  `reindex:"countries,,joined"`
+}
+
 type NestedJoinSelfItem struct {
 	ID            int                   `reindex:"id,,pk"`
 	ParentID      int                   `reindex:"parent_id,tree"`
@@ -72,12 +88,14 @@ type NestedJoinLeftInnerItem3 struct {
 }
 
 const (
-	nestedJoinBooksNs     = "nested_join_books"
-	nestedJoinBooksNs2    = "nested_join_books_2"
-	nestedJoinAuthorsNs   = "nested_join_authors"
-	nestedJoinLocationsNs = "nested_join_locations"
-	nestedJoinCountriesNs = "nested_join_countries"
-	nestedJoinSelfNs      = "nested_join_self"
+	nestedJoinBooksNs        = "nested_join_books"
+	nestedJoinBooksNs2       = "nested_join_books_2"
+	nestedJoinAuthorsNs      = "nested_join_authors"
+	nestedJoinLocationsNs    = "nested_join_locations"
+	nestedJoinCountriesNs    = "nested_join_countries"
+	nestedJoinMultiRootNs    = "nested_join_multi_root"
+	nestedJoinMultiAuthorsNs = "nested_join_multi_authors"
+	nestedJoinSelfNs         = "nested_join_self"
 
 	nestedJoinLeftInnerNs1 = "nested_join_left_inner_1"
 	nestedJoinLeftInnerNs2 = "nested_join_left_inner_2"
@@ -90,6 +108,8 @@ func init() {
 	tnamespaces[nestedJoinAuthorsNs] = NestedJoinAuthor{}
 	tnamespaces[nestedJoinLocationsNs] = NestedJoinLocation{}
 	tnamespaces[nestedJoinCountriesNs] = NestedJoinCountry{}
+	tnamespaces[nestedJoinMultiRootNs] = NestedJoinMultiRoot{}
+	tnamespaces[nestedJoinMultiAuthorsNs] = NestedJoinMultiAuthor{}
 	tnamespaces[nestedJoinSelfNs] = NestedJoinSelfItem{}
 	tnamespaces[nestedJoinLeftInnerNs1] = NestedJoinLeftInnerItem1{}
 	tnamespaces[nestedJoinLeftInnerNs2] = NestedJoinLeftInnerItem2{}
@@ -238,6 +258,12 @@ func FillNamespaces() {
 		if err := DB.OpenNamespace(nestedJoinBooksNs2, reindexer.DefaultNamespaceOptions().NoStorage(), NestedJoinBook{}); err != nil {
 			panic(err)
 		}
+		if err := DB.OpenNamespace(nestedJoinMultiRootNs, reindexer.DefaultNamespaceOptions().NoStorage(), NestedJoinMultiRoot{}); err != nil {
+			panic(err)
+		}
+		if err := DB.OpenNamespace(nestedJoinMultiAuthorsNs, reindexer.DefaultNamespaceOptions().NoStorage(), NestedJoinMultiAuthor{}); err != nil {
+			panic(err)
+		}
 		if err := DB.OpenNamespace(nestedJoinSelfNs, reindexer.DefaultNamespaceOptions().NoStorage(), NestedJoinSelfItem{}); err != nil {
 			panic(err)
 		}
@@ -248,6 +274,16 @@ func FillNamespaces() {
 		FillNestedJoinBooks(nestedJoinBooksNs, "book", nestedJoinBooksCount)
 		FillNestedJoinBooks(nestedJoinBooksNs2, "book2", nestedJoinBooksCount/2)
 		FillNestedJoinSelf(nestedJoinSelfCount)
+		if err := DB.Upsert(nestedJoinMultiAuthorsNs, &NestedJoinMultiAuthor{
+			AuthorID: 1, LocationIDFK: 0, CountryIDFK: 1,
+		}); err != nil {
+			panic(err)
+		}
+		if err := DB.Upsert(nestedJoinMultiRootNs, &NestedJoinMultiRoot{
+			ID: 1, AuthorIDFK: 1, CountryIDFK: 2,
+		}); err != nil {
+			panic(err)
+		}
 	})
 }
 
@@ -269,13 +305,6 @@ func VerifyNestedJoinResults(t *testing.T, iter *reindexer.Iterator, expectedMin
 			"query returned fewer results than expected minimum")
 	}
 
-	for iter.Next() {
-		verifyNestedJoinBook(t, iter.Object().(*NestedJoinBook))
-	}
-}
-
-func VerifyNestedJoinResultsNoCount(t *testing.T, iter *reindexer.Iterator) {
-	t.Helper()
 	for iter.Next() {
 		verifyNestedJoinBook(t, iter.Object().(*NestedJoinBook))
 	}
@@ -695,6 +724,18 @@ func TestNestedJoinQueries(t *testing.T) {
 
 			for i, s := range authorsSubitems {
 				author := s.(*NestedJoinAuthor)
+				locations, err := iter.JoinedObjectsFor(author, "locations1")
+				require.NoError(t, err)
+				require.Len(t, locations, len(author.Locations1))
+				for j, location := range locations {
+					require.Same(t, author.Locations1[j], location)
+					countries, err := iter.JoinedObjectsFor(location, "countries")
+					require.NoError(t, err)
+					require.Len(t, countries, len(author.Locations1[j].Countries))
+					for k := range countries {
+						require.Same(t, author.Locations1[j].Countries[k], countries[k])
+					}
+				}
 				require.Equal(t, item.Authors[i].AuthorID, author.AuthorID)
 				require.NotEmpty(t, author.Locations1)
 				require.NotEmpty(t, author.Locations2)
@@ -757,8 +798,7 @@ func TestNestedJoinQueries(t *testing.T) {
 		qAuthors1.InnerJoin(qLocations1b, "locations2").
 			On("locationid_fk", reindexer.EQ, "locationid")
 		qBooks1 := DB.Query(nestedJoinBooksNs).
-			Where("price", reindexer.GE, 2).
-			Limit(30)
+			Where("price", reindexer.GE, 2)
 		qBooks1.InnerJoin(qAuthors1, "authors").
 			On("authorid_fk", reindexer.EQ, "authorid")
 
@@ -770,20 +810,42 @@ func TestNestedJoinQueries(t *testing.T) {
 		qAuthors2 := DB.Query(nestedJoinAuthorsNs)
 		qAuthors2.InnerJoin(qLocations2a, "locations1").
 			On("locationid_fk", reindexer.EQ, "locationid")
-		qBooks2 := DB.Query(nestedJoinBooksNs).
-			Where("price", reindexer.GE, 5000).
-			Limit(20)
+		qBooks2 := DB.Query(nestedJoinBooksNs2).
+			Where("price", reindexer.GE, 5000)
 		qBooks2.InnerJoin(qAuthors2, "authors").
 			On("authorid_fk", reindexer.EQ, "authorid")
 
 		mergeIter := qBooks1.Merge(qBooks2).MustExec(t)
 		defer mergeIter.Close()
-		VerifyNestedJoinResultsNoCount(t, mergeIter)
 		mergeCount := 0
+		mergeBranchesSeen := make(map[bool]bool)
 		for mergeIter.Next() {
 			mergeCount++
+			item := mergeIter.Object().(*NestedJoinBook)
+			authors, err := mergeIter.JoinedObjects("authors")
+			require.NoError(t, err)
+			require.NotEmpty(t, authors)
+			require.Len(t, authors, len(item.Authors))
+
+			for _, authorRaw := range authors {
+				author := authorRaw.(*NestedJoinAuthor)
+				locations, err := mergeIter.JoinedObjectsFor(author, "locations1")
+				require.NoError(t, err)
+				require.NotEmpty(t, locations)
+				require.Len(t, locations, len(author.Locations1))
+				for _, locationRaw := range locations {
+					location := locationRaw.(*NestedJoinLocation)
+					countries, err := mergeIter.JoinedObjectsFor(location, "countries")
+					require.NoError(t, err)
+					require.NotEmpty(t, countries)
+					require.Len(t, countries, len(location.Countries))
+				}
+				mergeBranchesSeen[len(author.Locations2) > 0] = true
+			}
 		}
-		require.GreaterOrEqual(t, mergeCount, 0)
+		require.Positive(t, mergeCount)
+		require.True(t, mergeBranchesSeen[true], "first merge branch was not exercised")
+		require.True(t, mergeBranchesSeen[false], "second merge branch was not exercised")
 	})
 
 }
@@ -887,8 +949,6 @@ func TestNestedJoinWithLeftJoin(t *testing.T) {
 
 		iter := qBooks.MustExec(t)
 		defer iter.Close()
-		VerifyNestedLeftJoinResults(t, iter)
-
 		for iter.Next() {
 			item := iter.Object().(*NestedJoinBook)
 			authorsSubitems, err := iter.JoinedObjects("authors")
@@ -896,6 +956,18 @@ func TestNestedJoinWithLeftJoin(t *testing.T) {
 			require.Equal(t, len(item.Authors), len(authorsSubitems))
 			for i, s := range authorsSubitems {
 				author := s.(*NestedJoinAuthor)
+				locations, err := iter.JoinedObjectsFor(author, "locations1")
+				require.NoError(t, err)
+				require.Len(t, locations, len(author.Locations1))
+				for j, location := range locations {
+					require.Same(t, author.Locations1[j], location)
+					countries, err := iter.JoinedObjectsFor(location, "countries")
+					require.NoError(t, err)
+					require.Len(t, countries, len(author.Locations1[j].Countries))
+					for k := range countries {
+						require.Same(t, author.Locations1[j].Countries[k], countries[k])
+					}
+				}
 				require.Equal(t, item.Authors[i].AuthorID, author.AuthorID)
 				verifyLeftJoinedAuthorData(t, item.AuthorIDFK, author)
 			}
@@ -1072,6 +1144,12 @@ func TestNestedJoinSelfJoin(t *testing.T) {
 				for _, grandChild := range child.GrandChildren {
 					require.Equal(t, child.ID, grandChild.ParentID)
 				}
+				grandchildren, err := iter.JoinedObjectsFor(child, "grandchildren")
+				require.NoError(t, err)
+				require.Len(t, grandchildren, len(child.GrandChildren))
+				for j, gc := range grandchildren {
+					require.Same(t, child.GrandChildren[j], gc)
+				}
 			}
 		}
 	})
@@ -1195,4 +1273,294 @@ func TestNestedJoinEdgeCases(t *testing.T) {
 		defer iter.Close()
 		require.NoError(t, iter.Error())
 	})
+}
+
+func newNestedJoinJoinedObjectsQuery(limit int) *queryTest {
+	qCountries := DB.Query(nestedJoinCountriesNs)
+	qLocations := DB.Query(nestedJoinLocationsNs).Where("code", reindexer.GE, 1)
+	qLocations.InnerJoin(qCountries, "countries").
+		On("countryid_fk", reindexer.EQ, "countryid")
+
+	qAuthors := DB.Query(nestedJoinAuthorsNs)
+	qAuthors.InnerJoin(qLocations, "locations1").
+		On("locationid_fk", reindexer.EQ, "locationid")
+
+	qBooks := DB.Query(nestedJoinBooksNs).
+		Where("price", reindexer.GE, 0).Limit(limit)
+	qBooks.InnerJoin(qAuthors, "authors").
+		On("authorid_fk", reindexer.EQ, "authorid")
+	return qBooks
+}
+
+func TestNestedJoinJoinedObjectsForErrors(t *testing.T) {
+	FillNamespaces()
+
+	iter := newNestedJoinJoinedObjectsQuery(1).MustExec(t)
+	defer iter.Close()
+	require.True(t, iter.Next())
+
+	authors, err := iter.JoinedObjects("authors")
+	require.NoError(t, err)
+	require.NotEmpty(t, authors)
+	author := authors[0].(*NestedJoinAuthor)
+
+	t.Run("nil parent", func(t *testing.T) {
+		_, err := iter.JoinedObjectsFor(nil, "locations1")
+		require.ErrorIs(t, err, reindexer.ErrJoinUnexpectedParent)
+	})
+
+	t.Run("typed nil parent", func(t *testing.T) {
+		var nilAuthor *NestedJoinAuthor
+		_, err := iter.JoinedObjectsFor(nilAuthor, "locations1")
+		require.ErrorIs(t, err, reindexer.ErrJoinUnexpectedParent)
+	})
+
+	t.Run("non-pointer parent", func(t *testing.T) {
+		_, err := iter.JoinedObjectsFor(*author, "locations1")
+		require.ErrorIs(t, err, reindexer.ErrJoinUnexpectedParent)
+	})
+
+	t.Run("pointer to a copy", func(t *testing.T) {
+		authorCopy := *author
+		_, err := iter.JoinedObjectsFor(&authorCopy, "locations1")
+		require.ErrorIs(t, err, reindexer.ErrJoinUnexpectedParent)
+	})
+
+	t.Run("parent from another iterator", func(t *testing.T) {
+		otherIter := newNestedJoinJoinedObjectsQuery(1).MustExec(t)
+		defer otherIter.Close()
+		require.True(t, otherIter.Next())
+		otherAuthors, err := otherIter.JoinedObjects("authors")
+		require.NoError(t, err)
+		require.NotEmpty(t, otherAuthors)
+
+		_, err = iter.JoinedObjectsFor(otherAuthors[0], "locations1")
+		require.ErrorIs(t, err, reindexer.ErrJoinUnexpectedParent)
+	})
+
+	t.Run("nonexistent field", func(t *testing.T) {
+		_, err := iter.JoinedObjectsFor(author, "no_such_field")
+		require.EqualError(t, err, "rq: Unexpected join field")
+	})
+
+	t.Run("regular field, not a join", func(t *testing.T) {
+		_, err := iter.JoinedObjectsFor(author, "name")
+		require.EqualError(t, err, "rq: Unexpected join field")
+	})
+
+	t.Run("before first Next", func(t *testing.T) {
+		beforeNextIter := newNestedJoinJoinedObjectsQuery(1).MustExec(t)
+		defer beforeNextIter.Close()
+		_, err := beforeNextIter.JoinedObjectsFor(author, "locations1")
+		require.EqualError(t, err, "rq: Iterator not ready. Next() must be called before")
+	})
+
+	t.Run("after Close", func(t *testing.T) {
+		closedIter := newNestedJoinJoinedObjectsQuery(1).MustExec(t)
+		require.True(t, closedIter.Next())
+		closedAuthors, err := closedIter.JoinedObjects("authors")
+		require.NoError(t, err)
+		require.NotEmpty(t, closedAuthors)
+		closedAuthor := closedAuthors[0]
+		closedIter.Close()
+
+		_, err = closedIter.JoinedObjectsFor(closedAuthor, "locations1")
+		require.EqualError(t, err, "rq: Iterator not ready. Next() must be called before")
+	})
+}
+
+func TestNestedJoinJoinedObjectsForStaleParent(t *testing.T) {
+	FillNamespaces()
+
+	iter := newNestedJoinJoinedObjectsQuery(2).MustExec(t)
+	defer iter.Close()
+
+	require.True(t, iter.Next())
+	authors1, err := iter.JoinedObjects("authors")
+	require.NoError(t, err)
+	require.NotEmpty(t, authors1)
+	staleAuthor := authors1[0].(*NestedJoinAuthor)
+
+	require.True(t, iter.Next())
+	_, err = iter.JoinedObjectsFor(staleAuthor, "locations1")
+	require.ErrorIs(t, err, reindexer.ErrJoinUnexpectedParent)
+
+	authors2, err := iter.JoinedObjects("authors")
+	require.NoError(t, err)
+	require.NotEmpty(t, authors2)
+	currentAuthor := authors2[0]
+	require.False(t, iter.Next())
+	_, err = iter.JoinedObjectsFor(currentAuthor, "locations1")
+	require.EqualError(t, err, "rq: Iterator not ready. Next() must be called before")
+}
+
+func TestNestedJoinJoinedObjectsForMultipleSiblings(t *testing.T) {
+	FillNestedJoinSelf(nestedJoinSelfCount)
+
+	qGrandChildren := DB.Query(nestedJoinSelfNs).
+		Where("parent_id", reindexer.GE, 0)
+	qChildren := DB.Query(nestedJoinSelfNs).
+		Where("parent_id", reindexer.GE, 0)
+	qChildren.InnerJoin(qGrandChildren, "grandchildren").
+		On("id", reindexer.EQ, "parent_id")
+
+	qParent := DB.Query(nestedJoinSelfNs).
+		Where("id", reindexer.EQ, 0)
+	qParent.InnerJoin(qChildren, "children").
+		On("id", reindexer.EQ, "parent_id")
+
+	iter := qParent.MustExec(t)
+	defer iter.Close()
+	require.True(t, iter.Next())
+
+	children, err := iter.JoinedObjects("children")
+	require.NoError(t, err)
+	require.Len(t, children, 2)
+
+	seen := make(map[int]struct{})
+	for _, childRaw := range children {
+		child := childRaw.(*NestedJoinSelfItem)
+
+		grandchildren, err := iter.JoinedObjectsFor(child, "grandchildren")
+		require.NoError(t, err)
+		require.Len(t, grandchildren, 2)
+
+		for _, gcRaw := range grandchildren {
+			gc := gcRaw.(*NestedJoinSelfItem)
+			require.Equal(t, child.ID, gc.ParentID,
+				"grandchild %d must belong to child %d", gc.ID, child.ID)
+
+			_, dup := seen[gc.ID]
+			require.False(t, dup,
+				"grandchild %d appeared for more than one parent", gc.ID)
+			seen[gc.ID] = struct{}{}
+		}
+	}
+}
+
+func TestNestedJoinJoinedObjectsForMultipleFields(t *testing.T) {
+	FillNamespaces()
+
+	qLocationsCountries := DB.Query(nestedJoinCountriesNs)
+	qLocations := DB.Query(nestedJoinLocationsNs).
+		Not().Where("code", reindexer.EQ, 13)
+	qLocations.InnerJoin(qLocationsCountries, "countries").
+		On("countryid_fk", reindexer.EQ, "countryid")
+
+	qAuthors := DB.Query(nestedJoinMultiAuthorsNs)
+	qAuthors.InnerJoin(qLocations, "locations1").
+		On("locationid_fk", reindexer.EQ, "locationid")
+	qAuthors.InnerJoin(DB.Query(nestedJoinCountriesNs), "countries").
+		On("countryid_fk", reindexer.EQ, "countryid")
+
+	qBooks := DB.Query(nestedJoinMultiRootNs).
+		Where("id", reindexer.EQ, 1)
+	qBooks.InnerJoin(qAuthors, "authors").
+		On("authorid_fk", reindexer.EQ, "authorid")
+
+	iter := qBooks.MustExec(t)
+	defer iter.Close()
+	require.True(t, iter.Next())
+
+	authors, err := iter.JoinedObjects("authors")
+	require.NoError(t, err)
+	require.NotEmpty(t, authors)
+	author := authors[0].(*NestedJoinMultiAuthor)
+
+	locations, err := iter.JoinedObjectsFor(author, "locations1")
+	require.NoError(t, err)
+	require.NotEmpty(t, locations)
+	require.Len(t, locations, len(author.Locations1))
+	for i, location := range locations {
+		require.Same(t, author.Locations1[i], location)
+	}
+
+	authorCountries, err := iter.JoinedObjectsFor(author, "countries")
+	require.NoError(t, err)
+	require.NotEmpty(t, authorCountries)
+	require.Len(t, authorCountries, len(author.Countries))
+	for i, country := range authorCountries {
+		require.Same(t, author.Countries[i], country)
+		require.Equal(t, author.CountryIDFK, country.(*NestedJoinCountry).CountryID)
+	}
+
+	location := locations[0].(*NestedJoinLocation)
+	locationCountries, err := iter.JoinedObjectsFor(location, "countries")
+	require.NoError(t, err)
+	require.NotEmpty(t, locationCountries)
+	require.Len(t, locationCountries, len(location.Countries))
+	for i, country := range locationCountries {
+		require.Same(t, location.Countries[i], country)
+	}
+
+	_, err = iter.JoinedObjectsFor(authorCountries[0], "countries")
+	require.ErrorIs(t, err, reindexer.ErrJoinUnexpectedParent)
+}
+
+func TestNestedJoinJoinedObjectsForEmptyResult(t *testing.T) {
+	FillNestedJoinSelf(nestedJoinSelfCount)
+
+	qGrandChildren := DB.Query(nestedJoinSelfNs).
+		Where("parent_id", reindexer.EQ, 99999)
+	qChildren := DB.Query(nestedJoinSelfNs).
+		Where("parent_id", reindexer.GE, 0)
+	qChildren.LeftJoin(qGrandChildren, "grandchildren").
+		On("id", reindexer.EQ, "parent_id")
+
+	qParent := DB.Query(nestedJoinSelfNs).
+		Where("id", reindexer.EQ, 0)
+	qParent.InnerJoin(qChildren, "children").
+		On("id", reindexer.EQ, "parent_id")
+
+	iter := qParent.MustExec(t)
+	defer iter.Close()
+	require.True(t, iter.Next())
+
+	children, err := iter.JoinedObjects("children")
+	require.NoError(t, err)
+	require.NotEmpty(t, children)
+
+	child := children[0].(*NestedJoinSelfItem)
+	grandchildren, err := iter.JoinedObjectsFor(child, "grandchildren")
+	require.NoError(t, err)
+	require.Empty(t, grandchildren)
+}
+
+func TestNestedJoinJoinedObjectsForRootObject(t *testing.T) {
+	FillNamespaces()
+
+	qAuthors := DB.Query(nestedJoinMultiAuthorsNs)
+	qLocations := DB.Query(nestedJoinLocationsNs).Where("code", reindexer.GE, 1)
+	qAuthors.InnerJoin(qLocations, "locations1").
+		On("locationid_fk", reindexer.EQ, "locationid")
+
+	qBooks := DB.Query(nestedJoinMultiRootNs).
+		Where("id", reindexer.EQ, 1)
+	qBooks.InnerJoin(qAuthors, "authors").
+		On("authorid_fk", reindexer.EQ, "authorid")
+	qBooks.InnerJoin(DB.Query(nestedJoinCountriesNs), "countries").
+		On("countryid_fk", reindexer.EQ, "countryid")
+
+	iter := qBooks.MustExec(t)
+	defer iter.Close()
+	root := &NestedJoinMultiRoot{}
+	require.True(t, iter.NextObj(root))
+	require.Same(t, root, iter.Object())
+
+	for _, field := range []string{"authors", "countries"} {
+		viaJoinedObjects, err := iter.JoinedObjects(field)
+		require.NoError(t, err)
+		require.NotEmpty(t, viaJoinedObjects)
+
+		viaJoinedObjectsFor, err := iter.JoinedObjectsFor(root, field)
+		require.NoError(t, err)
+		require.Len(t, viaJoinedObjectsFor, len(viaJoinedObjects))
+		for i := range viaJoinedObjects {
+			require.Same(t, viaJoinedObjects[i], viaJoinedObjectsFor[i])
+		}
+	}
+
+	countries, err := iter.JoinedObjectsFor(root, "countries")
+	require.NoError(t, err)
+	require.Equal(t, root.CountryIDFK, countries[0].(*NestedJoinCountry).CountryID)
 }

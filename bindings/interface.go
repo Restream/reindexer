@@ -374,6 +374,16 @@ func (so *ConnectOptions) AllowNamespaceErrors(value bool) *ConnectOptions {
 	return so
 }
 
+// AllowEmbedderErrors opens the database even when its embedder models fail to load. Such a model gets the Error state and can be deleted.
+func (so *ConnectOptions) AllowEmbedderErrors(value bool) *ConnectOptions {
+	if value {
+		so.Opts |= uint16(ConnectOptAllowEmbedderErrors)
+	} else {
+		so.Opts &= ^uint16(ConnectOptAllowEmbedderErrors)
+	}
+	return so
+}
+
 // Choose storage type
 func (so *ConnectOptions) StorageType(value uint16) *ConnectOptions {
 	if value != StorageTypeLevelDB && value != StorageTypeRocksDB {

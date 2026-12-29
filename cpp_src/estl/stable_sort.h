@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <iterator>
+#include "estl/defines.h"
 #include "tools/assertrx.h"
 
 namespace reindexer {

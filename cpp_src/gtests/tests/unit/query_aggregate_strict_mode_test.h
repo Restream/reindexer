@@ -1,9 +1,12 @@
 #pragma once
 #include <gtest/gtest.h>
+#include <map>
+#include <string>
 #include "client/cororeindexer.h"
 #include "client/queryresults.h"
 #include "core/cjson/jsonbuilder.h"
 #include "core/definitions/indexdef.h"
+#include "core/query/query.h"
 #include "core/type_consts.h"
 #include "rpc_test_client.h"
 

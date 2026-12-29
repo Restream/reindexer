@@ -195,11 +195,11 @@ TEST(ExtendibleHashMapTest, TestingPayloadHashMapOperations) try {
 	pt.Add(ft5);
 
 	reindexer::FieldsSet f;
-	f.push_back(0);
-	f.push_back(1);
-	f.push_back(2);
-	f.push_back(3);
-	f.push_back(4);
+	f.PushBack(0);
+	f.PushBack(1);
+	f.PushBack(2);
+	f.PushBack(3);
+	f.PushBack(4);
 
 	TestPayloadMapType map(reindexer::hash_composite(pt, f), reindexer::equal_composite(pt, f));
 

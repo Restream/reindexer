@@ -2,6 +2,7 @@
 
 #include "core/function/error.h"
 #include "core/keyvalue/variant.h"
+#include "core/payload/fieldsset.h"
 #include "core/type_consts.h"
 #include "estl/concepts.h"
 #include "estl/h_vector.h"
@@ -23,7 +24,6 @@ class NsContext;
 class WrSerializer;
 class Serializer;
 class IItemValuesExtractor;
-class FieldsSet;
 namespace builders {
 class JsonBuilder;
 }
@@ -130,7 +130,6 @@ public:
 
 	size_t Evaluate(const IItemValuesExtractor& de, const PayloadType& pt) const;
 	static int64_t Evaluate(const auto& item, const FieldsSet& fields) { return static_cast<int64_t>(item.GetFieldSize(fields)); }
-	static void VerifyCondition(CondType condition);
 };
 
 class [[nodiscard]] Now : public Function {

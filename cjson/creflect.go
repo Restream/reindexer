@@ -358,29 +358,47 @@ func (pl *payloadIface) getValue(field int, idx int, v reflect.Value) {
 	case valueUuid:
 		v.SetString(pl.getUuid(field, idx))
 	case valueFloatVector:
-		vec := pl.getFloatVector(field, idx)
-		switch k {
-		case reflect.Slice:
-			extLen := v.Len() + len(vec)
-			extSlice := reflect.MakeSlice(v.Type(), extLen, extLen)
-			reflect.Copy(extSlice, v)
-			offset := v.Len()
-			for i := range vec {
-				extSlice.Index(i + offset).SetFloat(float64(vec[i]))
-			}
-			v.Set(extSlice)
-		case reflect.Array:
-			if len(vec) > v.Len() {
-				panic(fmt.Errorf("can not put float vector of size '%d' into array of size '%d", len(vec), v.Len()))
-			}
-			for i := range vec {
-				v.Index(i).SetFloat(float64(vec[i]))
-			}
-		default:
-			panic(fmt.Errorf("can not put float vector value into not array field"))
-		}
+		setFloatVector(v, pl.getFloatVector(field, idx))
 	default:
 		panic(fmt.Errorf("unknown key value type '%d'", pl.t.Fields[field].Type))
+	}
+}
+
+func setFloatVector(v reflect.Value, vec []float32) {
+	switch v.Kind() {
+	case reflect.Slice:
+		offset := v.Len()
+		extLen := offset + len(vec)
+		if dst, ok := v.Addr().Interface().(*[]float32); ok {
+			// The payload is owned by C++. Always return a Go-owned slice, including for empty vectors.
+			out := make([]float32, extLen)
+			copy(out, *dst)
+			copy(out[offset:], vec)
+			*dst = out
+			return
+		}
+		extSlice := reflect.MakeSlice(v.Type(), extLen, extLen)
+		reflect.Copy(extSlice, v)
+		for i := range vec {
+			extSlice.Index(i + offset).SetFloat(float64(vec[i]))
+		}
+		v.Set(extSlice)
+	case reflect.Array:
+		if len(vec) == 0 {
+			return
+		}
+		if len(vec) > v.Len() {
+			panic(fmt.Errorf("can not put float vector of size '%d' into array of size '%d", len(vec), v.Len()))
+		}
+		if v.Type().Elem() == reflect.TypeFor[float32]() {
+			reflect.Copy(v, reflect.ValueOf(vec))
+			return
+		}
+		for i := range vec {
+			v.Index(i).SetFloat(float64(vec[i]))
+		}
+	default:
+		panic(fmt.Errorf("can not put float vector value into not array field"))
 	}
 }
 
@@ -924,7 +942,7 @@ func (pl *payloadIface) getIface(field int) any {
 		}
 		return a
 	case valueFloatVector:
-		panic(fmt.Errorf("array of float vector is not supported"))
+		return fmt.Sprintf("<%d float vectors>", l)
 	}
 
 	return nil

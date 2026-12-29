@@ -39,11 +39,7 @@ std::optional<functions::FunctionVariant> ArithmeticExpression::AsWhereFunction(
 	switch (fn.kind) {
 		case ExprFunction::Kind::Now:
 			return functions::Now{fn.timeUnit};
-		case ExprFunction::Kind::FlatArrayLen:
-			if (fn.stringArgs.size() != 1) {
-				return std::nullopt;
-			}
-			return functions::FlatArrayLen{fn.stringArgs.front().value};
+		case ExprFunction::Kind::FlatArrayLen:	// stays arithmetic, so Classify() next to a subquery keeps it an Expression
 		case ExprFunction::Kind::Serial:
 		case ExprFunction::Kind::ArrayRemove:
 		case ExprFunction::Kind::ArrayRemoveOnce:

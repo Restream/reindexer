@@ -505,16 +505,52 @@ TEST_P(FTSelectFunctionsApi, RankAsField) {
 	Init(ftCfg);
 	Add("one two three gg three empty empty empty empty three"sv);
 
-	{
-		const auto q = reindexer::Query("nm1").Where("ft1", CondEq, "three").Select("ft1", "rank()");
-		reindexer::QueryResults res;
-		reindexer::Error err = rt.reindexer->Select(q, res);
-		EXPECT_TRUE(err.ok()) << err.what();
-		EXPECT_EQ(res.Count(), 1);
-		reindexer::Expected<std::string> json = res.begin().GetJSON();
-		EXPECT_TRUE(json.has_value()) << json.error().what();
+	const auto checkRank = [&](const reindexer::Query& q) {
+		auto res = rt.Select(q);
+		ASSERT_EQ(res.Count(), 1u);
+		auto json = res.begin().GetJSON();
+		ASSERT_TRUE(json.has_value()) << json.error().what();
 		EXPECT_EQ(json.value(), R"#({"ft1":"one two three gg three empty empty empty empty three","rank()":93.0})#");
-	}
+	};
+	auto q = reindexer::Query("nm1").Where("ft1", CondEq, "three").Select("ft1", "rank()");
+	checkRank(q);
+	checkRank(q.AddFunction("ft2=highlight(<,>)"));
+}
+
+TEST_P(FTSelectFunctionsApi, FirstMatchingSelectFunctionPerField) {
+	Init(GetDefaultConfig());
+	Add("target", "second");
+	Add("first", "target");
+
+	const auto q = reindexer::Query("nm1")
+					   .Where("ft3", CondEq, "target")
+					   .AddFunction("ft1=unknown()")
+					   .AddFunction("ft3=highlight(<,>)")
+					   .AddFunction("ft1=highlight(!,!)");
+	auto res = rt.Select(q);
+	CheckResults("target", res, {{"<target>", "second"}, {"first", "<target>"}}, false);
+}
+
+TEST_P(FTSelectFunctionsApi, SelectFunctionUsesMatchingJsonPath) {
+	auto cfg = GetDefaultConfig();
+	Init(cfg);
+	const auto opts = reindexer::IndexOpts{}.SetConfig(IndexCompositeFastFT, cfg.GetJSON({}));
+	rt.AddIndex("nm1", reindexer::IndexDef{"titles", {"data.title", "ft1"}, IndexCompositeFastFT, opts});
+	rt.AddIndex("nm1", reindexer::IndexDef{"summaries", {"data.summary", "ft2"}, IndexCompositeFastFT, opts});
+	rt.UpsertJSON("nm1", R"({"id":1,"data":{"title":"target","summary":"different"}})");
+
+	const auto q = reindexer::Query("nm1").Where("titles", CondEq, "target").WithRank();
+	const auto plain = rt.Select(q);
+	ASSERT_EQ(plain.Count(), 1u);
+	const auto res = rt.Select(reindexer::Query(q).AddFunction("summaries=highlight(<,>)"));
+	ASSERT_EQ(res.Count(), 1u);
+	EXPECT_EQ(res.begin().GetItemRefRanked().Rank(), plain.begin().GetItemRefRanked().Rank());
+	EXPECT_EQ(res.begin().GetJSON().value(), plain.begin().GetJSON().value());
+
+	reindexer::QueryResults unused;
+	const auto err = rt.SelectErr(reindexer::Query(q).AddFunction("titles=highlight(<,>)"), unused);
+	EXPECT_EQ(err.code(), errConflict) << err.what();
+	EXPECT_STREQ(err.what(), "SetByJsonPath is not implemented yet!");
 }
 
 TEST_P(FTSelectFunctionsApi, SelectFunctionRequiresFullTextIndex) {

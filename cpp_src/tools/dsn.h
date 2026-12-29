@@ -1,5 +1,6 @@
 #pragma once
 
+#include <tuple>
 #include "fmt/format.h"
 #include "urlparser/urlparser.h"
 #include "yaml-cpp/node/node.h"
@@ -45,6 +46,7 @@ private:
 	template <typename, typename, typename>
 	friend struct fmt::formatter;
 
+	auto url() const noexcept { return std::tie(parsed_.hostname(), parsed_.port(), parsed_.path()); }
 	void processDSN();
 	std::string dsn_, masked_;
 	httpparser::UrlParser parsed_;
@@ -57,10 +59,7 @@ Cout& operator<<(Cout& cout, const reindexer::DSN& dsn) {
 }
 
 inline bool Compare(const DSN& lhs, const DSN& rhs) noexcept { return lhs.dsn_ == rhs.dsn_; }
-inline bool RelaxCompare(const DSN& lhs, const DSN& rhs) noexcept {
-	return lhs.parsed_.hostname() == rhs.parsed_.hostname() && lhs.parsed_.port() == rhs.parsed_.port() &&
-		   lhs.parsed_.path() == rhs.parsed_.path();
-}
+inline bool RelaxCompare(const DSN& lhs, const DSN& rhs) noexcept { return lhs.url() == rhs.url(); }
 
 // The comparison operator is made a template to ensure that in gtests it loses to a less strict,
 // but necessary in tests, non-template implementation

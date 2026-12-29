@@ -9,6 +9,7 @@
 #include <vector>
 #include "core/keyvalue/variant.h"
 #include "core/payload/payloadiface.h"
+#include "core/payload/payloadtype.h"
 #include "estl/h_vector.h"
 #include "tools/assertrx.h"
 
@@ -34,6 +35,9 @@ public:
 	IntermediateIndexesData(std::span<const std::unique_ptr<Index>> indexes, const TagsMatcher& t) : indexes_(indexes), tm_(t) {
 		data_.resize(indexes.size(),
 					 {.isChanged = false, .isNewDataNode = true, .oldDataMaterialized = false, .oldData = {}, .newData = {}});
+	}
+	IntermediateIndexesData(const PayloadType& payloadType, const TagsMatcher& t) : payloadType_(&payloadType), tm_(t) {
+		data_.resize(payloadType.NumFields(), {.isChanged = false, .isNewDataNode = true, .oldData = {}, .newData = {}});
 	}
 	void Reset() { std::fill(data_.begin(), data_.end(), IndexInfo{}); }
 	void SetTupleData(Variant oldValue, Variant newValue) {
@@ -105,6 +109,7 @@ public:
 private:
 	std::vector<IndexInfo> data_;
 	std::span<const std::unique_ptr<Index>> indexes_;
+	const PayloadType* payloadType_ = nullptr;
 	const TagsMatcher& tm_;
 };
 

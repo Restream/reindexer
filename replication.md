@@ -12,6 +12,7 @@ Reindexer supports logical asynchronous leader-follower replication and synchron
   - [Usage](#usage)
     - [Configuration](#configuration)
     - [Check replication status](#check-replication-status)
+    - [Automatic role reset](#automatic-role-reset)
     - [Actions](#actions)
 - [RAFT cluster](#raft-cluster)
   - [Node roles](#node-roles)
@@ -210,8 +211,8 @@ Then you are able to configure specific async replication via `async_replication
 - `log_level` - Replication log level on replicator's startup. Possible values: none, error, warning, info, trace
 - `max_wal_depth_on_force_sync` - Maximum number of WAL records, which will be copied after force-sync
 - `online_updates_delay_msec` - Delay between write operation and replication. Larger values here will lead to higher replication latency and buffering, but will also provide more effective network batching and CPU utilization
-- `namespaces` - Default list of namespaces to replicate. An empty list (`[]`) selects all user namespaces on the source. Replicated namespaces are read-only on the follower.
-- `self_replication_token` - Replication token of the current node that it sends to the follower for verification
+- `namespaces` - Default list of namespaces to replicate. An empty list (`[]`) selects all user namespaces on the replication source. Replicated namespaces are read-only on the follower.
+- `self_replication_token` - Token the replication source sends to the target for verification.
 - `nodes` - Outgoing replication targets. All members of a RAFT cluster share this list. See [Replication from the RAFT cluster](#replication-from-the-raft-cluster).
 
 Each entry in `nodes` must specify exactly one of the following fields. Both use database connection strings (DSNs), such as `cproto://db1:6534/mydb`. Use `cprotos://` for TLS.
@@ -257,7 +258,8 @@ This excerpt shows the `replication` field on a follower in the secondary RAFT c
 	"clusterization_status":{
 		"leader_id": 20,
 		"role": "cluster_replica",
-		"is_primary": false
+		"is_primary": false,
+		"source_server_id": 10
 	},
 	"checksum":6,
 	"data_count":4,
@@ -269,12 +271,29 @@ This excerpt shows the `replication` field on a follower in the secondary RAFT c
 
 - `last_lsn_v2` - LSN of the latest WAL record. Its `server_id` identifies the node where the record originated.
 - `ns_version` - Version assigned when the namespace was created. Its `server_id` identifies the node that assigned the version.
-- `clusterization_status` - Replication state of this namespace on this node. On a secondary RAFT cluster, `is_primary: false` identifies a namespace owned by an external source. It is read-only for clients even on the RAFT leader. See [Replication to the RAFT cluster](#replication-to-the-raft-cluster).
+- `clusterization_status` - Replication state of this namespace on this node. In this example, `leader_id` identifies the secondary cluster's RAFT leader (`20`). The optional `source_server_id` identifies the node sending updates from the primary cluster (`10`). With `is_primary: false`, the namespace is read-only for clients even on the secondary leader.
 - `checksum` - Checksum of all records in namespace
 - `data_count` - number of records in the namespace
 - `updated_unix_nano` - last operation time
 - `wal_count` - number of records in WAL
 - `wal_size` - WAL size
+
+#### Automatic role reset
+
+The **replication source** sends updates to a **target** listed in `nodes`. In a cascade such as A → B → C, B is the target for A and the source for C. Removing B from A's configuration does not reset any roles on C.
+
+When you remove a target from `nodes`, the replication source requests a reset for every namespace in that target's previous list. If you keep the target but change its list, the source requests a reset only for the namespaces you removed. Changing the local async `role` alone does not trigger a reset.
+
+An empty list (`[]`) means all user namespaces on the source. Suppose a target receives both `orders` and `products` with `"namespaces": []`. You change its list to `["products"]`. The source keeps replicating `products` and requests a reset for `orders`. Once the reset succeeds, you can write to `orders` on the target.
+
+The target checks the source's `server_id` for each namespace:
+
+- **Single node (`dsn`)** — If the namespace's `leader_id` matches the source's `server_id`, the target changes the namespace's role from `simple_replica` to `none`.
+- **RAFT cluster (`dsns`)** — The source sends the request to the target's elected leader. If the namespace's `source_server_id` matches the source's `server_id`, the leader sets `is_primary: true` and propagates the change to the other members.
+
+If the target requires a token for the namespace, it also checks the source's `self_replication_token`. An automatic reset uses the token from the **previous** configuration. A token mismatch leaves the namespace read-only.
+
+Resets run in the background. The configuration update can succeed before the target allows writes. Check the [replication status](#check-replication-status) on the target and the server log on the source. If a reset fails, use the [actions below](#actions).
 
 #### Actions
 
@@ -286,35 +305,27 @@ There are also a few actions available to interact with async replication via re
 Reindexer> \upsert #config { "type":"action","action":{ "command":"restart_replication" } }
 ```
 
-- Reset replication role (useful to make follower's namespaces writable again, if you are going to use this follower outside of replication setup). On the leader of the secondary RAFT cluster it makes the replicated namespaces writable in the whole cluster (see [Replication to the RAFT cluster](#replication-to-the-raft-cluster)):
-
-```SQL
-Reindexer> \upsert #config { "type":"action","action":{ "command":"reset_replication_role" } }
-```
-
-- Reset replication role for specific namespace:
-
-```SQL
-Reindexer> \upsert #config { "type":"action","action":{ "command":"reset_replication_role", "namespace": "ns_name" } }
-```
-
-An asynchronous replication leader schedules role resets when a target is removed, its namespace list is narrowed, or the node's async role changes away from `leader`. Automatic resets apply only to namespaces marked `simple_replica` whose `leader_id` matches the async leader's `server_id`. This includes a namespace replicated to a single RAFT member outside its RAFT configuration. For a namespace replicated to the secondary cluster as a whole, follow [Detaching a secondary](#detaching-a-secondary).
-
-Automatic resets use each follower's previous namespace list. If that list was empty (`[]`), the leader uses its own local user namespaces to decide which resets to send.
-
-Automatic resets run in the background. A replication configuration update may return before the affected namespaces become writable on followers.
-
-- Synchronize followers' replication roles after an automatic role reset failed (call on the async replication leader):
+- **Retry a reset from the replication source.** Use `synchronize_replication_roles` if the target is still in `nodes`. If the source is a RAFT cluster, run the action on its elected leader.
 
 ```SQL
 Reindexer> \upsert #config { "type":"action","action":{ "command":"synchronize_replication_roles" } }
 ```
 
-The leader checks each currently configured follower. It clears the `simple_replica` role from namespaces that still belong to this leader but are outside the follower's configured namespace list. An empty list (`[]`) stands for the leader's local user namespaces. Resets apply only to the follower being checked and do not propagate down a cascade.
+The action checks the open user namespaces on each configured target. It skips namespaces that the target still receives or that are already writable. For a RAFT target, the namespace must also exist on the source. The same [ownership and token checks](#automatic-role-reset) apply, but the action uses the **current** `self_replication_token`.
 
-The action waits for the checks to finish. Even if it succeeds, a reset on an individual follower may have failed. Check the server log for each follower's result. DSN credentials in the log are masked.
+The action waits for the checks to finish. It can succeed even if a reset fails on one of the targets. The source logs `namespaces_attempted`, `namespaces_reset` and `last_error` for each target and masks credentials in DSNs.
 
-Repeating the action skips namespaces whose roles have already been reset. Nodes removed entirely from the configuration cannot be discovered by this action; use `reset_replication_role` directly on such a node.
+- **Reset a namespace directly on the target.** Use `reset_replication_role` if you removed the target from `nodes` and the automatic reset failed. First make sure the source has stopped sending updates to that namespace. For a RAFT target, follow [Detaching a secondary](#detaching-a-secondary).
+
+```SQL
+Reindexer> \upsert #config { "type":"action","action":{ "command":"reset_replication_role", "namespace": "ns_name" } }
+```
+
+**Warning:** Omitting `namespace` resets all open async replicas on this node. On a RAFT leader, it also makes all open RAFT namespaces replicated from **any** source writable across the cluster.
+
+```SQL
+Reindexer> \upsert #config { "type":"action","action":{ "command":"reset_replication_role" } }
+```
 
 - Apply the shared async replication configuration. Submit the following command in `reindexer_tool` on any node of the source cluster. A follower forwards it to the leader. On a standalone node it applies locally.
 
@@ -595,7 +606,7 @@ Use the [`apply_async_replication_config` action](#actions) to change the target
 
 After applying a configuration, query [`#replicationstats` with `type='cluster'`](#statistics). Check that each member reports the leader's new `async_replication_config.source_id` and no configuration error in `apply_error`. Matching IDs identify the same configuration source. Local edits to settings such as `log_level` can leave the ID unchanged.
 
-If a new leader cannot apply the latest shared configuration, it suspends outgoing replication and configuration distribution until a configuration action succeeds or another election takes place. Its `apply_error` explains the failure.
+If a new leader cannot apply the latest shared configuration, it suspends outgoing replication and configuration distribution until a configuration action succeeds or another election takes place. Its `apply_error` explains the failure. If you remove a target while correcting a rejected configuration, the leader may skip the [automatic reset](#automatic-role-reset). Check whether the affected namespaces are writable on that target.
 
 Direct edits to shared settings in `#config` or `async_replication.conf` can be overwritten when a follower reconnects or leadership changes. To change the local log level at runtime, use `set_log_level`.
 
@@ -611,17 +622,25 @@ When the secondary elects a new leader, the source discovers and validates it au
 
 Each replicated namespace must be included in the secondary's RAFT configuration on every member. A single namespace outside that configuration can stop replication to the entire target until the configurations agree. If the secondary already has a namespace with the same name, synchronization can overwrite its data.
 
-Replicated namespaces are read-only for clients on every secondary member and keep `is_primary: false` after a restart. The secondary can accept writes to its own namespaces and act as a source in a cascade. Assign each namespace to one primary.
+Replicated namespaces are read-only for clients on every secondary member and keep `is_primary: false` after a restart. The secondary can accept writes to its own namespaces and act as a replication source in a cascade.
 
-If several primaries feed one secondary, assign each namespace to one primary. You may also give each primary a distinct `self_replication_token` and set `admissible_replication_tokens` for its namespaces on every secondary member to control incoming async replication strictly. The secondary's internal RAFT replication runs independently of those tokens.
+If several primaries send updates to one secondary, assign each namespace to just one primary. Use distinct `server_id` values across the sending clusters so the secondary can tell their reset requests apart. For additional protection, give each primary a different `self_replication_token` and configure `admissible_replication_tokens` for its namespaces on every secondary member. These tokens do not affect replication within the secondary cluster.
 
 #### Detaching a secondary
 
-1. Remove the target or namespace from the primary's replication configuration. Alternatively, set a new nonempty admissible token for each namespace you are detaching on every secondary member so the old primary cannot reclaim it.
-2. Release the namespaces with [`reset_replication_role`](#actions).
-   - For a namespace in the secondary's `cluster.conf`, run the action on the secondary leader. Specify `namespace` to release just that namespace. Omitting the name releases open RAFT namespaces replicated from any primary and also resets local async replicas on this node.
-   - If the namespace has already been removed from the secondary's `cluster.conf`, run the action with its name on each secondary member.
-3. Before routing writes to the secondary, check `#memstats` on every member. Verify that `replication.clusterization_status.is_primary` is `true` for each released namespace.
+1. On the primary (the replication source), use [`apply_async_replication_config`](#actions) to remove the secondary from `nodes`. To detach only some namespaces, keep the secondary in `nodes` and list the namespaces you want to **keep** replicating. An empty list selects all user namespaces.
+2. Allow time for the [automatic reset](#automatic-role-reset). On each member of the secondary (the target), [query `#memstats`](#check-replication-status) for each namespace you removed. Start writing to a namespace once `replication.clusterization_status.is_primary` is `true` on every member.
+
+If the secondary leader reports `true` but some followers still report `false`, wait for them to catch up. Running `reset_replication_role` on the leader for that namespace returns `errLogic` because the leader has already applied the reset.
+
+If the reset failed and the secondary leader still reports `false`, check the primary's server log. After fixing the problem, retry the reset and repeat step 2.
+
+- **Secondary still in `nodes`** — Run [`synchronize_replication_roles`](#actions) on the primary leader.
+- **Secondary removed from `nodes`** — Run [`reset_replication_role`](#actions) on the secondary leader. Specify the `namespace` in each request.
+
+If you cannot change the primary's configuration, set a new nonempty admissible token for each affected namespace on every secondary member so the old primary cannot reclaim it. Then check `is_primary` and run `reset_replication_role` on the secondary leader for each namespace that is still read-only.
+
+If you already removed a namespace from the secondary's `cluster.conf`, run `reset_replication_role` with its name on each member where `is_primary` is still `false`.
 
 ## Known issues and constraints
 

@@ -5,6 +5,7 @@
 #include "linearsplitter.h"
 #include "quadraticsplitter.h"
 #include "rstarsplitter.h"
+#include "tools/scope_guard.h"
 
 namespace reindexer {
 
@@ -94,6 +95,7 @@ void IndexRTree<KeyEntryT, Splitter, MaxEntries, MinEntries>::Upsert(VariantArra
 	} else {
 		this->delMemStat(keyIt);
 	}
+	const auto memStatGuard = MakeScopeGuard([this, &keyIt]() noexcept { this->addMemStat(keyIt); });
 
 	if (keyIt->second.Unsorted().Add(id, this->sortedIdxCount_)) {
 		this->isBuilt_ = false;
@@ -102,8 +104,6 @@ void IndexRTree<KeyEntryT, Splitter, MaxEntries, MinEntries>::Upsert(VariantArra
 		clearCache = true;
 	}
 	this->tracker_.markUpdated(this->idx_map, keyIt);
-
-	this->addMemStat(keyIt);
 
 	result = VariantArray(keyIt->first);
 }

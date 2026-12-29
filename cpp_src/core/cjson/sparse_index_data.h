@@ -4,10 +4,9 @@
 #include "core/cjson/tagspath.h"
 #include "core/enums.h"
 #include "core/key_value_type.h"
+#include "core/payload/fieldsset.h"
 
 namespace reindexer {
-
-class FieldsSet;
 
 struct [[nodiscard]] SparseIndexData {
 	SparseIndexData(std::string n, IndexType idxType, KeyValueType t, IsArray a, const FieldsSet& fs);

@@ -286,6 +286,7 @@ TEST(ConversionStringToNumber, DetectValueTypeTest) {
 TEST(StringToolsTest, EscapeBasicCharacters) {
 	EXPECT_EQ(reindexer::escapeString("hello"), "hello");
 	EXPECT_EQ(reindexer::escapeString(""), "");
+	EXPECT_EQ(reindexer::escapeString("value with spaces"), "value with spaces");
 }
 
 TEST(StringToolsTest, EscapeControlCharacters) {
@@ -347,6 +348,33 @@ TEST(StringToolsTest, UnescapeInvalidUnicode) {
 	EXPECT_EQ(reindexer::unescapeString("\\u0"), "\\u0");
 	EXPECT_EQ(reindexer::unescapeString("\\u00"), "\\u00");
 	EXPECT_EQ(reindexer::unescapeString("\\u001"), "\\u001");
+}
+
+TEST(StringToolsTest, UnescapeSurrogatePairs) {
+	// A surrogate pair is decoded into one 4-byte UTF-8 character
+	EXPECT_EQ(reindexer::unescapeString("\\uD83D\\uDE00"), "\xF0\x9F\x98\x80");	 // U+1F600
+	EXPECT_EQ(reindexer::unescapeString("\\ud83d\\ude00"), "\xF0\x9F\x98\x80");	 // U+1F600
+	EXPECT_EQ(reindexer::unescapeString("\\uD800\\uDC00"), "\xF0\x90\x80\x80");	 // U+10000
+	EXPECT_EQ(reindexer::unescapeString("\\uDBFF\\uDFFF"), "\xF4\x8F\xBF\xBF");	 // U+10FFFF
+	EXPECT_EQ(reindexer::unescapeString("a\\uD83D\\uDE00b"),
+			  "a"
+			  "\xF0\x9F\x98\x80"
+			  "b");
+
+	// A lone surrogate is decoded into 3 bytes, as before
+	const std::string highD83D = "\xED\xA0\xBD";
+	const std::string lowDE00 = "\xED\xB8\x80";
+	EXPECT_EQ(reindexer::unescapeString("\\uD83D"), highD83D);
+	EXPECT_EQ(reindexer::unescapeString("\\uDE00"), lowDE00);
+	EXPECT_EQ(reindexer::unescapeString("\\uD83Dx"), highD83D + "x");
+	EXPECT_EQ(reindexer::unescapeString("\\uDE00\\uD83D"), lowDE00 + highD83D);
+	EXPECT_EQ(reindexer::unescapeString("\\uD83D\\u0041"), highD83D + "A");
+	EXPECT_EQ(reindexer::unescapeString("\\uD83D\\uD83D\\uDE00"), highD83D + "\xF0\x9F\x98\x80");
+
+	// The second escape is incomplete, invalid or not an escape
+	EXPECT_EQ(reindexer::unescapeString("\\uD83D\\uDE0"), highD83D + "\\uDE0");
+	EXPECT_EQ(reindexer::unescapeString("\\uD83D\\uDEGG"), highD83D + "\\uDEGG");
+	EXPECT_EQ(reindexer::unescapeString("\\uD83D\\\\uDE00"), highD83D + "\\uDE00");
 }
 
 TEST(StringToolsTest, UnescapeUnknownEscapeSequences) {

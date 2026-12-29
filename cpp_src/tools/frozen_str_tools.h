@@ -2,7 +2,6 @@
 
 #include <string_view>
 #include "stringstools.h"
-#include "vendor/frozen/bits/hash_string.h"
 #include "vendor/frozen/string.h"
 
 namespace frozen {

@@ -1,4 +1,5 @@
 #include "resultserializer.h"
+// NOLINTNEXTLINE(misc-include-cleaner)
 #include "core/payload/payloadtypeimpl.h"
 #include "estl/gift_str.h"
 

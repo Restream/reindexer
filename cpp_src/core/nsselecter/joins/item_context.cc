@@ -1,6 +1,5 @@
 #include "item_context.h"
-#include "core/cjson/tagsmatcher.h"
-#include "core/queryresults/queryresults.h"
+#include "client/queryresults.h"
 
 namespace reindexer::joins {
 

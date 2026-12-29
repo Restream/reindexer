@@ -30,6 +30,7 @@
 #pragma GCC diagnostic ignored "-Wfloat-equal"
 #endif
 
+// NOLINTNEXTLINE(misc-include-cleaner)
 #include <climits>
 #include <cstdarg>
 

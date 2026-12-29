@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <variant>
 #include "enums.h"
 #include "estl/h_vector.h"
@@ -827,6 +828,7 @@ public:
 	RX_ALWAYS_INLINE void SetLastOperation(OperationType op) { container_[LastAppendedElement()].operation = op; }
 	RX_ALWAYS_INLINE bool Empty() const noexcept { return container_.empty(); }
 	RX_ALWAYS_INLINE size_t Size() const noexcept { return container_.size(); }
+	size_t StorageHeapSize() const noexcept { return container_.heap_size() + activeBrackets_.heap_size(); }
 	RX_ALWAYS_INLINE void Reserve(size_t s) { container_.reserve(s); }
 	/// @return size of leaf of subtree beginning from i
 	RX_ALWAYS_INLINE size_t Size(size_t i) const noexcept {

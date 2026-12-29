@@ -1,4 +1,5 @@
 #include "core/reindexer.h"
+#include "core/itemimpl.h"
 #include "core/query/query_impl.h"
 #include "core/shardingproxy.h"
 #include "estl/defines.h"
@@ -10,24 +11,22 @@ namespace reindexer {
 
 using namespace std::string_view_literals;
 
-static void printPkValue(const Item::FieldRef& f, WrSerializer& ser) {
+static void printPkValue(const Item::ConstFieldRef& f, WrSerializer& ser) {
 	ser << f.Name() << " = "sv;
 	f.operator Variant().Dump(ser);
 }
 
-static void printPkFields(const Item& item, WrSerializer& ser) {
-	size_t jsonPathIdx = 0;
+static void printPkFields(const Item& item, const TagsMatcher& tagsMatcher, WrSerializer& ser) {
 	const FieldsSet fields = item.PkFields();
-	for (auto it = fields.begin(); it != fields.end(); ++it) {
-		if (it != fields.begin()) {
+	for (bool first = true; const auto field : fields) {
+		if (!first) {
 			ser << " AND "sv;
 		}
-		int field = *it;
-		if (field == IndexValueType::SetByJsonPath) {
-			assertrx(jsonPathIdx < fields.getTagsPathsLength());
-			printPkValue(item[fields.getJsonPath(jsonPathIdx++)], ser);
+		first = false;
+		if (const auto* index = field.TryIndex()) {
+			printPkValue(item[*index], ser);
 		} else {
-			printPkValue(item[field], ser);
+			printPkValue(item[tagsMatcher.Path2Name(field.GetPath())], ser);
 		}
 	}
 }
@@ -116,7 +115,7 @@ Error Reindexer::Update(std::string_view nsName, Item& item) noexcept {
 	return callWithConnectCheck([&] {
 		const auto rdxCtx = impl_->CreateRdxContext(ctx_, [&](WrSerializer& s) {
 			s << "UPDATE "sv << nsName << " WHERE "sv;
-			printPkFields(item, s);
+			printPkFields(item, item.impl_->tagsMatcher(), s);
 		});
 		return impl_->Update(nsName, item, rdxCtx);
 	});
@@ -125,7 +124,7 @@ Error Reindexer::Upsert(std::string_view nsName, Item& item) noexcept {
 	return callWithConnectCheck([&] {
 		const auto rdxCtx = impl_->CreateRdxContext(ctx_, [&](WrSerializer& s) {
 			s << "UPSERT INTO "sv << nsName << " WHERE "sv;
-			printPkFields(item, s);
+			printPkFields(item, item.impl_->tagsMatcher(), s);
 		});
 		return impl_->Upsert(nsName, item, rdxCtx);
 	});
@@ -134,7 +133,7 @@ Error Reindexer::Delete(std::string_view nsName, Item& item) noexcept {
 	return callWithConnectCheck([&] {
 		const auto rdxCtx = impl_->CreateRdxContext(ctx_, [&](WrSerializer& s) {
 			s << "DELETE FROM "sv << nsName << " WHERE "sv;
-			printPkFields(item, s);
+			printPkFields(item, item.impl_->tagsMatcher(), s);
 		});
 		return impl_->Delete(nsName, item, rdxCtx);
 	});
@@ -149,7 +148,7 @@ Error Reindexer::Update(std::string_view nsName, Item& item, QueryResults& qr) n
 	return callWithConnectCheck([&] {
 		const auto rdxCtx = impl_->CreateRdxContext(ctx_, [&](WrSerializer& s) {
 			s << "UPDATE "sv << nsName << " WHERE "sv;
-			printPkFields(item, s);
+			printPkFields(item, item.impl_->tagsMatcher(), s);
 		});
 		return impl_->Update(nsName, item, qr, rdxCtx);
 	});
@@ -158,7 +157,7 @@ Error Reindexer::Upsert(std::string_view nsName, Item& item, QueryResults& qr) n
 	return callWithConnectCheck([&] {
 		const auto rdxCtx = impl_->CreateRdxContext(ctx_, [&](WrSerializer& s) {
 			s << "UPSERT INTO "sv << nsName << " WHERE "sv;
-			printPkFields(item, s);
+			printPkFields(item, item.impl_->tagsMatcher(), s);
 		});
 		return impl_->Upsert(nsName, item, qr, rdxCtx);
 	});
@@ -167,7 +166,7 @@ Error Reindexer::Delete(std::string_view nsName, Item& item, QueryResults& qr) n
 	return callWithConnectCheck([&] {
 		const auto rdxCtx = impl_->CreateRdxContext(ctx_, [&](WrSerializer& s) {
 			s << "DELETE FROM "sv << nsName << " WHERE "sv;
-			printPkFields(item, s);
+			printPkFields(item, item.impl_->tagsMatcher(), s);
 		});
 		return impl_->Delete(nsName, item, qr, rdxCtx);
 	});
@@ -386,6 +385,22 @@ Error Reindexer::SubscribeUpdates(IEventsObserver& observer, EventSubscriberConf
 Error Reindexer::UnsubscribeUpdates(IEventsObserver& observer) noexcept {
 	// No connection check required
 	RETURN_RESULT_NOEXCEPT(impl_->UnsubscribeUpdates(observer));
+}
+
+embedding::PutSession Reindexer::BeginPutEmbedder(std::string_view name, uint64_t contentLength) noexcept {
+	return callWithConnectCheck([&] {
+		const auto rdxCtx = impl_->CreateRdxContext(ctx_, [&](WrSerializer& s) { s << "PUT EMBEDDER " << name; });
+		return impl_->BeginPutEmbedder(name, contentLength, rdxCtx);
+	});
+}
+Error Reindexer::DeleteEmbedder(std::string_view name) noexcept {
+	return callWithConnectCheck([&] {
+		const auto rdxCtx = impl_->CreateRdxContext(ctx_, [&](WrSerializer& s) { s << "DELETE EMBEDDER " << name; });
+		return impl_->DeleteEmbedder(name, rdxCtx);
+	});
+}
+Error Reindexer::GetEmbedders(std::vector<embedding::ModelStatus>& models) noexcept {
+	return callWithConnectCheck([&] { return impl_->GetEmbedders(models); });
 }
 
 Error Reindexer::ShardingControlRequest(const sharding::ShardingControlRequestData& request,

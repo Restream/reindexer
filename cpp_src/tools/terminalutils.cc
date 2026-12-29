@@ -1,10 +1,11 @@
 #include "terminalutils.h"
 
-#include <wchar.h>
+#include <stdio.h>
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
-#include "oscompat.h"
-#include "tools/errors.h"
+#include <exception>
+#include "tools/oscompat.h"
 #include "utf8cpp/utf8.h"
 #include "vendor/wcwidth/wcwidth.h"
 
@@ -61,60 +62,53 @@ bool isStderrRedirected() { return isStddevRedirected(fileno(stderr)); }
 bool isStdoutAnsiSupported() { return isStddevAnsiSupported(fileno(stdout)); }
 bool isStderrAnsiSupported() { return isStddevAnsiSupported(fileno(stderr)); }
 
-Error getTerminalSize(int fd, int& columns, int& lines) {
-	int retCode = -1;
-
-	do {
+TerminalSize getTerminalSize() noexcept {
 #ifdef _WIN32
-		CONSOLE_SCREEN_BUFFER_INFO csbi;
-		GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &csbi);
-		columns = csbi.srWindow.Right - csbi.srWindow.Left + 1;
-		lines = csbi.srWindow.Bottom - csbi.srWindow.Top + 1;
-		retCode = 1;
-		(void)fd;
-		(void)columns;
-		(void)lines;
-#elif defined TIOCGSIZE
-		struct ttysize sz;
-		retCode = ioctl(fd, TIOCGSIZE, &sz);
-		lines = sz.ts_lines;
-		columns = sz.ts_cols;
-#elif defined(TIOCGWINSZ)
-		struct winsize sz;
-		retCode = ioctl(fd, TIOCGWINSZ, &sz);
-		lines = sz.ws_row;
-		columns = sz.ws_col;
-#endif
-	} while ((retCode == -1) && (errno == EINTR));
-
-	if (retCode == -1) {
-		Error err(errLogic, std::strerror(errno));
-		return err;
+	constexpr DWORD handles[] = {STD_OUTPUT_HANDLE, STD_ERROR_HANDLE};
+	for (const DWORD id : handles) {
+		const HANDLE handle = GetStdHandle(id);
+		if (!handle || handle == INVALID_HANDLE_VALUE || GetFileType(handle) != FILE_TYPE_CHAR) {
+			continue;
+		}
+		CONSOLE_SCREEN_BUFFER_INFO info;
+		if (GetConsoleScreenBufferInfo(handle, &info)) {
+			const int width = info.srWindow.Right - info.srWindow.Left + 1;
+			const int height = info.srWindow.Bottom - info.srWindow.Top + 1;
+			if (width > 0 && height > 0) {
+				return {.width = width, .height = height};
+			}
+		}
 	}
-	return errOK;
-}
-
-TerminalSize getTerminalSize() {
-	TerminalSize size;
-
-	Error err;
-#ifdef _WIN32
-	err = getTerminalSize(0, size.width, size.height);
-#else
-	const int fds[] = {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO};
+#elif defined(TIOCGSIZE) || defined(TIOCGWINSZ)
+	constexpr int fds[] = {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO};
 	for (const int fd : fds) {
-		err = getTerminalSize(fd, size.width, size.height);
-		if (err.ok()) {
-			break;
+#ifdef TIOCGSIZE
+		struct ttysize size;
+		constexpr auto request = TIOCGSIZE;
+#else
+		struct winsize size;
+		constexpr auto request = TIOCGWINSZ;
+#endif
+		int result;
+		do {
+			result = ioctl(fd, request, &size);
+		} while (result == -1 && errno == EINTR);
+		if (result != 0) {
+			continue;
+		}
+#ifdef TIOCGSIZE
+		const int width = size.ts_cols;
+		const int height = size.ts_lines;
+#else
+		const int width = size.ws_col;
+		const int height = size.ws_row;
+#endif
+		if (width > 0 && height > 0) {
+			return {.width = width, .height = height};
 		}
 	}
 #endif
-	if (!err.ok()) {
-		size.height = 24;
-		size.width = 80;
-	}
-
-	return size;
+	return {.width = 80, .height = 24};
 }
 
 int getStringTerminalWidth(std::string_view str) {

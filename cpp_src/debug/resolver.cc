@@ -1,4 +1,3 @@
-
 #include <cstdlib>
 #include <cstring>
 #include <iomanip>
@@ -11,7 +10,9 @@
 #endif
 #include <cxxabi.h>
 #include <dlfcn.h>
+#if REINDEX_WITH_APPLE_SYMBOLICATION
 #include <unistd.h>
+#endif	// REINDEX_WITH_APPLE_SYMBOLICATION
 #endif
 
 #ifdef __linux__
@@ -24,6 +25,7 @@
 #include "libbacktrace/backtrace.h"
 #include "libbacktrace/internal.h"
 #elif REINDEX_WITH_APPLE_SYMBOLICATION
+// NOLINTNEXTLINE(misc-include-cleaner)
 #include <mach/mach.h>
 #endif
 

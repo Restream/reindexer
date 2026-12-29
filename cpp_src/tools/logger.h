@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <functional>
+// NOLINTNEXTLINE (misc-include-cleaner)
 #include "fmt/format.h"
 #include "tools/assertrx.h"
 

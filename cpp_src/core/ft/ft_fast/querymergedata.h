@@ -1,11 +1,14 @@
 #pragma once
 #include <algorithm>
 #include <cstdint>
-#include <memory>
+#include <string>
 #include <variant>
-#include "core/id_type.h"
+#include "core/ft/ftdsl.h"
+#include "core/type_consts.h"
 #include "estl/dynamic_bitset.h"
+#include "estl/h_vector.h"
 #include "indextexttypes.h"
+#include "sort/pdqsort.hpp"
 
 namespace reindexer {
 
@@ -123,6 +126,7 @@ public:
 	PhraseResults& operator=(PhraseResults&&) = default;
 
 	size_t NumTerms() const noexcept { return terms_.size(); }
+	bool HasMissingTerm() const noexcept { return hasMissingTerm_; }
 
 	TermResults<IdCont>& Term(size_t idx) noexcept { return terms_[idx]; }
 
@@ -148,14 +152,23 @@ public:
 		return static_cast<uint16_t>(sumProc);
 	}
 
-	void clear() { terms_.resize(0); }
-	void Add(TermResults<IdCont>&& tr) { terms_.emplace_back(std::move(tr)); }
+	void clear() {
+		terms_.resize(0);
+		hasMissingTerm_ = false;
+	}
+	void Add(TermResults<IdCont>&& tr) {
+		if (!tr.NumSubterms()) {
+			hasMissingTerm_ = true;
+		}
+		terms_.emplace_back(std::move(tr));
+	}
 
 private:
 	h_vector<TermResults<IdCont>, 3> terms_;
 	OpType op_ = OpOr;
 	h_vector<FtDslFieldOpts, 8> fieldsOpts_;
 	unsigned distance_ = 1;
+	bool hasMissingTerm_ = false;
 };
 
 template <typename IdCont>
@@ -242,6 +255,9 @@ struct [[nodiscard]] QueryMergeData {
 	}
 
 	void SupressDuplicatesInSynonyms() {
+		if (synonyms.empty()) {
+			return;
+		}
 		FoundWordsType foundWords;
 
 		for (const auto& qp : queryParts) {

@@ -1,5 +1,4 @@
 #include "listener.h"
-#include <fcntl.h>
 #include <cstdlib>
 #include <thread>
 #include "core/type_consts.h"

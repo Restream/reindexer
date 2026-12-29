@@ -295,6 +295,11 @@ func (f *Filter) UnmarshalJSON(data []byte) error {
 }
 
 func (f *Filter) parseValuesArray(rawValues []any) (any, error) {
+	for _, v := range rawValues {
+		if v == nil {
+			return nil, errors.New("filter value array can not contain null")
+		}
+	}
 	switch rawValues[0].(type) {
 	case bool:
 		values := make([]bool, len(rawValues))

@@ -11,7 +11,7 @@ void TransactionSteps::Modify(Item&& item, ItemModifyMode mode, lsn_t lsn) {
 		case ModeInsert:
 		case ModeUpsert:
 			for (auto& idx : expectedFVInsertionsCount_) {
-				idx.AddCount(item.impl_->GetPayload().GetFieldLen(idx.IndexNo()));
+				idx.AddCount(item.getImpl().GetPayload().GetFieldLen(idx.IndexNo()));
 			}
 			break;
 		case ModeDelete:

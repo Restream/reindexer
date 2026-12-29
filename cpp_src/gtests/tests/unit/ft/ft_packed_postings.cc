@@ -14,6 +14,7 @@
 #include "core/ft/ft_fast/dataholder.h"
 #include "core/ft/idrelset.h"
 #include "tools/scope_guard.h"
+#include "tools/stringstools.h"
 
 namespace reindexer_tests {
 namespace {
@@ -87,14 +88,16 @@ void CheckCachedMemory(reindexer::DataHolder<IdCont>& holder) {
 	const auto& mem = stats.memory;
 	EXPECT_EQ(stats.text.wordsCount, holder.wordsMap_.size());
 	size_t capacity = 0, packed = 0;
+	size_t wordsMapSize = holder.wordsMap_.allocated_mem_size();
 	for (const auto& [word, ordinal] : holder.wordsMap_) {
-		std::ignore = word;
+		wordsMapSize += reindexer::HeapStringSize(word);
 		const auto list = holder.GetWordOccurencesByOrdinal(ordinal).ids;
 		capacity += list->heap_size();
 		if constexpr (std::is_same_v<IdCont, PackedIdRelVec>) {
 			packed += list->data_size();
 		}
 	}
+	EXPECT_EQ(mem.wordsMapSize, wordsMapSize);
 	EXPECT_EQ(mem.postingsCapacitySize, capacity);
 	EXPECT_GE(mem.postingsSize, capacity);
 	if constexpr (std::is_same_v<IdCont, PackedIdRelVec>) {

@@ -240,9 +240,9 @@ type FtFastConfig struct {
 	MinWordPartSize int `json:"min_word_part_size"`
 	// Ratio of summation of ranks of match one term in several fields
 	SumRanksByFieldsRatio float64 `json:"sum_ranks_by_fields_ratio"`
-	// Max number of highlighted areas for each field in each document (for snippet() and highlight()). '-1' means unlimited
+	// Maximum number of areas per field per document for snippet() and highlight(). -1 means unlimited
 	MaxAreasInDoc int `json:"max_areas_in_doc"`
-	// Max total number of highlighted areas in ft result, when result still remains cacheable. '-1' means unlimited
+	// Maximum total number of areas in fulltext result, when result still remains cacheable. -1 means unlimited
 	MaxTotalAreasToCache int `json:"max_total_areas_to_cache"`
 	// Minimum fraction of deleted documents required to run full-text index cleanup. Default value is 0.2
 	DeletedDocsOptimizationThreshold float64 `json:"deleted_docs_optimization_threshold"`

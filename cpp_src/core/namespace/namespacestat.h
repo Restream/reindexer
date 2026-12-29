@@ -144,6 +144,9 @@ struct [[nodiscard]] ClusterOperationStatus : ClusterRoleStatus {
 
 	// false: data is replicated from the external primary cluster (cluster-to-cluster async replication)
 	bool isPrimary = true;
+	// Server ID of the external node replicating this namespace to the RAFT cluster,
+	// or -1 if isPrimary is true or the ID is unknown.
+	int sourceServerId = -1;
 };
 
 struct [[nodiscard]] ReplicationState {
@@ -230,8 +233,8 @@ struct [[nodiscard]] NamespaceMemStat {
 	} Total;
 	struct [[nodiscard]] {
 		size_t proxySize = 0;
-		// TODO: Uncomment affter calculation async batches size in the AsyncStorage + add in calc of Total.inmemoryStorageSize
-		// size_t asyncBatchesSize = 0;
+		size_t asyncBatchesSize = 0;
+		size_t asyncUpdatesCount = 0;
 	} Storage;
 	ReplicationStat replication;
 	LRUCacheMemStat joinCache;
@@ -265,6 +268,21 @@ struct [[nodiscard]] PerfStat {
 	double stddev;
 	size_t minTimeUs;
 	size_t maxTimeUs;
+};
+
+struct [[nodiscard]] FlushPerfStat {
+	void GetJSON(JsonBuilder& builder) const;
+
+	uint64_t totalCount = 0;
+	uint64_t lastSecCount = 0;
+	uint64_t totalAvgLatencyUs = 0;
+	uint64_t lastSecAvgLatencyUs = 0;
+	uint64_t minLatencyUs = 0;
+	uint64_t maxLatencyUs = 0;
+	uint64_t lastFlushLatencyUs = 0;
+	uint64_t totalFlushedUpdatesCount = 0;
+	uint64_t lastSecFlushedUpdatesCount = 0;
+	uint64_t lastFlushedUpdatesCount = 0;
 };
 
 struct [[nodiscard]] TxPerfStat {
@@ -346,6 +364,7 @@ struct [[nodiscard]] NamespacePerfStat {
 	PerfStat updates;
 	PerfStat selects;
 	TxPerfStat transactions;
+	FlushPerfStat flushes;
 	std::vector<IndexPerfStat> indexes;
 	LRUCachePerfStat joinCache;
 	LRUCachePerfStat queryCountCache;

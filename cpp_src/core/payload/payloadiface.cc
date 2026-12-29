@@ -122,7 +122,7 @@ void PayloadIface<T>::GetByJsonPath(std::string_view jsonPath, const TagsMatcher
 			return;
 		}
 		if (t_.Field(fieldIdx).IsArray()) {
-			IndexedTagsPath tagsPath = tagsMatcher.path2indexedtag(jsonPath);
+			TagsPathWithSubscripts tagsPath = tagsMatcher.path2indexedtag(jsonPath);
 			if (tagsPath.back().IsTagIndexNotAll()) {
 				kvs.Clear();
 				kvs.emplace_back(Get(fieldIdx, tagsPath.back().GetTagIndex().AsNumber()));
@@ -155,7 +155,7 @@ void PayloadIface<T>::GetByJsonPath(const TagsPath& tagsPath, VariantArray& kref
 }
 
 template <typename T>
-void PayloadIface<T>::GetByJsonPath(const IndexedTagsPath& tagsPath, VariantArray& krefs, KeyValueType expectedType) const {
+void PayloadIface<T>::GetByJsonPath(const TagsPathWithSubscripts& tagsPath, VariantArray& krefs, KeyValueType expectedType) const {
 	getByJsonPath(tagsPath, krefs, expectedType);
 }
 
@@ -166,16 +166,12 @@ void PayloadIface<T>::GetByFieldsSet(const FieldsSet& fields, VariantArray& kvs,
 		kvs.Clear();
 		kvs.emplace_back(GetComposite(fields, expectedCompositeTypes));
 	} else {
-		assertrx_throw(fields.size() == 1);
-		if (fields[0] == IndexValueType::SetByJsonPath) {
-			assertrx_throw(fields.getTagsPathsLength() == 1);
-			if (fields.isTagsPathIndexed(0)) {
-				getByJsonPath(fields.getIndexedTagsPath(0), kvs, expectedType);
-			} else {
-				getByJsonPath(fields.getTagsPath(0), kvs, expectedType);
-			}
+		assertrx_throw(fields.Size() == 1);
+		const auto field = fields[0];
+		if (const auto* index = field.TryIndex()) {
+			Get(*index, kvs);
 		} else {
-			Get(fields[0], kvs);
+			getByJsonPath(field.GetPath(), kvs, expectedType);
 		}
 	}
 }
@@ -199,30 +195,21 @@ size_t PayloadIface<T>::getFieldSize(const P& path) const {
 
 template <typename T>
 size_t PayloadIface<T>::GetFieldSize(const FieldsSet& fields) const {
-	assertrx_throw(fields.size() == 1);
-	if (fields[0] == IndexValueType::SetByJsonPath) {
-		assertrx_throw(fields.getTagsPathsLength() == 1);
-		if (fields.isTagsPathIndexed(0)) {
-			return getFieldSize(fields.getIndexedTagsPath(0));
-		} else {
-			return getFieldSize(fields.getTagsPath(0));
-		}
-	} else {
-		const auto& field{t_.Field(fields[0])};
-		if (field.IsFloatVector()) {
-			size_t res = 0;
-			const auto field = fields[0];
-			for (size_t i = 0, s = GetFieldLen(field); i < s; ++i) {
-				res += ConstFloatVectorView{Get(field, i)}.Dimension().Value();
-			}
-			return res;
-		}
-		if (field.IsArray()) {
-			return GetFieldLen(fields[0]);
-		}
-		return 1;
+	assertrx_throw(fields.Size() == 1);
+	const auto field = fields[0];
+	if (const auto* path = field.TryPath()) {
+		return getFieldSize(*path);
 	}
-	return 0;
+	const auto index = field.GetIndex();
+	const auto& fieldType = t_.Field(index);
+	if (fieldType.IsFloatVector()) {
+		size_t res = 0;
+		for (size_t i = 0, s = GetFieldLen(index); i < s; ++i) {
+			res += ConstFloatVectorView{Get(index, i)}.Dimension().Value();
+		}
+		return res;
+	}
+	return fieldType.IsArray() ? GetFieldLen(index) : 1;
 }
 
 template <typename T>
@@ -234,23 +221,16 @@ template <typename T>
 Variant PayloadIface<T>::GetComposite(const FieldsSet& fields, const h_vector<KeyValueType, 4>& expectedTypes) const {
 	thread_local VariantArray buffer;
 	buffer.Clear();
-	assertrx_throw(fields.size() == expectedTypes.size());
-	size_t jsonFieldIdx{0};
-	[[maybe_unused]] const size_t maxJsonFieldIdx{fields.getTagsPathsLength()};
+	assertrx_throw(fields.Size() == expectedTypes.size());
 	VariantArray buf;
-	for (size_t i = 0, s = fields.size(); i < s; ++i) {
+	for (size_t i = 0; const auto field : fields) {
 		buf.Clear();
-		if (fields[i] == IndexValueType::SetByJsonPath) {
-			assertrx_throw(jsonFieldIdx < maxJsonFieldIdx);
-			if (fields.isTagsPathIndexed(jsonFieldIdx)) {
-				getByJsonPath(fields.getIndexedTagsPath(jsonFieldIdx), buf, expectedTypes[i]);
-			} else {
-				getByJsonPath(fields.getTagsPath(jsonFieldIdx), buf, expectedTypes[i]);
-			}
-			++jsonFieldIdx;
+		if (const auto* index = field.TryIndex()) {
+			Get(*index, buf);
 		} else {
-			Get(fields[i], buf);
+			getByJsonPath(field.GetPath(), buf, expectedTypes[i]);
 		}
+		++i;
 
 		if (buf.size() == 1) [[likely]] {
 			buffer.emplace_back(std::move(buf[0]));
@@ -264,7 +244,7 @@ Variant PayloadIface<T>::GetComposite(const FieldsSet& fields, const h_vector<Ke
 }
 
 template <typename T>
-VariantArray PayloadIface<T>::GetIndexedArrayData(const IndexedTagsPath& tagsPath, int field, bool isFloatVectorIndex, int& offset,
+VariantArray PayloadIface<T>::GetIndexedArrayData(const TagsPathWithSubscripts& tagsPath, int field, bool isFloatVectorIndex, int& offset,
 												  int& size) const {
 	if (tagsPath.empty()) [[unlikely]] {
 		throw Error(errParams, "GetIndexedArrayData(): tagsPath shouldn't be empty!");
@@ -285,7 +265,7 @@ VariantArray PayloadIface<T>::GetIndexedArrayData(const IndexedTagsPath& tagsPat
 }
 
 template <typename T>
-void PayloadIface<T>::GetIndexedArrayParams(const IndexedTagsPath& tagsPath, int field, bool isFloatVectorIndex, int& offset,
+void PayloadIface<T>::GetIndexedArrayParams(const TagsPathWithSubscripts& tagsPath, int field, bool isFloatVectorIndex, int& offset,
 											int& size) const {
 	if (tagsPath.empty()) {
 		throw Error(errParams, "GetIndexedArrayData(): tagsPath shouldn't be empty!");
@@ -304,7 +284,11 @@ void PayloadIface<T>::GetIndexedArrayParams(const IndexedTagsPath& tagsPath, int
 }
 
 template <typename T>
-bool PayloadIface<T>::ContainsMultidimensionalArray(const FieldsFilter& fieldsFilter) const {
+bool PayloadIface<T>::ContainsMultidimensionalArray(TagsPathView path) const {
+	if (path.empty()) {
+		return false;
+	}
+	const auto fieldsFilter = FieldsFilter::FromPath(path);
 	BaseEncoder<MultidimensionalArrayChecker> encoder(nullptr, &fieldsFilter);
 	MultidimensionalArrayChecker checker;
 	ConstPayload pl(t_, *v_);
@@ -404,29 +388,21 @@ size_t PayloadIface<T>::RealSize() const {
 
 // Serialize field values
 template <typename T>
-void PayloadIface<T>::SerializeFields(WrSerializer& ser, const FieldsSet& fields) const {
-	size_t tagPathIdx = 0;
+void PayloadIface<T>::SerializeFields(WrSerializer& ser, const FieldsSet& fields, const TagsMatcher& tm) const {
 	VariantArray varr;
-	for (int field : fields) {
-		if (field == IndexValueType::SetByJsonPath) {
-			assertrx(tagPathIdx < fields.getTagsPathsLength());
-			if (fields.isTagsPathIndexed(tagPathIdx)) {
-				const IndexedTagsPath& tagsPath = fields.getIndexedTagsPath(tagPathIdx);
-				GetByJsonPath(tagsPath, varr, KeyValueType::Undefined{});
-			} else {
-				const TagsPath& tagsPath = fields.getTagsPath(tagPathIdx);
-				GetByJsonPath(tagsPath, varr, KeyValueType::Undefined{});
-			}
+	for (const auto field : fields) {
+		if (const auto* index = field.TryIndex()) {
+			ser.PutVariant(Field(*index).Get());
+		} else {
+			const auto& path = field.GetPath();
+			GetByJsonPath(path, varr, KeyValueType::Undefined{});
 			if (varr.empty()) [[unlikely]] {
-				throw Error(errParams, "PK serializing error: field [{}] cannot not be empty", fields.getJsonPath(tagPathIdx));
+				throw Error(errParams, "PK serializing error: field [{}] cannot not be empty", tm.Path2Name(path));
 			}
 			if (varr.size() > 1) [[unlikely]] {
-				throw Error(errParams, "PK serializing error: field [{}] cannot not be array", fields.getJsonPath(tagPathIdx));
+				throw Error(errParams, "PK serializing error: field [{}] cannot not be array", tm.Path2Name(path));
 			}
 			ser.PutVariant(varr[0]);
-			++tagPathIdx;
-		} else {
-			ser.PutVariant(Field(field).Get());
 		}
 	}
 	return;
@@ -567,13 +543,16 @@ bool PayloadIface<T>::IsEQ(const T& other, const FieldsSet& fields) const {
 
 template <typename T>
 template <WithString withString, NotComparable notComparable, NullsHandling nullsHandling>
-ComparationResult PayloadIface<T>::CompareField(const T& other, int field, const FieldsSet& fields, size_t& tagPathIdx,
-												const CollateOpts& collateOpts) const {
+ComparationResult PayloadIface<T>::CompareField(const T& other, FieldsSet::Field field, const CollateOpts& collateOpts) const {
 	PayloadIface<const T> o(t_, other);
+	const auto* index = field.TryIndex();
+	if (index && !t_.Field(*index).IsArray()) {
+		return Field(*index).Get().template Compare<notComparable, nullsHandling>(o.Field(*index).Get(), collateOpts);
+	}
 	VariantArray krefs1, krefs2;
-	if (field != IndexValueType::SetByJsonPath) {
-		Get(field, krefs1);
-		o.Get(field, krefs2);
+	if (index) {
+		Get(*index, krefs1);
+		o.Get(*index, krefs2);
 		size_t length = std::min(krefs1.size(), krefs2.size());
 		for (size_t j = 0; j < length; ++j) {
 			const auto cmpRes = krefs1[j].Compare<notComparable, nullsHandling>(krefs2[j], collateOpts);
@@ -588,16 +567,9 @@ ComparationResult PayloadIface<T>::CompareField(const T& other, int field, const
 				va.emplace_back();	// Treat empty arrays and missing values as 'null'
 			}
 		};
-		assertrx_throw(tagPathIdx < fields.getTagsPathsLength());
-		if (fields.isTagsPathIndexed(tagPathIdx)) {
-			const IndexedTagsPath& tagsPath = fields.getIndexedTagsPath(tagPathIdx++);
-			GetByJsonPath(tagsPath, krefs1, KeyValueType::Undefined{});
-			o.GetByJsonPath(tagsPath, krefs2, KeyValueType::Undefined{});
-		} else {
-			const TagsPath& tagsPath = fields.getTagsPath(tagPathIdx++);
-			GetByJsonPath(tagsPath, krefs1, KeyValueType::Undefined{});
-			o.GetByJsonPath(tagsPath, krefs2, KeyValueType::Undefined{});
-		}
+		const auto& path = field.GetPath();
+		GetByJsonPath(path, krefs1, KeyValueType::Undefined{});
+		o.GetByJsonPath(path, krefs2, KeyValueType::Undefined{});
 		postproc(krefs1);
 		postproc(krefs2);
 		size_t length = std::min(krefs1.size(), krefs2.size());
@@ -878,13 +850,13 @@ template PayloadValue PayloadIface<PayloadValue>::CopyWithRemovedFields<PayloadV
 
 template
 ComparationResult PayloadIface<const PayloadValue>::CompareField<WithString::No, NotComparable::Throw, NullsHandling::AlwaysLess>(
-															const PayloadValue&, int, const FieldsSet&, size_t&, const CollateOpts&) const;
+		const PayloadValue&, FieldsSet::Field, const CollateOpts&) const;
 template
 ComparationResult PayloadIface<const PayloadValue>::CompareField<WithString::No, NotComparable::Return, NullsHandling::AlwaysLess>(
-															const PayloadValue&, int, const FieldsSet&, size_t&, const CollateOpts&) const;
+		const PayloadValue&, FieldsSet::Field, const CollateOpts&) const;
 template
 ComparationResult PayloadIface<const PayloadValue>::CompareField<WithString::Yes, NotComparable::Return, NullsHandling::NotComparable>(
-															const PayloadValue&, int, const FieldsSet&, size_t&, const CollateOpts&) const;
+		const PayloadValue&, FieldsSet::Field, const CollateOpts&) const;
 
 template
 ComparationResult PayloadIface<const PayloadValue>::RelaxCompare<WithString::No, NotComparable::Throw, kDefaultNullsHandling>(

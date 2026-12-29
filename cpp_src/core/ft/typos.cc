@@ -1,5 +1,5 @@
-
 #include "typos.h"
+#include "tools/errors.h"
 
 namespace reindexer {
 

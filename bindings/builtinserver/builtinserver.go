@@ -99,7 +99,7 @@ func (server *BuiltinServer) Init(u []url.URL, eh bindings.EventsHandler, option
 			// nothing
 		case bindings.OptionBuiltintCtxWatch:
 			// nothing
-		case bindings.ConnectOptions:
+		case bindings.ConnectOptions, *bindings.ConnectOptions:
 			// nothing
 		case bindings.OptionBuiltinWithServer:
 			if v.StartupTimeout != 0 {

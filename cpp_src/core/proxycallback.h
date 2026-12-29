@@ -1,7 +1,5 @@
 #pragma once
 #include <estl/fast_hash_map.h>
-#include <unordered_map>
-#include <variant>
 #include "tools/errors.h"
 
 namespace reindexer {

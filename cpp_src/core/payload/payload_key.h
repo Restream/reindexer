@@ -1,35 +1,21 @@
 #pragma once
 
-#include <cstdlib>
-#include <variant>
 #include "core/payload/payloadiface.h"
 
 namespace reindexer::payload_key {
-
-inline void GetValuesByJsonPath(const ConstPayload& payload, const FieldsSet& fields, size_t pathIdx, VariantArray& values) {
-	assertrx(pathIdx < fields.getTagsPathsLength());
-	const FieldsPath& path = fields.getFieldsPath(pathIdx);
-	if (const auto* tagsPath = std::get_if<TagsPath>(&path)) {
-		payload.GetByJsonPath(*tagsPath, values, KeyValueType::Undefined{});
-	} else if (const auto* indexedPath = std::get_if<IndexedTagsPath>(&path)) {
-		payload.GetByJsonPath(*indexedPath, values, KeyValueType::Undefined{});
-	} else {
-		std::abort();
-	}
-}
 
 template <typename HashPathValues>
 size_t Hash(const ConstPayload& payload, const FieldsSet& fields, HashPathValues hashPathValues) {
 	uint64_t hash = 0;
 	VariantArray values;
-	size_t pathIdx = 0;
-	for (int field : fields) {
+	for (const auto field : fields) {
 		hash *= VariantArray::kHashMagic;
-		if (field == IndexValueType::SetByJsonPath) {
-			GetValuesByJsonPath(payload, fields, pathIdx++, values);
+		if (const auto* path = field.TryPath()) {
+			payload.GetByJsonPath(*path, values, KeyValueType::Undefined{});
 			hash ^= hashPathValues(values);
 		} else {
-			const auto& f = payload.Type().Field(field);
+			const int index = field.GetIndex();
+			const auto& f = payload.Type().Field(index);
 			if (f.IsArray()) {
 				const auto arr = payload_access::readArrayMeta(payload.Ptr(), f.Offset());
 				hash ^= arr.len;
@@ -39,7 +25,7 @@ size_t Hash(const ConstPayload& payload, const FieldsSet& fields, HashPathValues
 				}
 			} else {
 				assertrx_dbg(!f.Type().Is<KeyValueType::FloatVector>());
-				hash ^= payload.Field(field).Hash();
+				hash ^= payload.Field(index).Hash();
 			}
 		}
 	}
@@ -49,16 +35,16 @@ size_t Hash(const ConstPayload& payload, const FieldsSet& fields, HashPathValues
 template <typename EqualPathValues>
 bool Equal(const ConstPayload& lhs, const ConstPayload& rhs, const FieldsSet& fields, EqualPathValues equalPathValues) {
 	VariantArray leftValues, rightValues;
-	size_t pathIdx = 0;
-	for (int field : fields) {
-		if (field == IndexValueType::SetByJsonPath) {
-			GetValuesByJsonPath(lhs, fields, pathIdx, leftValues);
-			GetValuesByJsonPath(rhs, fields, pathIdx++, rightValues);
+	for (const auto field : fields) {
+		if (const auto* path = field.TryPath()) {
+			lhs.GetByJsonPath(*path, leftValues, KeyValueType::Undefined{});
+			rhs.GetByJsonPath(*path, rightValues, KeyValueType::Undefined{});
 			if (!equalPathValues(leftValues, rightValues)) {
 				return false;
 			}
 		} else {
-			const auto& f = lhs.Type().Field(field);
+			const int index = field.GetIndex();
+			const auto& f = lhs.Type().Field(index);
 			if (f.IsArray()) {
 				const auto left = payload_access::readArrayMeta(lhs.Ptr(), f.Offset());
 				const auto right = payload_access::readArrayMeta(rhs.Ptr(), f.Offset());
@@ -72,7 +58,7 @@ bool Equal(const ConstPayload& lhs, const ConstPayload& rhs, const FieldsSet& fi
 						return false;
 					}
 				}
-			} else if (!lhs.Field(field).IsEQ(rhs.Field(field))) {
+			} else if (!lhs.Field(index).IsEQ(rhs.Field(index))) {
 				return false;
 			}
 		}

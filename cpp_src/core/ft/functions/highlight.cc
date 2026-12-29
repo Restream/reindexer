@@ -12,14 +12,13 @@ bool Highlight::Process(ItemRef& res, const PayloadType& pl_type, const FtFuncSt
 	if (func.funcArgs.size() < 2) {
 		throw Error(errParams, "Invalid highlight params need minimum 2 - have {}", func.funcArgs.size());
 	}
-	if (!func.ctx || func.ctx->Type() != FtCtxType::kFtArea) {
+	if (!func.ctx || func.ctx->type != FtCtxType::kFtArea) {
 		return false;
 	}
 	if (!func.tagsPath.empty()) {
 		throw Error(errConflict, "SetByJsonPath is not implemented yet!");
 	}
-	FtCtx::Ptr ftctx = reindexer::static_ctx_pointer_cast<FtCtx>(func.ctx);
-	FtCtxAreaData<Area>& dataFtCtx = *(reindexer::static_ctx_pointer_cast<FtCtxAreaData<Area>>(ftctx->GetData()));
+	FtCtxAreaData<Area>& dataFtCtx = *(reindexer::static_ctx_pointer_cast<FtCtxAreaData<Area>>(func.ctx));
 	if (!dataFtCtx.holders.has_value()) {
 		return false;
 	}
@@ -60,7 +59,7 @@ bool Highlight::Process(ItemRef& res, const PayloadType& pl_type, const FtFuncSt
 		result_string.reserve(data.size() + pva->Size() * (func.funcArgs[0].size() + func.funcArgs[1].size()));
 		result_string.append(data);
 
-		auto splitterTask = ftctx->GetData()->splitter->CreateTask();
+		auto splitterTask = dataFtCtx.splitter->CreateTask();
 		splitterTask->SetText(data);
 		size_t offset = 0;
 

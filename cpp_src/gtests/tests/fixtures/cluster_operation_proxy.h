@@ -34,8 +34,7 @@ public:
 				  serverId(_serverId),
 				  txStart(_txStart),
 				  txBeforeCommit(_txBeforeCommit),
-				  threadName(std::move(_threadName)),
-				  isChecked(true) {
+				  threadName(std::move(_threadName)) {
 				ItemAdd = ClockT::now();
 			}
 			ItemInfo(int _txCounter, int _txId, int _serverId, ClockT::time_point _txStart, ClockT::time_point _txBeforeCommit,
@@ -46,8 +45,7 @@ public:
 				  txStart(_txStart),
 				  txBeforeCommit(_txBeforeCommit),
 				  txAfterCommit(_txAfterCommit),
-				  threadName(std::move(_threadName)),
-				  isChecked(true) {
+				  threadName(std::move(_threadName)) {
 				ItemAdd = ClockT::now();
 			}
 

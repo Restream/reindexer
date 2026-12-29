@@ -82,7 +82,7 @@ private:
 	void addWalData(LocalQueryResults&&);
 	void appendQr(ItemsContainer& container, LocalQueryResults&& qr);
 	void lockItems(bool lock);
-	PayloadValue createTmItem() const;
+	PayloadValue createTmItem(lsn_t lsn = {}) const;
 
 	PayloadType pt_;
 	TagsMatcher tm_;

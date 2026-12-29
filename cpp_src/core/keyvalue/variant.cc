@@ -334,15 +334,12 @@ std::string Variant::AsSingleString(const PayloadType& pt, const FieldsSet& fiel
 	if (!isUuid() && variant_.type.Is<KeyValueType::Composite>()) {
 		ConstPayload pl(pt, operator const PayloadValue&());
 		VariantArray va;
-		size_t tagsPathIdx = 0;
-		for (auto field : fields) {
-			bool fieldFromCjson = (field == IndexValueType::SetByJsonPath);
+		for (const auto field : fields) {
 			VariantArray va1;
-			if (fieldFromCjson) {
-				assertrx(tagsPathIdx < fields.getTagsPathsLength());
-				pl.GetByJsonPath(fields.getTagsPath(tagsPathIdx++), va1, variant_.type);
+			if (const auto* index = field.TryIndex()) {
+				pl.Get(*index, va1);
 			} else {
-				pl.Get(field, va1);
+				pl.GetByJsonPath(field.GetPath(), va1, variant_.type);
 			}
 			va.insert(va.end(), va1.begin(), va1.end());
 		}
@@ -1383,16 +1380,18 @@ void Variant::convertToComposite(const PayloadType& payloadType, const FieldsSet
 Variant Variant::convertTupleToComposite(std::string_view val, const PayloadType& payloadType, const FieldsSet& fields) {
 	Serializer ser(val);
 	size_t count = ser.GetVarUInt();
-	if (count != fields.size()) [[unlikely]] {
-		throw Error(errParams, "Invalid count of arguments for composite index, expected {}, got {}", fields.size(), count);
+	if (count != fields.Size()) [[unlikely]] {
+		throw Error(errParams, "Invalid count of arguments for composite index, expected {}, got {}", fields.Size(), count);
 	}
 	// Create storage for temporary strings, generated from int, double, etc.
 	WrSerializer convertedStringsWSer;
 	std::bitset<kMaxIndexes> convertedFields;
-	for (auto field : fields) {
-		if (field == IndexValueType::SetByJsonPath) [[unlikely]] {
+	for (const auto entry : fields) {
+		const auto* index = entry.TryIndex();
+		if (!index) [[unlikely]] {
 			throw Error(errLogic, "SetByJsonPath for tuple convertion is not implemented");
 		}
+		const auto field = *index;
 		const auto& fieldDesc = payloadType.Field(field);
 		const auto fieldType = fieldDesc.Type();
 
@@ -1427,7 +1426,8 @@ Variant Variant::convertTupleToComposite(std::string_view val, const PayloadType
 	Serializer convertedStringsRSer(std::string_view(data + val.size(), convertedStrings.size()));
 
 	Payload pl(payloadType, pv);
-	for (auto field : fields) {
+	for (const auto entry : fields) {
+		const auto field = entry.GetIndex();
 		const auto kvt = ser.GetKeyValueType();
 
 		if (convertedFields.test(field)) [[unlikely]] {
@@ -1451,14 +1451,16 @@ Variant Variant::convertTupleToScalar(std::string_view val) {
 }
 
 Variant Variant::convertCompositeToScalar(const PayloadValue& pv, const PayloadType& pt, const FieldsSet& fields) {
-	if (fields.size() != 1) [[unlikely]] {
-		throw Error(errParams, "Unable to convert PayloadValue to scalar: excepted exactly 1 field, but got {}", fields.size());
+	if (fields.Size() != 1) [[unlikely]] {
+		throw Error(errParams, "Unable to convert PayloadValue to scalar: excepted exactly 1 field, but got {}", fields.Size());
 	}
-	if (fields[0] == SetByJsonPath) [[unlikely]] {
+	const auto field = fields[0];
+	const auto* index = field.TryIndex();
+	if (!index) [[unlikely]] {
 		throw Error(errParams, "Unable to convert PayloadValue to scalar: non-indexed fields are not supported");
 	}
 	VariantArray vals;
-	ConstPayload(pt, pv).Get(fields[0], vals, Variant::HoldT{});
+	ConstPayload(pt, pv).Get(*index, vals, Variant::HoldT{});
 	if (vals.size() != 1) [[unlikely]] {
 		throw Error(errParams, "Unable to convert PayloadValue to scalar: excepted exactly 1 value, but got {}", vals.size());
 	}

@@ -47,7 +47,6 @@ public:
 	const std::string& Name() const& noexcept { return name_; }
 	const std::vector<std::string>& JsonPaths() const& noexcept { return jsonPaths_; }
 	void AddJsonPath(const std::string& jsonPath) { jsonPaths_.push_back(jsonPath); }
-	std::string ToString() const;
 	std::shared_ptr<const reindexer::UpsertEmbedder> UpsertEmbedder() const { return upsertEmbedder_; }
 	std::shared_ptr<const reindexer::QueryEmbedder> QueryEmbedder() const { return queryEmbedder_; }
 

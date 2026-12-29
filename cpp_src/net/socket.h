@@ -1,12 +1,10 @@
 #pragma once
 
-#include <cstdlib>
 #include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 #include "estl/chunk.h"
-#include "estl/defines.h"
 #include "tools/ssize_t.h"
 #include "tools/tls.h"
 

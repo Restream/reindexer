@@ -94,4 +94,31 @@ TEST_F(SparseIndexesApi, ObjectInsertIntoSparseTreeNotBreakBgOptimization) {
 	ASSERT_EQ(qr.Count(), 0);
 }
 
+class [[nodiscard]] SparseIndexCollation : public ReindexerApi {};
+
+TEST_F(SparseIndexCollation, SparseComparatorConversion) {
+	rt.OpenNamespace(default_namespace);
+	DefineNamespaceDataset(default_namespace,
+						   {IndexDeclaration{"id", "hash", "int", IndexOpts().PK(), 0},
+							IndexDeclaration{"sparse_field", "hash", "string", IndexOpts().Sparse().SetCollateMode(CollateNumeric), 0}});
+
+	rt.UpsertJSON(default_namespace, R"j({"id":0, "sparse_field":"100"})j");
+	rt.UpsertJSON(default_namespace, R"j({"id":1, "sparse_field":99})j");
+	rt.UpsertJSON(default_namespace, R"j({"id":2, "sparse_field":null})j");
+	rt.UpsertJSON(default_namespace, R"j({"id":3})j");
+	rt.UpsertJSON(default_namespace, R"j({"id":4, "sparse_field":"50"})j");
+
+	auto qr = rt.Select(reindexer::Query(default_namespace).Where("sparse_field", CondLt, "100").Sort("id", SortOrder::Asc));
+	// TODO: Sort("sparse_field", false)) does not works here #2039
+	auto results = rt.GetSerializedQrItems(qr);
+	ASSERT_EQ(results.size(), 2);
+	EXPECT_EQ(results[0], R"j({"id":1,"sparse_field":"99"})j");
+	EXPECT_EQ(results[1], R"j({"id":4,"sparse_field":"50"})j");
+
+	qr = rt.Select(reindexer::Query(default_namespace).Where("sparse_field", CondGe, "100").Sort("sparse_field", SortOrder::Asc));
+	results = rt.GetSerializedQrItems(qr);
+	ASSERT_EQ(results.size(), 1);
+	EXPECT_EQ(results[0], R"j({"id":0,"sparse_field":"100"})j");
+}
+
 }  // namespace reindexer_tests

@@ -9,10 +9,12 @@
 #include "leadersyncer.h"
 #include "sharedsyncstate.h"
 #include "terminationcontext.h"
+#include "updatesqueuepair.h"
 
 namespace reindexer {
 
 class ReindexerImpl;
+struct ClusterRoleStatus;
 struct AsyncReplConfigSource;
 
 namespace cluster {
@@ -26,17 +28,18 @@ public:
 		int clusterId = 0;
 		int serverId = -1;
 		NsNamesHashSetT namespaces;
-		std::function<void()> onRoleSwitchDone;
 		std::chrono::milliseconds netTimeout;
 		int64_t maxWALDepthOnForceSync = -1;
 		int syncThreads = -1;
 		int maxConcurrentSnapshotsPerNode = -1;
 	};
 
-	RoleSwitcher(SharedSyncState&, SynchronizationList&, ReindexerImpl&, const ReplicationStatsCollector&, const Logger&);
+	RoleSwitcher(UpdatesQueuePair<updates::UpdateRecord>&, SharedSyncState&, SynchronizationList&, ReindexerImpl&,
+				 const ReplicationStatsCollector&, const Logger&);
 
 	void Run(std::vector<DSN>&& dsns, RoleSwitcher::Config&& cfg);
-	void OnRoleChanged() noexcept;
+	void OnRoleChanged(RaftInfo::Role role, int leaderId) noexcept;
+	void RequestElectionsRestart(uint64_t epoch, std::atomic<bool>& restartElections) noexcept;
 	void SetTerminationFlag(bool val) noexcept;
 
 private:
@@ -51,13 +54,15 @@ private:
 	void terminate();
 	void handleRoleSwitch();
 	template <typename ContainerT>
-	void switchNamespaces(const RaftInfo& state, const ContainerT& namespaces) noexcept;
-	void handleInitialSync(RaftInfo::Role newRole);
-	void initialLeadersSync();
+	void switchNamespaces(RaftInfo::Role role, ClusterRoleStatus status, const ContainerT& namespaces) noexcept;
+	void handleInitialSync(RoleState state);
+	void initialLeadersSync(uint64_t epoch);
+	void checkLeader(uint64_t epoch) const;
+	auto registerSyncer(LeaderSyncer& syncer, uint64_t epoch);
 	std::optional<AsyncReplConfigSource> getNewestAsyncReplConfig();
-	void applyNewestAsyncReplConfig(const AsyncReplConfigSource& newest);
+	void applyNewestAsyncReplConfig(const AsyncReplConfigSource& newest, uint64_t epoch) noexcept;
 	Error awaitRoleSwitchForNamespace(client::CoroReindexer& client, const NamespaceName& nsName, ReplicationStateV2& st);
-	Error getNodesListForNs(const NamespaceName& nsName, elist<reindexer::cluster::LeaderSyncQueue::Entry>& syncQueue);
+	Error getNodesListForNs(const NamespaceName& nsName, uint64_t epoch, elist<reindexer::cluster::LeaderSyncQueue::Entry>& syncQueue);
 	NsNamesHashSetT collectNsNames();
 	template <typename RxT>
 	Error appendNsNamesFrom(RxT& rx, NsNamesHashSetT& set);
@@ -68,12 +73,12 @@ private:
 
 	std::vector<Node> nodes_;
 	net::ev::dynamic_loop loop_;
+	UpdatesQueuePair<updates::UpdateRecord>& updatesQueue_;
 	SharedSyncState& sharedSyncState_;
 	ReindexerImpl& thisNode_;
 	ReplicationStatsCollector statsCollector_;
 	steady_clock_w::time_point roleSwitchTm_;
 	coroutine::channel<bool> awaitCh_;
-	RaftInfo::Role curRole_ = RaftInfo::Role::None;
 	net::ev::timer leaderResyncTimer_;
 	coroutine::wait_group leaderResyncWg_;
 	net::ev::async roleSwitchAsync_;
@@ -81,11 +86,11 @@ private:
 	const TerminationContext terminateCtx_{terminate_};
 	const RdxContext ctx_{RdxContext().WithCancelCtx(terminateCtx_)};
 	SynchronizationList& syncList_;
-	bool timerIsCanceled_ = false;
+	std::vector<int64_t> synchronizedNodes_;
 	Config cfg_;
 
 	mutex mtx_;
-	std::unique_ptr<LeaderSyncer> syncer_;
+	LeaderSyncer* syncer_ RX_GUARDED_BY(mtx_) = nullptr;
 	const Logger& log_;
 };
 

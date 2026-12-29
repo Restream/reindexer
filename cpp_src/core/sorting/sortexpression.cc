@@ -3,6 +3,7 @@
 #include <optional>
 #include "core/namespace/namespace_metadata_view.h"
 #include "core/nsselecter/joins/items_processor.h"
+// NOLINTNEXTLINE(misc-include-cleaner)
 #include "core/nsselecter/joins/items_processor_mock.h"
 #include "core/nsselecter/joins/iterators.h"
 #include "core/type_consts_helpers.h"
@@ -876,8 +877,8 @@ void SortExpression::PrepareSortIndex(std::string& column, int& indexNo, const N
 		if (!isRanked && metadata.IsSparseIndex(indexNo)) {
 			assertrx_dbg(indexNo < metadata.GetCompositeIndexesRange().begin);
 			const auto& fields = index.Fields();
-			assertrx_dbg(fields.getJsonPathsLength() == 1);
-			column = fields.getJsonPath(0);
+			assertrx_dbg(fields.Paths().size() == 1);
+			column = metadata.GetTagsMatcher().Path2Name(fields.Paths().front());
 			indexNo = IndexValueType::SetByJsonPath;
 		}
 	}

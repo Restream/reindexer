@@ -25,6 +25,7 @@ std::unordered_map<int, std::string_view> kHTTPCodes = {
 	{StatusMethodNotAllowed, "Method Not Allowed"sv},
 	{StatusNotAcceptable, "Not Acceptable"sv},
 	{StatusRequestTimeout, "Request Timeout"sv},
+	{StatusConflict, "Conflict"sv},
 	{StatusLengthRequired, "Length Required"sv},
 	{StatusRequestEntityTooLarge, "Request Entity Too Large"sv},
 	{StatusTooManyRequests, "Too Many Requests"sv},

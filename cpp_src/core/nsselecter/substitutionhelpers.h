@@ -3,12 +3,9 @@
 #include <array>
 #include <limits>
 #include <span>
-#include <vector>
 #include "core/namespace/namespace_metadata_view.h"
 #include "core/payload/fieldsset.h"
-#include "core/payload/payloadtype.h"
 #include "tools/errors.h"
-#include "tools/logger.h"
 
 namespace reindexer {
 
@@ -41,31 +38,15 @@ public:
 
 	explicit CompositeSearcher(NamespaceMetadataView metadata) noexcept : metadata_{metadata} {}
 
-	void Add(int field, const std::vector<int>& composites, unsigned entry) {
+	void Add(int field, unsigned entry) {
+		const auto composites = metadata_.GetCompositeIndexesForField(field);
+		if (composites.empty()) {
+			return;
+		}
 		assertrx_throw(entry < std::numeric_limits<uint16_t>::max());
-		const auto [compositesBeg, compositesEnd] = metadata_.GetCompositeIndexesRange();
 		for (auto composite : composites) {
-			if (composite < compositesBeg || composite >= compositesEnd) [[unlikely]] {
-				// TODO: this may be removed later (somewhere around v3.31/v3.32) after some extra investigations (relates to #1830)
-				logFmt(LogError,
-					   "<assertion failed>: Unexpected composite index identifier during substitution attempt: {}. Composites range is "
-					   "[{}, {});\n(field: {}; {})",
-					   composite, compositesBeg, compositesEnd, field, metadata_.GetPayloadType().Field(field).ToString());
-				assertrx_dbg(false);
-				continue;
-			}
-			const auto indexMetadata = metadata_.GetIndexMetadata(composite);
-			const auto idxType = indexMetadata.Type();
+			const auto idxType = metadata_.GetIndexMetadata(composite).Type();
 			if (idxType != IndexCompositeBTree && idxType != IndexCompositeHash) {
-				continue;
-			}
-			if (auto& idxFields = indexMetadata.Fields(); !idxFields.contains(field)) {
-				// TODO: this may be removed later (somewhere around v3.31/v3.32) after some extra investigations (relates to #1830)
-				logFmt(LogError,
-					   "<assertion failed>: Unexpected field {} in composite index {}:{} during substitution attempt. Actual composite "
-					   "fields: {}",
-					   field, composite, indexMetadata.Name(), idxFields.ToString(DumpWithMask_False));
-				assertrx_dbg(false);
 				continue;
 			}
 			bool found = false;
@@ -90,7 +71,7 @@ public:
 			const auto& idxFields = metadata_.GetIndexFields(data.idx);
 			// If all of the composite fields were found in query
 			const auto dfCnt = data.fields.count();
-			if (dfCnt == idxFields.size() && idxFields.contains(data.fields)) {
+			if (dfCnt == idxFields.Size() && idxFields.ContainsAllIndexFields(data.fields)) {
 				if (dfCnt > maxSize) {
 					maxSize = dfCnt;
 					res = i;

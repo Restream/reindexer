@@ -40,7 +40,12 @@ void NamespaceMemStat::GetJSON(WrSerializer& ser) const {
 	total.Put("inmemory_storage_size", Total.inmemoryStorageSize);
 	total.End();
 
-	builder.Object("storage").Put("proxy_size", Storage.proxySize);
+	{
+		auto storage = builder.Object("storage");
+		storage.Put("proxy_size", Storage.proxySize);
+		storage.Put("async_batches_size", Storage.asyncBatchesSize);
+		storage.Put("async_updates_count", Storage.asyncUpdatesCount);
+	}
 
 	if (type.empty() || type == kNamespaceStatType) {
 		{
@@ -224,6 +229,19 @@ void PerfStat::GetJSON(JsonBuilder& builder) const {
 	builder.Put("max_latency_us", maxTimeUs);
 }
 
+void FlushPerfStat::GetJSON(JsonBuilder& builder) const {
+	builder.Put("total_count", totalCount);
+	builder.Put("last_sec_count", lastSecCount);
+	builder.Put("total_avg_latency_us", totalAvgLatencyUs);
+	builder.Put("last_sec_avg_latency_us", lastSecAvgLatencyUs);
+	builder.Put("min_latency_us", minLatencyUs);
+	builder.Put("max_latency_us", maxLatencyUs);
+	builder.Put("last_flush_latency_us", lastFlushLatencyUs);
+	builder.Put("total_flushed_updates_count", totalFlushedUpdatesCount);
+	builder.Put("last_sec_flushed_updates_count", lastSecFlushedUpdatesCount);
+	builder.Put("last_flushed_updates_count", lastFlushedUpdatesCount);
+}
+
 void NamespacePerfStat::GetJSON(WrSerializer& ser) const {
 	JsonBuilder builder(ser);
 
@@ -239,6 +257,10 @@ void NamespacePerfStat::GetJSON(WrSerializer& ser) const {
 	{
 		auto obj = builder.Object("transactions");
 		transactions.GetJSON(obj);
+	}
+	{
+		auto obj = builder.Object("flushes");
+		flushes.GetJSON(obj);
 	}
 	if (queryCountCache.state != LRUCachePerfStat::State::DoesNotExist) {
 		auto obj = builder.Object("query_count_cache");
@@ -481,6 +503,9 @@ void ClusterOperationStatus::GetJSON(JsonBuilder& builder) const {
 	builder.Put("leader_id", leaderId);
 	builder.Put("role", nsClusterOperationRoleToStr(role));
 	builder.Put("is_primary", isPrimary);
+	if (sourceServerId >= 0) {
+		builder.Put("source_server_id", sourceServerId);
+	}
 }
 
 Error ClusterOperationStatus::FromJSON(std::span<char> json) {
@@ -499,6 +524,9 @@ void ClusterOperationStatus::FromJSON(const gason::JsonNode& root) {
 	leaderId = root["leader_id"].As<int>();
 	role = strToNsClusterOperationRole(root["role"].As<std::string_view>());
 	isPrimary = root["is_primary"].As<bool>(true);
+	// Older replication states used "server_id" for the external source.
+	const auto& source{root["source_server_id"]};
+	sourceServerId = (source.isEmpty() ? root["server_id"] : source).As<int>(-1, -1, lsn_t::kMaxServerIDValue);
 }
 
 void ReplicationStateV2::GetJSON(JsonBuilder& builder) const {

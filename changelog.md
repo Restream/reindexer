@@ -1,3 +1,105 @@
+# Version 5.20.0 (29.12.2026)
+
+*All performance figures are based on our benchmarks against v5.19.0.*
+
+## Core
+- [fea] [Nested JOINs](readme.md#nested-join) now run faster and allocate less memory. `INNER JOIN` with `ReqTotal()` is approximately 3× faster, and `LEFT JOIN` without a total count is 1.5–2× faster
+- [fea] Sorting by hash-indexed `int` and `string` fields takes 10–20% less time
+- [fea] Single-row updates with [`SET` expressions](readme.md#update-queries) take about 20% less time
+- [fea] [Facet aggregation](readme.md#aggregations) on array fields takes about 10% less time
+- [fea] Added [`storage_flush_chunk_size_bytes`](cpp_src/server/contrib/server.md#namespacesconfig) to limit the estimated size of async storage batches per namespace. By default (`0`), only the 11,000-operation limit applies. Oversized writes get their own batch
+- [fea] Added per-namespace metrics for async storage writes. [`#memstats`](cpp_src/server/contrib/server.md#namespacememstats) shows the number of queued operations and their estimated size in bytes, while [`#perfstats`](cpp_src/server/contrib/server.md#flushperfstats) reports flush counts, latency and updates written
+- [fea] `total.inmemory_storage_size` in `#memstats` now includes the estimated size of pending storage batches
+- [fea] Async storage now releases oversized batch buffers after a flush to reduce memory use after large writes
+- [fea] [`RANGE` with an array field](readme.md#array-field-on-the-right-of-range) now accepts values, lists, expressions and subqueries on the left. For example, `WHERE 150 RANGE price_range` matches a document with `{"price_range": [100, 200]}`
+- [fea] [`flat_array_len()`](readme.md#values-on-the-left-side) now supports `ALLSET` and comparisons with lists using `<`, `<=`, `>` and `>=`
+- [fea] SQL [`ST_DWithin()`](readme.md#geometry) can now check whether any point returned by a subquery lies within a given radius of the point specified by `ST_GeomFromText()`
+- [fea] SQL `WHERE` now accepts comparisons between string, boolean and `NULL` literals without extra parentheses, as in `WHERE 'red' IN ('red', 'blue')`
+- [fix] Fixed a possible crash on Linux when multiple threads throw exceptions concurrently in builds with `libunwind`
+- [fix] Updating one field in an array index covering multiple JSON paths no longer removes index keys belonging to other fields
+- [fix] Fixed a bug where rolling back a failed `UPDATE` could reorder array elements in fields sharing the same array index
+- [fix] Fixed stale cached JOIN results after updates to namespaces involved in nested JOINs
+- [fix] Fixed a potential use-after-free in the JOIN cache when filtering on non-indexed string fields or string components of composite indexes
+- [fix] Fixed excessive JOIN cache memory usage. Results larger than [`joins_preselect_cache_size`](cpp_src/server/contrib/server.md#namespacesconfig) no longer evict cached entries
+- [fix] Fixed missing JOIN results when `WHERE` and `ON` conditions match different elements of the same array
+- [fix] Fixed incorrect total counts and pagination in `INNER JOIN` queries with [`ON ... AND ...`](readme.md#join). A row could be counted even if no single row in the joined namespace met all the conditions
+- [fix] Fixed a bug where nested JOINs could omit joined items or attach them to the wrong parent, including when using multi-column sorting with `OFFSET`
+- [fix] **May break compatibility**. [Subquery comparisons](readme.md#comparison-with-a-subquery) now use consistent collation and numeric conversion rules regardless of `LIMIT`
+- [fix] **May break compatibility**. When a subquery returns a full-text field, `=` now compares whole strings. To match individual words, use a [full-text filter](fulltext.md#query-to-full-text-index) inside the subquery
+- [fix] **May break compatibility**. `RANGE` no longer matches documents when the [array of bounds](readme.md#array-field-on-the-right-of-range) contains more than two elements. Previously, only the first two elements were used
+- [fix] **May break compatibility**. Sorting directly by fields from two different joined namespaces now returns an error
+- [fix] Fixed [`ORDER BY FIELD(...)`](readme.md#forced-sort) on joined fields with `LIMIT` or `OFFSET`
+- [fix] Fixed incorrect matches when combining `ALLSET` on an indexed field with `OR` or `NOT`
+- [fix] [`UPDATE SET` with a JSON object](readme.md#update-field-with-object) now rejects `null` in scalar fields and array elements covered by regular, non-sparse indexes
+- [fix] A transaction containing deletes by primary key now fails at commit if the order of fields in the composite primary key has changed
+- [fix] **May break compatibility**. Fixed handling of leading, trailing and consecutive dots in JSON paths. Previously ignored empty segments now refer to fields with empty names
+- [fix] JSON parsing now correctly handles Unicode surrogate pairs. For example, `"\uD83D\uDE00"` is decoded as `"😀"`
+- [fix] Fixed copying UUIDs into non-indexed fields with [`array_remove()`](readme.md#remove-array-elements-by-values). UUIDs are now stored as strings
+- [fix] Fixed a bug where `INNER JOIN` could ignore [preselection limits](cpp_src/server/contrib/server.md#namespacesconfig) for `ON` conditions using `<`, `<=`, `>` or `>=`
+- [fix] Fixed [`EXPLAIN`](readme.md#debug-queries) for nested JOINs. `explain_select` could show the execution plan for a row skipped by `OFFSET` or a JOIN lookup that returned no matches
+- [fix] Fixed memory usage estimates in `#memstats` for indexes, the embedding cache and the storage proxy
+- [fix] **May break compatibility**. SQL now rejects a trailing comma in a value list, as in `WHERE id IN (1, 2,)`
+
+## Fulltext
+- [fea] [`indexing_condition`](fulltext.md#conditional-indexing-indexing_condition) now supports arithmetic expressions and `flat_array_len()` on either side of a comparison
+- [fea] Full-text searches immediately [after document updates](fulltext.md#performance-and-memory-usage) take about 10% less time
+- [fea] Single-word searches allocate about 60% less memory per query. Suffix searches with selective filters also use less temporary memory
+- [fix] With [`max_areas_in_doc`](fulltext.md#base-config-parameters) set to `0`, `highlight()` and `snippet()` now skip highlighting without crashing
+- [fix] Fixed excessive full-text cache memory usage caused by ignoring the size of ranking and highlighting data
+- [fix] The full-text cache now respects [`max_total_areas_to_cache`](fulltext.md#base-config-parameters) for queries with `debug_rank()`
+- [fix] Fixed `UpdateIndex` failures when a JSON path in a composite full-text index matched the name of the sparse index being replaced
+
+## Vector indexes
+- [fea] Reduced temporary memory usage for HNSW and IVF [KNN searches](float_vector.md#knn-search)
+- [fea] Reduced threading overhead when inserting a single vector into an IVF index
+- [fix] Fixed a case where [copying a namespace on commit](readme.md#transactions-commit-strategies) could lose unflushed vector changes when the transaction updated only scalar fields
+- [fix] Fixed a potential use-after-free in the JOIN cache when [selecting float vectors](float_vector.md#float-vector-fields-in-selection-results) from the joined namespace
+- [fix] Fixed [streaming KNN](float_vector.md#streaming-knn-hnsw) skipping candidates at equal distances from the query vector
+- [fix] **May break compatibility**. On a RAFT follower, [`create_embeddings`](float_vector.md#create-embedding-for-existing-documents) with `"namespace": "*"` or no namespace now skips cluster namespaces and logs a warning. Run it on the leader to include them
+- [fix] Returning a float vector field from a `WHERE` subquery now produces a clear error
+
+## Replication
+- [fea] When you remove a target or namespace from async replication, automatic role reset can now [restore write access](replication.md#detaching-a-secondary) on secondary RAFT clusters
+- [fea] Changing the source's async `role` alone no longer triggers a [role reset](replication.md#automatic-role-reset) on replication targets
+- [fea] Added `replication.clusterization_status.source_server_id` to [`#memstats`](replication.md#check-replication-status) to identify the external replication source of a RAFT namespace
+- [fix] Fixed a race condition that could cause a newly elected RAFT leader to start replicating data before completing its [initial sync](replication.md#operating-as-leader)
+- [fix] Fixed WAL snapshot validation so a stale `TRUNCATE` cannot discard newer writes on the target
+- [fix] Transactions that copy a namespace now wait for the RAFT leader's initial sync and replicate in the correct order relative to concurrent writes
+
+## Reindexer server
+- [fea] Added [Prometheus metrics](cpp_src/readme.md#prometheus-server-side) for queued storage writes, flush rate, latency and updates written
+- [fea] Added support for Snappy compression over `cproto` on Windows
+- [fea] On Windows, the server now shuts down gracefully when it receives `CTRL_BREAK_EVENT`
+- [fix] **May break compatibility**. The server now rejects invalid or out-of-range values for [HTTP size limits, the updates queue size](cpp_src/cmd/reindexer_server/contrib/config.yml.in#L25-L30) and the [background thread count](cpp_src/cmd/reindexer_server/contrib/config.yml.in#L51-L54) at startup
+
+## Reindexer tool
+- [fea] `\namespaces list` and autocompletion now skip opening storage for closed namespaces
+- [fix] Fixed [dump and restore](cpp_src/cmd/reindexer_tool/readme.md#examples) for metadata with spaces in keys or values and for empty values
+- [fix] Fixed settings file corruption when several instances of `reindexer_tool` run at once
+- [fix] Fixed [table output](cpp_src/cmd/reindexer_tool/readme.md#set-output-format) when piping results to another command or redirecting them to a file
+
+## Go connector
+- [fea] Added [`reindexer.ArithmeticExpression`](readme.md#arithmetic-expressions-in-where) for either side of `WhereExpressions()` and for [`Set()`](readme.md#update-queries)
+- [fea] Sped up float vector decoding in `builtin` mode. KNN queries returning vectors take 30–50% less time
+- [fea] Added [`Iterator.JoinedObjectsFor(parent, field)`](readme.md#nested-join) to read nested JOIN results for a particular parent in the current row
+- [fea] Added `DBNamespacesConfig.StorageFlushChunkSizeBytes` to configure the maximum estimated size of [async storage batches](cpp_src/server/contrib/server.md#namespacesconfig)
+- [fea] Added [storage queue statistics](cpp_src/server/contrib/server.md#namespacememstats) to `NamespaceMemStat.Storage` and [flush statistics](cpp_src/server/contrib/server.md#flushperfstats) to `NamespacePerfStat.Flushes`
+- [fea] Added `SourceServerID` to `NamespaceMemStat.Replication.ClusterizationStatus` to identify the [external replication source](cpp_src/server/contrib/server.md#replicationstats) of a RAFT namespace
+- [fix] **May break compatibility**. The `builtin` binding now applies settings passed as `*bindings.ConnectOptions`. Previously it ignored them
+- [fix] Fixed a panic when parsing a JSON DSL filter whose `value` array starts with `null`
+- [fix] Fixed a panic when logging decoding errors for documents containing arrays of float vectors
+
+## Build
+- [fea] **May break compatibility**. When building tar packages with `CPACK_THREADS` greater than 1, CPack now produces `.tar.zst` archives if CMake supports Zstandard. Check scripts that expect `.tar.gz`
+- [fea] CMake now builds the bundled LevelDB 1.23 with the project's build type
+
+## Face
+- [fea] Added [`storage_flush_chunk_size_bytes`](cpp_src/server/contrib/server.md#namespacesconfig) to namespace settings
+- [fea] The Memory stats table now shows the estimated size of pending storage batches ([`async_batches_size`](cpp_src/server/contrib/server.md#namespacememstats))
+- [fea] The Replication table now displays [DSNs](replication.md#async-replication-and-raft-clusters) for all nodes of a target RAFT cluster
+- [fea] Time fields now display their units of measurement
+- [fix] The Meta tab no longer inherits the page number from the Items tab
+
 # Version 5.19.0 (01.12.2026)
 
 ## Core

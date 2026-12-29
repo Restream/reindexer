@@ -704,6 +704,7 @@ template <typename IdCont>
 void Selector<IdCont>::buildQueryMergeData(FtDSLQuery&& query, const FtMergeStatuses::Statuses& docsExcluded, bool inTransaction,
 										   const RdxContext& rdxCtx, ft::QueryMergeData<IdCont>& queryMergeData) {
 	const FTRankingConfig& rankingCfg = holder_.cfg_->rankingConfig;
+	const bool hasSynonyms = !holder_.cfg_->synonyms.empty();
 
 	limitSingleAffixQuerySubterms_ = false;
 	if (query.NumEntries() == 1 && query.GetEntry(0).IsTerm()) {
@@ -746,9 +747,10 @@ void Selector<IdCont>::buildQueryMergeData(FtDSLQuery&& query, const FtMergeStat
 				if (!exact) {
 					transliterate(termVariants);
 					stem(termVariants);
-					addSynonyms(termVariants);
-					// stem synonyms
-					stem(termVariants);
+					if (hasSynonyms) {
+						addSynonyms(termVariants);
+						stem(termVariants);
+					}
 				}
 			} else if (exact) {
 				tryToCorrectTypos(termVariants);
@@ -771,9 +773,10 @@ void Selector<IdCont>::buildQueryMergeData(FtDSLQuery&& query, const FtMergeStat
 				tryToSplit(termVariants, PhraseTerm_False);
 				transliterate(termVariants);
 				stem(termVariants);
-				addSynonyms(termVariants);
-				// stem synonyms
-				stem(termVariants);
+				if (hasSynonyms) {
+					addSynonyms(termVariants);
+					stem(termVariants);
+				}
 			}
 
 			for (auto& v : termVariants) {
@@ -790,7 +793,7 @@ void Selector<IdCont>::buildQueryMergeData(FtDSLQuery&& query, const FtMergeStat
 					queryMergeData.queryParts.back().AddSynonymId(synonymId);
 				}
 
-				if (termVariants.Op() != OpNot) {
+				if (hasSynonyms && termVariants.Op() != OpNot) {
 					variantsForSubstitution.emplace_back(std::move(termVariants));
 					variantsForSubstitutionPositions.emplace_back(queryMergeData.queryParts.size() - 1);
 				}

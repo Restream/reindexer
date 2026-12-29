@@ -1000,6 +1000,7 @@ Error RPCServer::fetchSnapshotRecords(cproto::Context& ctx, int id, int64_t offs
 		args.emplace_back(st.leaderId);
 		args.emplace_back(int(st.role));
 		args.emplace_back(st.isPrimary);
+		args.emplace_back(st.sourceServerId);
 	}
 	if (++it == snapshot->end()) {
 		freeSnapshot(ctx, id);

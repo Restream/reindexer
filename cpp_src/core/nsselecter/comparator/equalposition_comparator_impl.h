@@ -41,6 +41,8 @@ public:
 		}
 	}
 
+	size_t ApproximateHeapSize() const noexcept { return values_.heap_size() + valuesS_.allocated_mem_size(); }
+
 	RX_ALWAYS_INLINE bool Compare(CondType cond, T lhs) {
 		switch (cond) {
 			case CondEq:
@@ -140,6 +142,8 @@ public:
 		}
 	}
 
+	size_t ApproximateHeapSize() const noexcept { return values_.heap_size() + valuesS_.allocated_mem_size(); }
+
 	RX_ALWAYS_INLINE bool Compare(CondType cond, Uuid lhs) {
 		switch (cond) {
 			case CondEq:
@@ -225,6 +229,19 @@ public:
 					}
 				});
 		}
+	}
+
+	size_t ApproximateHeapSize() const noexcept {
+		size_t size = values_.heap_size() + valuesS_.allocated_mem_size();
+		for (const auto& value : values_) {
+			size += value.heap_size();
+		}
+		if (!valuesS_.empty()) {
+			for (const auto& value : valuesS_) {
+				size += value.heap_size();
+			}
+		}
+		return size;
 	}
 
 	RX_ALWAYS_INLINE bool Compare(CondType cond, p_string lhs) {

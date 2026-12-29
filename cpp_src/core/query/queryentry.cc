@@ -3,8 +3,11 @@
 #include <algorithm>
 #include <cstdlib>
 #include <sstream>
+#include <tuple>
 #include "core/cjson/jsonbuilder.h"
+#include "core/definitions/indexopts.h"
 #include "core/namespace/namespace_metadata_view.h"
+// NOLINTNEXTLINE(misc-include-cleaner)
 #include "core/nsselecter/joins/helpers.h"
 #include "core/nsselecter/joins/items_processor.h"
 #include "core/nsselecter/joins/items_processor_mock.h"
@@ -20,6 +23,14 @@ namespace reindexer {
 
 namespace {
 enum class [[nodiscard]] SubqueryConditionKind : uint8_t { Field, Bare };
+
+void holdStrings(VariantArray& values) {
+	for (auto& value : values) {
+		if (value.Type().Is<KeyValueType::String>()) {
+			std::ignore = value.EnsureHold();
+		}
+	}
+}
 
 void rejectUnsupportedSubqueryCondition(CondType cond, SubqueryConditionKind kind) {
 	if (cond == CondAny || cond == CondEmpty || cond == CondKnn) [[unlikely]] {
@@ -101,7 +112,7 @@ template std::string JoinQueryEntry::DumpOnCondition(std::span<const joins::Item
 
 bool QueryField::operator==(const QueryField& other) const noexcept {
 	if (fieldName_ != other.fieldName_ || idxNo_ != other.idxNo_ || fieldsSet_ != other.fieldsSet_ ||
-		!fieldType_.IsSame(other.fieldType_) || !selectType_.IsSame(other.selectType_) ||
+		!fieldType_.IsSame(other.fieldType_) || !selectType_.IsSame(other.selectType_) || isArrayIndex_ != other.isArrayIndex_ ||
 		compositeFieldsTypes_.size() != other.compositeFieldsTypes_.size()) {
 		return false;
 	}
@@ -111,8 +122,8 @@ bool QueryField::operator==(const QueryField& other) const noexcept {
 }
 
 void QueryField::SetField(FieldsSet&& fields) & {
-	assertrx_throw(fields.size() == 1);
-	assertrx_throw(fields[0] == IndexValueType::SetByJsonPath);
+	assertrx_throw(fields.Size() == 1);
+	assertrx_throw(fields[0].TryPath() != nullptr);
 	assertrx_throw(idxNo_ == IndexValueType::NotSet);
 	idxNo_ = IndexValueType::SetByJsonPath;
 	fieldsSet_ = std::move(fields);
@@ -122,15 +133,15 @@ static void checkIndexData([[maybe_unused]] int idxNo, [[maybe_unused]] const Fi
 						   [[maybe_unused]] const QueryField::CompositeTypesVecT& compositeFieldsTypes) {
 	assertrx_throw(idxNo >= 0);
 	if (fieldType.Is<KeyValueType::Composite>()) {
-		assertrx_throw(fields.size() == compositeFieldsTypes.size());
+		assertrx_throw(fields.Size() == compositeFieldsTypes.size());
 	} else {
-		assertrx_throw(fields.size() == 1);
+		assertrx_throw(fields.Size() == 1);
 		assertrx_throw(compositeFieldsTypes.empty());
 	}
 }
 
 void QueryField::SetIndexData(int idxNo, std::string_view idxName, FieldsSet&& fields, KeyValueType fieldType, KeyValueType selectType,
-							  QueryField::CompositeTypesVecT&& compositeFieldsTypes) & {
+							  IsArray isArrayIndex, QueryField::CompositeTypesVecT&& compositeFieldsTypes) & {
 	checkIndexData(idxNo, fields, fieldType, compositeFieldsTypes);
 	// Explicit equality check to avoid extra allocation on Centos7, when index name is already set
 	if (fieldName_ != idxName) {
@@ -140,20 +151,17 @@ void QueryField::SetIndexData(int idxNo, std::string_view idxName, FieldsSet&& f
 	fieldsSet_ = std::move(fields);
 	fieldType_ = fieldType;
 	selectType_ = selectType;
+	isArrayIndex_ = isArrayIndex;
 	compositeFieldsTypes_ = std::move(compositeFieldsTypes);
 }
 
 bool QueryField::HaveEmptyField() const {
-	size_t tagsNo = 0;
-	for (auto f : Fields()) {
-		if (f == IndexValueType::SetByJsonPath) {
-			if (Fields().getTagsPath(tagsNo).empty()) {
-				return true;
-			}
-			++tagsNo;
+	for (const auto& path : Fields().Paths()) {
+		if (path.empty()) {
+			return true;
 		}
 	}
-	return Fields().empty();
+	return Fields().Empty();
 }
 
 bool QueryEntry::operator==(const QueryEntry& other) const {
@@ -229,6 +237,16 @@ void VerifyQueryEntryValues(CondType cond, const VariantArray& values) {
 }
 template void VerifyQueryEntryValues<VerifyQueryEntryFlags::null>(CondType, const VariantArray&);
 template void VerifyQueryEntryValues<VerifyQueryEntryFlags::ignoreEmptyValues>(CondType, const VariantArray&);
+
+void ThrowIfRangeRightFieldIsNotArray(const QueryField& field, const IndexOpts* indexOpts, ErrorCode code) {
+	if (!indexOpts || indexOpts->IsArray()) {
+		return;
+	}
+	throw Error(code, "Condition RANGE requires an array field on the right side, but indexed field '{}' is not an array",
+				field.FieldName());
+}
+
+void QueryEntry::HoldStrings() { holdStrings(values_); }
 
 bool QueryEntry::adjust(AdjustMode mode) noexcept {
 	bool adjusted = false;
@@ -405,10 +423,24 @@ std::string QueryFunctionEntry::DumpBrief() const {
 	return std::string{ser.Slice()};
 }
 
+void QueryArithmeticEntry::HoldStrings() {
+	holdStrings(leftValues_);
+	holdStrings(values_);
+}
+
 void QueryArithmeticEntry::checkCondition(CondType cond) const {
 	rejectUnsupportedArithmeticCondition(cond);
-	if (cond == CondRange) {
-		VerifyQueryEntryValues(cond, values_);
+	if (cond != CondRange) {
+		return;
+	}
+	switch (rightKind_) {
+		case RightKind::Values:
+			VerifyQueryEntryValues(cond, values_);
+			break;
+		case RightKind::Arithmetic:
+			throw Error(errParams, "Condition RANGE does not accept an expression on the right side: it requires two values or a field");
+		case RightKind::Field:
+			break;
 	}
 }
 
@@ -480,9 +512,6 @@ void QueryFunctionEntry::verifyValues(CondType condition, const VariantArray& va
 void SubQueryFunctionEntry::verify() const {
 	rejectUnsupportedSubqueryCondition(condition_, SubqueryConditionKind::Bare);
 	if (subqueryType_ == SubQueryType::Right) {
-		if (std::holds_alternative<functions::FlatArrayLen>(FunctionVariant())) {
-			functions::FlatArrayLen::VerifyCondition(condition_);
-		}
 		return;
 	}
 	switch (condition_) {
@@ -828,8 +857,8 @@ void QueryEntries::serialize(const_iterator it, const_iterator to, WrSerializer&
 }
 
 bool QueryEntries::CheckIfSatisfyCondition(const VariantArray& lValues, CondType condition, const VariantArray& rValues,
-										   const CollateOpts& collate) {
-	return QueryConditionsEvaluator::CheckIfSatisfyCondition(lValues, condition, rValues, collate);
+										   const CollateOpts& collate, IsIndexed isIndexed) {
+	return QueryConditionsEvaluator::CheckIfSatisfyCondition(lValues, condition, rValues, collate, isIndexed);
 }
 
 template <JoinConditionInsertionDirection insertionDirection>
@@ -842,6 +871,12 @@ size_t QueryEntries::InsertConditionsFromOnConditions(size_t position, const h_v
 			continue;
 		}
 		const QueryJoinEntry& jEntry = joinEntries[i];
+		const QueryField& fieldFrom =
+			insertionDirection == JoinConditionInsertionDirection::FromMain ? jEntry.LeftFieldData() : jEntry.RightFieldData();
+		// WHERE and ON may match different elements of an array. Non-indexed fields may contain arrays too
+		if (!fieldFrom.IsFieldIndexed() || fieldFrom.IsArrayIndex()) {
+			continue;
+		}
 		CondType condition = jEntry.Condition();
 		switch (jEntry.Operation()) {
 			case OpAnd:
@@ -1256,12 +1291,28 @@ void SubQueryEntry::verify() const {
 	}
 }
 
-bool SubQueryEntry::ApplySubqueryValues(const VariantArray& subqueryValues) const {
+bool SubQueryEntry::RemoveNullValues() {
+	const auto nulls = std::remove_if(values_.begin(), values_.end(), [](const Variant& v) noexcept { return v.IsNullValue(); });
+	const bool found = nulls != values_.end();
+	values_.erase(nulls, values_.end());
+	return found;
+}
+
+bool SubQueryEntry::ApplySubqueryValues(const VariantArray& subqueryValues, const CollateOpts& collate, IsIndexed isIndexed) const {
+	if (collate.mode == CollateUTF8) {
+		values_.EnsureUTF8();
+	}
 	if (subqueryType_ == SubQueryType::Left) {
-		return QueryEntries::CheckIfSatisfyCondition(subqueryValues, condition_, values_);
+		if (condition_ == CondDWithin) {
+			return std::ranges::any_of(subqueryValues, [&](const Variant& value) {
+				const auto point = value.As<Point>();
+				return QueryEntries::CheckIfSatisfyCondition(VariantArray::Create(point.X(), point.Y()), condition_, values_, collate);
+			});
+		}
+		return QueryEntries::CheckIfSatisfyCondition(subqueryValues, condition_, values_, collate, isIndexed);
 	}
 	VerifyQueryEntryValues(condition_, subqueryValues);
-	return !subqueryValues.empty() && QueryEntries::CheckIfSatisfyCondition(values_, condition_, subqueryValues);
+	return !subqueryValues.empty() && QueryEntries::CheckIfSatisfyCondition(values_, condition_, subqueryValues, collate, isIndexed);
 }
 
 std::string SubQueryEntry::Dump(const std::vector<Query>& subQueries) const {
@@ -1302,7 +1353,7 @@ std::string SubQueryFieldEntry::Dump(const std::vector<Query>& subQueries) const
 
 void SubQueryFieldEntry::verify() const {
 	rejectUnsupportedSubqueryCondition(condition_, SubqueryConditionKind::Field);
-	if (subqueryType_ == SubQueryType::Left && condition_ != CondAllSet) [[unlikely]] {
+	if (subqueryType_ == SubQueryType::Left && condition_ != CondAllSet && condition_ != CondRange) [[unlikely]] {
 		throwUnsupportedLeftSubqueryCondition(condition_, "field");
 	}
 	if (field_ == kLsnIndexName) [[unlikely]] {

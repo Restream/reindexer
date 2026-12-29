@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -146,6 +147,21 @@ struct JsonValue {
 	bool negative{false};
 };
 
+// The type of the bounds of As<T>(): the number is compared with them before it narrows to T.
+template <typename T>
+using JsonBound = std::conditional_t<std::is_floating_point_v<T>, double, std::conditional_t<std::is_signed_v<T>, int64_t, uint64_t>>;
+
+template <typename T>
+inline constexpr JsonBound<T> kDefaultJsonMin = std::numeric_limits<T>::lowest();
+template <typename T>
+inline constexpr JsonBound<T> kDefaultJsonMax = std::numeric_limits<T>::max();
+
+// Check float representability separately from the bounds supplied by the caller.
+template <>
+inline constexpr double kDefaultJsonMin<float> = -std::numeric_limits<double>::infinity();
+template <>
+inline constexpr double kDefaultJsonMax<float> = std::numeric_limits<double>::infinity();
+
 struct JsonNode {
 	JsonValue value;
 	JsonNode* next;
@@ -153,37 +169,20 @@ struct JsonNode {
 
 	template <typename T, typename std::enable_if<(std::is_integral<T>::value || std::is_floating_point<T>::value) &&
 												  !std::is_same<T, bool>::value>::type* = nullptr>
-	T As(T defval = T(), T minv = std::numeric_limits<T>::lowest(), T maxv = std::numeric_limits<T>::max()) const {
-		if (isEmpty()) {
-			return defval;
-		}
-		if (value.getTag() != JsonTag::DOUBLE && value.getTag() != JsonTag::NUMBER) {
-			throw Exception(std::string("Can't convert json field '") + std::string(key) + "' to number");
-		}
-		T v;
-		if constexpr (std::is_integral<T>::value) {
-			v = value.toNumber();
-		} else {
-			v = value.toDouble();
-		}
-
-		if (v < minv || v > maxv) {
-			throw Exception(std::string("Value of '") + std::string(key) + "' - " + std::to_string(v) + " is out of bounds: [" +
-							std::to_string(minv) + "," + std::to_string(maxv) + "]");
-		}
-		return v;
+	T As(T defval = T(), JsonBound<T> minv = kDefaultJsonMin<T>, JsonBound<T> maxv = kDefaultJsonMax<T>) const {
+		return As<T>(reindexer::CheckUnsigned_False, defval, minv, maxv);
 	}
 	template <typename T, typename std::enable_if<(std::is_integral<T>::value || std::is_floating_point<T>::value) &&
 												  !std::is_same<T, bool>::value>::type* = nullptr>
-	T As(reindexer::CheckUnsigned checkUnsigned, T defval = T(), T minv = std::numeric_limits<T>::lowest(),
-		 T maxv = std::numeric_limits<T>::max()) const {
+	T As(reindexer::CheckUnsigned checkUnsigned, T defval = T(), JsonBound<T> minv = kDefaultJsonMin<T>,
+		 JsonBound<T> maxv = kDefaultJsonMax<T>) const {
 		if (isEmpty()) {
 			return defval;
 		}
 		if (value.getTag() != JsonTag::DOUBLE && value.getTag() != JsonTag::NUMBER) {
 			throw Exception(std::string("Can't convert json field '") + std::string(key) + "' to number");
 		}
-		T v;
+		JsonBound<T> v;
 		if constexpr (std::is_integral<T>::value) {
 			if (std::is_unsigned_v<T> && checkUnsigned && value.isNegative()) {
 				if (value.getTag() == JsonTag::NUMBER) {
@@ -194,7 +193,12 @@ struct JsonNode {
 									" is out of bounds: [" + std::to_string(minv) + "," + std::to_string(maxv) + "]");
 				}
 			}
-			v = value.toNumber();
+			if constexpr (std::is_unsigned_v<T>) {
+				// A negative number keeps its bits in T, because WrSerializer writes an unsigned value as a signed one.
+				v = value.isNegative() ? T(value.toNumber()) : JsonBound<T>(value.toNumber());
+			} else {
+				v = value.toNumber();
+			}
 		} else {
 			v = value.toDouble();
 		}
@@ -203,7 +207,17 @@ struct JsonNode {
 			throw Exception(std::string("Value of '") + std::string(key) + "' - " + std::to_string(v) + " is out of bounds: [" +
 							std::to_string(minv) + "," + std::to_string(maxv) + "]");
 		}
-		return v;
+		if constexpr (std::is_same_v<T, float>) {
+			// Binary32 rounds to infinity at the midpoint between FLT_MAX and 2^128.
+			constexpr double overflowLimit = 0x1.ffffffp127;
+			if (!(v > -overflowLimit && v < overflowLimit)) {
+				throw Exception(std::string("Value of '") + std::string(key) + "' - " + std::to_string(v) + " is out of range for float");
+			}
+			// Decimal spellings slightly beyond FLT_MAX can still round to it.
+			constexpr double maxFloat = std::numeric_limits<float>::max();
+			v = std::clamp(v, -maxFloat, maxFloat);
+		}
+		return T(v);
 	}
 	template <typename T,
 			  typename std::enable_if<std::is_same<std::string, T>::value || std::is_same<std::string_view, T>::value>::type* = nullptr>

@@ -1,8 +1,8 @@
 #pragma once
 
-#include <cassert>
 #include <exception>
 #include "coroutine.h"
+#include "tools/assertrx.h"
 #include "waiters_queue.h"
 
 namespace reindexer::coroutine {
@@ -10,11 +10,17 @@ namespace reindexer::coroutine {
 /// @class Mutex for coroutines
 class [[nodiscard]] mutex {
 public:
+	mutex() = default;
+	mutex(const mutex&) = delete;
+	mutex(mutex&&) = delete;
+	mutex& operator=(const mutex&) = delete;
+	mutex& operator=(mutex&&) = delete;
+
 	void lock() {
 		const auto id = current();
 		waiters_queue::hook waiter(id);
-		assert(id);
-		assert(id != owner_);
+		assertrx(id);
+		assertrx(id != owner_);
 		while (owner_) {
 			if (!waiter.linked()) {
 				waiters_.push_back(waiter);
@@ -29,7 +35,7 @@ public:
 		owner_ = id;
 	}
 	void unlock() {
-		assert(owner_);
+		assertrx(owner_ && owner_ == current());
 		owner_ = 0;
 		if (!waiters_.empty()) {
 			waiters_queue::hook& waiter = waiters_.front_hook();

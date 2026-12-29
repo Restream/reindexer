@@ -2,7 +2,6 @@
 #include <unistd.h>
 #include <csignal>
 #include <cstring>
-#include <iostream>
 #include <thread>
 #include "tools/errors.h"
 

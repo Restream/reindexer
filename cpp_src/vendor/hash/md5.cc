@@ -8,6 +8,7 @@
 #include "tools/unaligned.h"
 
 #ifdef __APPLE__
+// NOLINTNEXTLINE(misc-include-cleaner)
 #include <machine/endian.h>
 #else  //__APPLE__
 #ifndef _WIN32

@@ -322,6 +322,7 @@ typedef enum REINDEX_CPP_NODISCARD ConnectOpt {
 	kConnectOptCheckClusterID = 1 << 3,
 	kConnectOptWarnVersion = 1 << 4,
 	kConnectOptDisableReplication = 1 << 5,
+	kConnectOptAllowEmbedderErrors = 1 << 6,
 } ConnectOpt;
 
 typedef enum REINDEX_CPP_NODISCARD StorageTypeOpt {
@@ -344,6 +345,7 @@ typedef struct REINDEX_CPP_NODISCARD ConnectOpts {
 	int ExpectedClusterID() const noexcept { return expectedClusterID; }
 	bool HasExpectedClusterID() const noexcept { return options & kConnectOptCheckClusterID; }
 	bool IsReplicationDisabled() const noexcept { return options & kConnectOptDisableReplication; }
+	bool IsAllowEmbedderErrors() const noexcept { return options & kConnectOptAllowEmbedderErrors; }
 
 	ConnectOpts& OpenNamespaces(bool value = true) noexcept {
 		options = value ? options | kConnectOptOpenNamespaces : options & ~(kConnectOptOpenNamespaces);
@@ -368,6 +370,11 @@ typedef struct REINDEX_CPP_NODISCARD ConnectOpts {
 
 	ConnectOpts& DisableReplication(bool value = true) noexcept {
 		options = value ? options | kConnectOptDisableReplication : options & ~(kConnectOptDisableReplication);
+		return *this;
+	}
+
+	ConnectOpts& AllowEmbedderErrors(bool value = true) noexcept {
+		options = value ? options | kConnectOptAllowEmbedderErrors : options & ~(kConnectOptAllowEmbedderErrors);
 		return *this;
 	}
 #endif

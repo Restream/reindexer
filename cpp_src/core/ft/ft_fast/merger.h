@@ -4,7 +4,9 @@
 #include <limits>
 #include <new>
 #include <type_traits>
+#include "core/id_type.h"
 #include "estl/id_offset_hash.h"
+// NOLINTNEXTLINE(misc-include-cleaner)
 #include "estl/lazy_deque.h"
 #include "phrasemerger.h"
 #include "querymergedata.h"
@@ -145,24 +147,49 @@ private:
 	}
 
 	template <typename Bm25Type, typename DocsStatsGetter>
-	void init(QueryMergeData<IdCont>& queryMergeData, uint32_t maxMergedSize, const DocsStatsGetter& docsStatsGetter) {
+	bool init(QueryMergeData<IdCont>& queryMergeData, uint32_t maxMergedSize, const DocsStatsGetter& docsStatsGetter) {
 		maxMergedDocs_ = std::min<uint32_t>(maxMergedSize, std::numeric_limits<MergeOffsetT>::max());
 		maxMergedDocs_ = std::min(maxMergedSize, cfg_->mergeLimit);
 
+		// Only subtract postings from the storage estimate. Part numbering, ranking and the two-phase merge limit stay intact.
+		size_t candidates = queryMergeData.totalORVids;
+		for (auto& qp : queryMergeData.queryParts) {
+			if (qp.IsTerm()) {
+				const auto& term = qp.Term();
+				if (!term.NumSubterms() && term.Op() == OpAnd && qp.SynonymsIds().empty()) {
+					return false;
+				}
+				continue;
+			}
+			auto& phrase = qp.Phrase();
+			if (phrase.HasMissingTerm()) {
+				if (phrase.Op() == OpAnd) {
+					return false;
+				}
+				for (size_t i = 0; i < phrase.NumTerms(); ++i) {
+					candidates -= phrase.Term(i).MaxVDocs();
+				}
+				if (!candidates) {
+					return false;
+				}
+			}
+		}
+		const auto reserveSize = std::min<size_t>(candidates, maxMergedDocs_);
+
 		if (!queryMergeData.Trivial()) {
 			useIdoffsets_ = true;
-			idoffsets_.Init(maxMergedDocs_, totalNumDocs_);
+			idoffsets_.Init(reserveSize, totalNumDocs_);
 		}
 
 		if (!queryMergeData.Simple()) {
-			mergedDocs_.reserve(maxMergedDocs_);
+			mergedDocs_.reserve(reserveSize);
 			assertrx_dbg(reinterpret_cast<uintptr_t>(mergedDocs_.data()) % kDocumentAlignment == 0);
 
 			if constexpr (kWithAreas) {
-				mergeData_.vectorAreas.reserve(maxMergedDocs_);
+				mergeData_.vectorAreas.reserve(reserveSize);
 			}
 		} else {
-			mergeData_.reserve(maxMergedDocs_);
+			mergeData_.reserve(reserveSize);
 		}
 
 		// init phraseMerger for each phrase and merge phrase results
@@ -170,9 +197,12 @@ private:
 			if (qp.IsPhrase()) {
 				auto& phraseMerger =
 					phraseMergers_.emplace_back(totalNumDocs_, cfg_, docsExcluded_, fieldSize_, maxAreasInDoc_, inTransaction_, ctx_);
-				phraseMerger.template Merge<Bm25Type>(qp.Phrase(), docsStatsGetter);
+				if (!qp.Phrase().HasMissingTerm()) {
+					phraseMerger.template Merge<Bm25Type>(qp.Phrase(), docsStatsGetter);
+				}
 			}
 		}
+		return true;
 	}
 
 	template <typename Bm25Type, typename DocsStatsGetter>

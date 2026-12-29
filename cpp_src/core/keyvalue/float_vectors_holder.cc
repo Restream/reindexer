@@ -3,7 +3,8 @@
 #include "core/index/float_vector/float_vector_index.h"
 #include "core/keyvalue/float_vectors_keeper.h"
 #include "core/namespace/namespaceimpl.h"
-#include "core/nsselecter/joins/items_processor.h"
+// NOLINTNEXTLINE(misc-include-cleaner)
+#include "core/nsselecter/joins/preselect.h"
 #include "core/queryresults/localqueryresults.h"
 
 namespace reindexer {

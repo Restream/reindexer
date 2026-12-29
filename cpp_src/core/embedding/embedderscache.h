@@ -1,11 +1,9 @@
 #pragma once
 
 #include <span>
-#include <vector>
 #include "core/dbconfig.h"
 #include "core/embedding/embeddingconfig.h"
 #include "core/embedding/protocol/iembed_protocol.h"
-#include "core/keyvalue/float_vector.h"
 #include "core/namespace/namespacestat.h"
 #include "core/storage/storagetype.h"
 #include "estl/fast_hash_map.h"

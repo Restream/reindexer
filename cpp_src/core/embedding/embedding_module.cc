@@ -13,12 +13,12 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
-#include <limits>
 #include <mutex>
 #include <string>
 #include <tuple>
 #include "estl/h_vector.h"
 #include "tools/catch_and_return.h"
+#include "tools/hardware_concurrency.h"
 #include "tools/logger.h"
 
 namespace reindexer::embedding {
@@ -82,7 +82,7 @@ static_assert(sizeof(kLibNameEnvVarW) / sizeof(wchar_t) == sizeof(Module::kLibNa
 			  "the wide spelling of the variable must name the same variable");
 #endif
 
-// TODO: the module is built for Linux only so far, so the two branches below are exercised by the test stub and not by a real module.
+// The module has no Windows package, so only the test stub has the Windows name.
 #if defined(__linux__)
 constexpr char kPlatformLibName[] = "libreindexer-embedding.so";
 #elif defined(__APPLE__)
@@ -100,13 +100,6 @@ constexpr size_t kErrorBufferSize = 512;
 
 // Typical batch size of one embedding call. Larger batches allocate; smaller ones stay on the stack.
 constexpr size_t kTypicalBatch = 16;
-
-// Largest value the int32 fields of the ABI can carry, so a uint32 from the configuration cannot arrive negative on the other side.
-constexpr uint32_t kMaxAbiThreads = uint32_t(std::numeric_limits<int32_t>::max());
-
-// The range the metadata format allows for both numbers. The module reports them, so they are checked here against the same bounds.
-constexpr uint32_t kMaxModelDimension = 65535;
-constexpr uint32_t kMaxModelInputTokens = 65535;
 
 using GetApiBaseFnT = const rx_embed_api_base*(RX_EMBED_CALL*)(void);
 
@@ -226,6 +219,11 @@ public:
 			return loadStatus_;
 		}
 		return {};
+	}
+
+	[[nodiscard]] Error Probe() noexcept {
+		std::ignore = ensureLoaded();
+		return Status();
 	}
 
 	[[nodiscard]] std::string_view VersionString() const noexcept {
@@ -429,23 +427,15 @@ Error ModuleImpl::LoadModel(std::string_view modelDir, const EmbeddingRuntimeCon
 			// The ABI takes a NUL terminated path, so a zero inside this one would silently become a different path.
 			return Error(errParams, "Embedders: the model directory must not contain a zero character");
 		}
-		// Checked here rather than at the ABI, so that the message names a field of the Reindexer configuration.
-		if (config.maxConcurrency < 1 || config.maxConcurrency > kMaxAbiThreads) {
-			return Error(errParams, "Embedders: 'max_concurrency' is {}, the allowed range is 1..{}", config.maxConcurrency,
-						 kMaxAbiThreads);
-		}
-		if (config.intraOpNumThreads > kMaxAbiThreads) {
-			return Error(errParams, "Embedders: 'intra_op_num_threads' is {}, the allowed range is 0..{}", config.intraOpNumThreads,
-						 kMaxAbiThreads);
-		}
-		// 0 means a default chosen here, not the zero of the ABI, which is the processor count without the cap Reindexer applies.
-		const uint32_t threads = config.intraOpNumThreads != 0 ? config.intraOpNumThreads : EmbeddingRuntimeConfig::DefaultThreadCount();
+		// Zero selects GetMaxBackgroundThreads() for either setting. In the ABI, zero means automatic threads and no concurrency limit.
+		const uint32_t threads = config.intraOpNumThreads != 0 ? config.intraOpNumThreads : GetMaxBackgroundThreads();
 		if (const Error err = ensureStarted(threads); !err.ok()) {
 			return err;
 		}
 
+		const uint32_t concurrency = config.maxConcurrency != 0 ? config.maxConcurrency : GetMaxBackgroundThreads();
 		const rx_embed_load_options opts = {.struct_size = uint32_t(RX_EMBED_LOAD_OPTIONS_MIN_SIZE),
-											.max_concurrency = int32_t(config.maxConcurrency)};
+											.max_concurrency = int32_t(concurrency)};
 		// The ABI takes a NUL terminated path and a string_view is not one.
 		const std::string dir(modelDir);
 		char err[kErrorBufferSize] = {};
@@ -478,13 +468,13 @@ Error ModuleImpl::GetModelInfo(const rx_embed_model* model, Module::ModelInfo& o
 			return Error(errorCodeFor(status), "Embedders: reading the model information failed with status {}", int(status));
 		}
 		// Both numbers come from the module; a zero dimension would otherwise surface later as an error about the output buffer.
-		if (info.dimension < 1 || info.dimension > kMaxModelDimension) {
+		if (info.dimension < 1 || info.dimension > Module::kMaxDimension) {
 			return Error(errLogic, "Embedders: the module reports a dimension of {}, the allowed range is 1..{}", info.dimension,
-						 kMaxModelDimension);
+						 Module::kMaxDimension);
 		}
-		if (info.max_input_tokens < 1 || info.max_input_tokens > kMaxModelInputTokens) {
+		if (info.max_input_tokens < 1 || info.max_input_tokens > Module::kMaxInputTokens) {
 			return Error(errLogic, "Embedders: the module reports a token limit of {}, the allowed range is 1..{}", info.max_input_tokens,
-						 kMaxModelInputTokens);
+						 Module::kMaxInputTokens);
 		}
 		out = Module::ModelInfo{
 			.dimension = info.dimension, .memoryUsageBytes = info.memory_usage_bytes, .maxInputTokens = info.max_input_tokens};
@@ -596,6 +586,8 @@ Module::ModelHandle& Module::ModelHandle::operator=(ModelHandle&& other) noexcep
 }
 
 Error Module::Status() noexcept { return ModuleImpl::Instance().Status(); }
+
+Error Module::Probe() noexcept { return ModuleImpl::Instance().Probe(); }
 
 std::string_view Module::VersionString() noexcept { return ModuleImpl::Instance().VersionString(); }
 

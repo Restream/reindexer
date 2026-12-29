@@ -1,7 +1,9 @@
 #include "cjsontools.h"
 #include <iomanip>
 #include "cjsonbuilder.h"
+#include "core/item_tree/item_tree.h"
 #include "core/type_consts_helpers.h"
+// NOLINTNEXTLINE(misc-include-cleaner)
 #include "sparse_validator.h"
 #include "tools/use_pmr.h"
 
@@ -209,7 +211,8 @@ Variant cjsonValueToVariant(TagType tagType, Serializer& rdser, KeyValueType dst
 }
 
 template <typename CJsonBuilderT, typename PayloadIfaceT>
-static void CJsonBuilderRef(CJsonBuilderT& builder, const PayloadIfaceT& pl, const TagName& tagName, int field) {
+static void CJsonBuilderRef(CJsonBuilderT& builder, const PayloadIfaceT& pl, const TagName& tagName, int field,
+							const ScalarIndexesSetT& objectScalarIndexes) {
 	const PayloadFieldType& fieldType = pl.Type().Field(field);
 
 	if (fieldType.IsFloatVector()) {
@@ -224,7 +227,7 @@ static void CJsonBuilderRef(CJsonBuilderT& builder, const PayloadIfaceT& pl, con
 			const auto dim = ConstFloatVectorView(value).Dimension().Value();
 			builder.ArrayRef(tagName, field, int(dim));
 		}
-	} else if (fieldType.IsArray()) {
+	} else if (fieldType.IsArray() && !objectScalarIndexes.test(field)) {
 		builder.ArrayRef(tagName, field, pl.GetFieldLen(field));
 	} else {
 		builder.Ref(tagName, pl.Get(field, 0).Type(), field);
@@ -260,15 +263,15 @@ struct [[nodiscard]] PathElementNodeTree {
 #endif
 	}
 
-	template <typename BuilderT, typename PayloadIfaceT>
-	void Travers(BuilderT& builder, const PayloadIfaceT& pl, TagName tagName = TagName::Empty()) const noexcept {
-		if (children_.empty()) {
-			CJsonBuilderRef(builder, pl, tagName, indexNo_);
-			return;
-		}
-		auto child = tagName.IsEmpty() ? std::move(builder) : builder.Object(tagName);
+	template <typename Node, typename AddObject, typename AddField>
+	void VisitChildren(Node& parent, const AddObject& addObject, const AddField& addField) const {
 		for (const auto& [tag, node] : children_) {
-			node.Travers(child, pl, tag);
+			if (node.children_.empty()) {
+				addField(parent, tag, node.indexNo_);
+			} else {
+				decltype(auto) child = addObject(parent, tag);
+				node.VisitChildren(child, addObject, addField);
+			}
 		}
 	}
 
@@ -276,17 +279,17 @@ private:
 	int indexNo_ = -1;	// it only makes sense for leaf nodes
 	MapT children_;
 };
-}  // namespace
 
-template <typename T>
-void buildPayloadTuple(const PayloadIface<T>& pl, const TagsMatcher* tagsMatcher, WrSerializer& wrser,
-					   ScalarIndexesSetT& objectScalarIndexes) {
+template <typename T, typename Visit>
+void visitPayloadPaths(const PayloadIface<T>& pl, const TagsMatcher& tagsMatcher, ScalarIndexesSetT& objectScalarIndexes,
+					   const Visit& visit) {
+	const auto& type = pl.Type();
 #ifdef USE_PMR
 	int bufSize = 0;
-	for (int field = 1, numFields = pl.NumFields(); field < numFields; ++field) {
-		const PayloadFieldType& fieldType = pl.Type().Field(field);
+	for (int field = 1, numFields = type.NumFields(); field < numFields; ++field) {
+		const PayloadFieldType& fieldType = type.Field(field);
 		assertf_dbg(!fieldType.JsonPaths().empty() && !fieldType.JsonPaths()[0].empty(), "Wrong JsonPaths for field={}, ns={}", field,
-					pl.Type().Name());
+					type.Name());
 		bufSize += std::count(fieldType.JsonPaths()[0].begin(), fieldType.JsonPaths()[0].end(), '.') + 1;
 	}
 
@@ -298,17 +301,54 @@ void buildPayloadTuple(const PayloadIface<T>& pl, const TagsMatcher* tagsMatcher
 	PathElementNodeTree root;
 #endif
 
-	for (int field = 1, numFields = pl.NumFields(); field < numFields; ++field) {
-		const PayloadFieldType& fieldType = pl.Type().Field(field);
+	for (int field = 1, numFields = type.NumFields(); field < numFields; ++field) {
+		const PayloadFieldType& fieldType = type.Field(field);
 		assertf_dbg(!fieldType.JsonPaths().empty() && !fieldType.JsonPaths()[0].empty(), "Wrong JsonPaths for field={}, ns={}", field,
-					pl.Type().Name());
-		const TagsPath tagsPath = tagsMatcher->path2tag(fieldType.JsonPaths()[0]);
-		objectScalarIndexes.set(field);
+					type.Name());
+		const TagsPath tagsPath = tagsMatcher.path2tag(fieldType.JsonPaths()[0]);
+		// An array index can hold a scalar or a one-element array. Preserve the shape recorded by the editor.
+		const bool scalar =
+			!fieldType.IsArray() || (objectScalarIndexes.test(field) && fieldType.ArrayDims() == 0 && pl.GetFieldLen(field) == 1);
+		objectScalarIndexes.set(field, scalar);
 		root.Add(std::span{tagsPath.begin(), tagsPath.end()}, field);
 	}
 
-	CJsonBuilder builder(wrser, ObjType::TypeObject);
-	root.Travers(builder, pl);
+	visit(root);
+}
+}  // namespace
+
+template <typename T>
+void buildPayloadTuple(const PayloadIface<T>& pl, const TagsMatcher* tagsMatcher, WrSerializer& wrser,
+					   ScalarIndexesSetT& objectScalarIndexes) {
+	visitPayloadPaths(pl, *tagsMatcher, objectScalarIndexes, [&](const PathElementNodeTree& paths) {
+		CJsonBuilder builder(wrser, ObjType::TypeObject);
+		paths.VisitChildren(
+			builder, [](CJsonBuilder& parent, TagName tag) { return parent.Object(tag); },
+			[&](CJsonBuilder& parent, TagName tag, int field) { CJsonBuilderRef(parent, pl, tag, field, objectScalarIndexes); });
+	});
+}
+
+void buildPayloadTree(const ConstPayload& pl, const TagsMatcher& tagsMatcher, TreeNode& root, ScalarIndexesSetT& objectScalarIndexes) {
+	visitPayloadPaths(pl, tagsMatcher, objectScalarIndexes, [&](const PathElementNodeTree& paths) {
+		paths.VisitChildren(
+			root, [](TreeNode& parent, TagName tag) -> TreeNode& { return parent.AddObject(tag); },
+			[&](TreeNode& parent, TagName tag, int field) {
+				const auto& type = pl.Type().Field(field);
+				if (objectScalarIndexes.test(field)) {
+					std::ignore = parent.AddValue(tag, pl.Get(field, 0), field);
+					return;
+				}
+				const int count = pl.GetFieldLen(field);
+				auto& array = parent.AddArray(tag, count);
+				if (!type.IsFloatVector()) {
+					array.SetHomogeneousArray(true);
+					array.SetIndex(field);
+				}
+				for (int i = 0; i < count; ++i) {
+					std::ignore = array.AddValue(TagName::Empty(), pl.Get(field, i), field);
+				}
+			});
+	});
 }
 
 template void buildPayloadTuple<const PayloadValue>(const PayloadIface<const PayloadValue>&, const TagsMatcher*, WrSerializer&,

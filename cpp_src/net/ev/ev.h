@@ -1,10 +1,13 @@
 #pragma once
 
 #include <atomic>
-#include <csignal>
 #include <memory>
 #include <thread>
 #include <vector>
+
+#ifndef _WIN32
+#include <signal.h>
+#endif
 
 #include "coroutine/waitgroup.h"
 #include "estl/h_vector.h"

@@ -7,10 +7,12 @@
 #include "core/keyvalue/geometry.h"
 #include "core/keyvalue/relaxed_allset.h"
 #include "core/keyvalue/relaxed_variant_hash.h"
+#include "core/nsselecter/comparator/helpers.h"
 #include "core/payload/payloadiface.h"
 #include "core/payload/payloadtype.h"
 #include "estl/multihash_set.h"
 #include "tools/string_regexp_functions.h"
+#include "tools/stringstools.h"
 
 namespace reindexer {
 
@@ -20,6 +22,7 @@ template <CondType Cond>
 class [[nodiscard]] ComparatorNotIndexedImplBase {
 protected:
 	ComparatorNotIndexedImplBase(const VariantArray&);
+	size_t ApproximateHeapSize() const noexcept { return value_.HeldHeapSize(); }
 
 	std::string ConditionStr() const;
 	RX_ALWAYS_INLINE bool Compare(const Variant& v) const {
@@ -51,6 +54,7 @@ template <>
 class [[nodiscard]] ComparatorNotIndexedImplBase<CondRange> {
 protected:
 	ComparatorNotIndexedImplBase(const VariantArray&);
+	size_t ApproximateHeapSize() const noexcept { return value1_.HeldHeapSize() + value2_.HeldHeapSize(); }
 
 	std::string ConditionStr() const;
 	RX_ALWAYS_INLINE bool Compare(const Variant& v) const {
@@ -67,6 +71,13 @@ template <>
 class [[nodiscard]] ComparatorNotIndexedImplBase<CondSet> {
 protected:
 	ComparatorNotIndexedImplBase(const VariantArray& values);
+	size_t ApproximateHeapSize() const noexcept {
+		size_t size = values_.approximate_heap_size();
+		for (auto it = values_.cbegin(); it != values_.cend(); ++it) {
+			size += it->HeldHeapSize();
+		}
+		return size;
+	}
 
 	std::string ConditionStr() const;
 	RX_ALWAYS_INLINE bool Compare(const Variant& v) const { return !IsNaN(v) && values_.find(v) != values_.cend(); }
@@ -81,6 +92,7 @@ template <>
 class [[nodiscard]] ComparatorNotIndexedImplBase<CondLike> {
 protected:
 	ComparatorNotIndexedImplBase(const VariantArray&);
+	size_t ApproximateHeapSize() const noexcept { return value_.heap_size(); }
 
 	std::string ConditionStr() const;
 	RX_ALWAYS_INLINE bool Compare(const Variant& v) const {
@@ -118,6 +130,7 @@ public:
 	reindexer::IsDistinct IsDistinct() const noexcept { return IsDistinct_False; }
 	void ExcludeDistinctValues(const PayloadValue&, IdType /*rowId*/) const noexcept {}
 	using Base::ConditionStr;
+	using Base::ApproximateHeapSize;
 
 private:
 	PayloadType payloadType_;
@@ -237,6 +250,7 @@ template <>
 class [[nodiscard]] ComparatorNotIndexedImpl<CondAllSet, false> {
 public:
 	ComparatorNotIndexedImpl(const VariantArray& values, const PayloadType& payloadType, const TagsPath& fieldPath);
+	size_t ApproximateHeapSize() const noexcept { return values_.Values().HeldHeapSize(); }
 
 	std::string ConditionStr() const;
 	RX_ALWAYS_INLINE bool Compare(const PayloadValue& item, IdType /*rowId*/) {
@@ -271,6 +285,9 @@ public:
 
 	const std::string& Name() const& noexcept { return fieldName_; }
 	auto Name() const&& = delete;
+	size_t ApproximateHeapSize() const {
+		return approximateStringHeapSize(fieldName_) + std::visit(comparators::approximateHeapSizeOrZero, impl_);
+	}
 	std::string ConditionStr() const;
 	std::string Dump() const { return Name() + ' ' + ConditionStr(); }
 	int GetMatchedCount(bool invert) const noexcept {

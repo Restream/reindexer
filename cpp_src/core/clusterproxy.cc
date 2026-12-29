@@ -5,6 +5,7 @@
 #include "cluster/sharding/shardingcontrolrequest.h"
 #include "core/cjson/jsonbuilder.h"
 #include "core/definitions/namespacedef.h"
+#include "core/embedding/put_session.h"
 #include "core/system_ns_names.h"
 #include "estl/shared_mutex.h"
 #include "tools/catch_and_return.h"
@@ -518,6 +519,16 @@ Error ClusterProxy::DumpIndex(std::ostream& os, std::string_view nsName, std::st
 	return impl_.DumpIndex(os, nsName, index, ctx);
 }
 
+// TODO: the calls go to the local database. Proxy them to the leader only together with the replication of models, otherwise a model
+// exists only on the leader.
+embedding::PutSession ClusterProxy::BeginPutEmbedder(std::string_view name, uint64_t contentLength, const RdxContext& ctx) noexcept {
+	return impl_.BeginPutEmbedder(name, contentLength, ctx);
+}
+
+Error ClusterProxy::DeleteEmbedder(std::string_view name, const RdxContext& ctx) noexcept { return impl_.DeleteEmbedder(name, ctx); }
+
+Error ClusterProxy::GetEmbedders(std::vector<embedding::ModelStatus>& models) noexcept { return impl_.GetEmbedders(models); }
+
 void ClusterProxy::ShutdownCluster() {
 	impl_.ShutdownCluster();
 	clusterConns_.Shutdown();
@@ -833,7 +844,7 @@ Error ClusterProxy::itemFollowerAction(const RdxContext& ctx, LeaderRefT clientT
 
 		client::Item clientItem = clientToLeader->NewItem(nsName);
 		if (clientItem.Status().ok()) {
-			auto jsonData = item.impl_->GetCJSON(WithTagsMatcher_True);
+			auto jsonData = item.GetCJSON(true);
 			err = clientItem.FromCJSON(jsonData);
 			if (!err.ok()) {
 				return err;
@@ -895,7 +906,7 @@ Error ClusterProxy::resultItemFollowerAction(const RdxContext& ctx, LeaderRefT c
 		if (!clientItem.Status().ok()) {
 			return clientItem.Status();
 		}
-		auto jsonData = item.impl_->GetCJSON(WithTagsMatcher_True);
+		auto jsonData = item.GetCJSON(true);
 		err = clientItem.FromCJSON(jsonData);
 		if (!err.ok()) {
 			return err;

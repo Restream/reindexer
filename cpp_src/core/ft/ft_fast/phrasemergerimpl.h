@@ -1,9 +1,13 @@
 #include <type_traits>
 #include <utility>
 #include "core/ft/bm25.h"
+#include "core/ft/ftdsl.h"
+#include "core/ft/idrelset.h"
 #include "core/id_type.h"
-#include "core/rdxcontext.h"
-#include "merger.h"
+#include "estl/h_vector.h"
+#include "phrasemerger.h"
+#include "tools/assertrx.h"
+#include "tools/float_comparison.h"
 #include "tools/logger.h"
 
 namespace reindexer {

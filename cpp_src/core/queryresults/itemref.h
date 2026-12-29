@@ -390,6 +390,9 @@ public:
 		return std::visit([](const auto& v) noexcept { return v.size(); }, variant_);
 	}
 
+	size_t HeapSize() const {
+		return std::visit([](const auto& v) noexcept { return v.heap_size(); }, variant_);
+	}
 	size_t Capacity() const {
 		return std::visit([](const auto& v) noexcept { return v.capacity(); }, variant_);
 	}

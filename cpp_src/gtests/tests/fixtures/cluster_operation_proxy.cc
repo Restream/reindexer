@@ -46,6 +46,12 @@ void ClusterOperationProxyApi::ItemTracker::AddUnknown(std::string&& json, ItemI
 }
 
 void ClusterOperationProxyApi::ItemTracker::Validate(client::QueryResults& qr) {
+	// Only transaction metadata has no document to match on the next node.
+	for (auto* items : {&commitedItems_, &unknownItems_}) {
+		for (auto& [json, info] : *items) {
+			info.isChecked = info.itemCounter == -1;
+		}
+	}
 	bool validateOk = true;
 	WrSerializer ser;
 	for (auto& it : qr) {

@@ -68,6 +68,17 @@ By default, every document is indexed in its full-text fields. The optional `ind
 
 The condition uses the same syntax as the `WHERE` clause of a `SELECT` query (without the `WHERE` keyword). It can reference scalar and hash index fields, combine predicates with `AND` / `OR` / `NOT` and parentheses, and use the usual comparison operators (`=`, `<>`, `>`, `<`, `>=`, `<=`, `IN`, `RANGE`, and so on).
 
+Either side of a comparison can contain an arithmetic expression with numeric fields, constants, `+`, `-`, `*`, `/`, unary minus, parentheses, and `flat_array_len()`. The argument to `flat_array_len()` must resolve to a single non-composite field. Both sides use the arithmetic rules of `WHERE` and are evaluated against the same document.
+
+```sql
+id = flat_array_len(arr)
+flat_array_len(arr) > 1.5
+score + 1 >= threshold * 2
+type = 'series' AND (flat_array_len(arr) + offset > limit)
+```
+
+Changes to any referenced field, including a function argument or a field on the right-hand side, reapply the condition even if the full-text fields do not change. An error while evaluating an expression, such as division by zero, fails the write instead of treating the condition as false.
+
 `indexing_condition` affects **indexing only**. It does not change how full-text search queries are executed: `Match()` still searches all documents that are present in the index.
 
 For regular, non-composite full-text indexes, text storage and deduplicated virtual documents (VDocs) are independent of the condition. Excluded documents retain their text, but do not participate in search. Changing only the condition does not rewrite their stored text fields.
@@ -157,7 +168,7 @@ err = db.UpdateIndex("items", reindexer.IndexDef{
 - An index with `indexing_condition` cannot be a component of a composite index, including composite full-text indexes. Adding a condition to an existing component index is also rejected.
 - Fields in the condition must not be full-text, geospatial, or float vector indexes.
 - String comparisons such as `=`, `IN`, and `RANGE` use the `collate_mode` of the index referenced on the left-hand side, or `none` for a non-indexed field. For example, if `type` has `collate_mode = "ascii"`, the condition `type = 'series'` also matches `'SERIES'`.
-- The following are **not supported** in `indexing_condition`: `JOIN`, subqueries, query functions, `DISTINCT`, and KNN conditions.
+- `indexing_condition` does not support `JOIN`, subqueries, `DISTINCT`, KNN conditions, or `now()`.
 - Namespace `strict_mode` does not restrict `indexing_condition`. Conditions may reference non-indexed JSON fields, including fields that first appear in documents inserted after the index is created.
 - An index referenced by `indexing_condition` cannot be dropped until the condition is removed or the full-text index is dropped.
 - `AddIndex` and `UpdateIndex` validate existing conditions against the resulting schema. Changes that introduce a reference to a full-text, geospatial, or float vector index are rejected before modifying stored documents or replacing existing indexes.
@@ -555,8 +566,8 @@ Several parameters of full text search engine can be configured from application
 |   |   KeepDiacritics      | []string | List of symbol types for which diacritics should be kept. Supported values: `acc` / `accent`, `ara` / `arabic`, `heb` / `hebrew`, `cyr` / `cyrillic`                                                                                                                                                                            |     empty     |
 |   |     Synonyms          | []struct | A list of synonyms to be used in full text search                                                                                                                                                                                                                                                                                 |               |
 |   |     TermsBoost        | []struct | A list of terms boosts to be used in full text search. The relevance of each term will be increased proportionally to the specified boost factor. For each term, all possible word forms generated using all the stemmers listed in `Stemmers` are boosted                                                                         |               |
-|   |     MaxAreasInDoc     |    int   | Max number of highlighted areas for each field in each document (for snippet() and highlight()). '-1' means unlimited                                                                                                                                                                                                             |       5       |
-|   | MaxTotalAreasToCache  |    int   | Max total number of highlighted areas in ft result, when result still remains cacheable. '-1' means unlimited                                                                                                                                                                                                                     |      -1       |
+|   |     MaxAreasInDoc     |    int   | Maximum number of areas per field per document for snippet() and highlight(). -1 means unlimited.                                                                                                                                                                                                                                 |       5       |
+|   | MaxTotalAreasToCache  |    int   | Maximum total number of areas in a cacheable full-text result, including debug_rank() areas. Larger results are returned in full.                                                                                                                                                                                                 |   Unlimited   |
 |   |     Optimization      |  string  | Optimize the index by `memory` or by `cpu`. `memory` uses compressed document id vectors and less RAM; `cpu` uses uncompressed vectors and may provide faster selection                                                                                                                                                           |   "memory"    |
 |   | DeletedDocsOptimizationThreshold | float | Threshold for background cleanup of stale full-text postings. A new cleanup sweep starts only when the number of deleted documents accumulated since the last completed sweep becomes greater than this fraction of current live documents. Namespace `#config` key `ft_cleanup_timeout_ms` (default `50`, `0` disables) controls how soon after the last update cleanup may start; |      0.2      |
 |   |     FtBaseRanking     |  struct  | Base relevancy of term variants before BM25 and field boosts. See [Base ranking config](#base-ranking-config) and [How term variants are scored](./cpp_src/core/ft/ft_fast/fulltext_ranking.md#how-term-variants-are-scored)                                                                                                                              |               |

@@ -1,3 +1,4 @@
+// NOLINTNEXTLINE(misc-include-cleaner)
 #include <cstdio>
 #include <sstream>
 

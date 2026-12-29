@@ -1,5 +1,6 @@
 #include "payloadtype.h"
 #include <sstream>
+// NOLINTNEXTLINE(misc-include-cleaner)
 #include "core/embedding/embedder.h"
 #include "core/keyvalue/key_string.h"
 #include "payloadtypeimpl.h"

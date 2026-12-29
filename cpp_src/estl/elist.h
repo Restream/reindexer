@@ -34,13 +34,13 @@ public:
 		++size_;
 	}
 	template <typename... Args>
-	reference emplace_back(Args&&... args) noexcept(std::is_nothrow_constructible_v<T, Args...>) {
+	reference emplace_back(Args&&... args) {
 		auto& val = list_.emplace_back(std::forward<Args>(args)...);
 		++size_;
 		return val;
 	}
 	template <typename... Args>
-	reference emplace_front(Args&&... args) noexcept(std::is_nothrow_constructible_v<T, Args...>) {
+	reference emplace_front(Args&&... args) {
 		auto& val = list_.emplace_front(std::forward<Args>(args)...);
 		++size_;
 		return val;

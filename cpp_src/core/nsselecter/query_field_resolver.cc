@@ -1,39 +1,48 @@
 #include "query_field_resolver.h"
 
-#include "core/query/queryentry.h"
 #include "core/type_consts_helpers.h"
 
 namespace reindexer {
 
 void QueryFieldResolver::BindIndex(QueryField& qField, int idxNo) const {
 	const auto idx = metadata_.GetIndexMetadata(idxNo);
-	const auto composites = metadata_.GetCompositeIndexesRange();
-	QueryField::CompositeTypesVecT compositeFieldsTypes;
-	if (idxNo >= composites.begin) {
-#ifndef NDEBUG
-		const bool ftIdx = IsFullText(idx.Type());
-#endif
-		const auto& fields = idx.Fields();
-		compositeFieldsTypes.reserve(fields.size());
-		for (const auto f : fields) {
-			if (f != IndexValueType::SetByJsonPath) [[likely]] {
-				assertrx_throw(f <= composites.begin);
-				compositeFieldsTypes.emplace_back(metadata_.GetIndexMetadata(f).SelectKeyType());
-			} else {
-				// not indexed fields allowed only in ft composite indexes
-				assertrx_throw(ftIdx);
-				compositeFieldsTypes.emplace_back(KeyValueType::String{});
-			}
+	auto types = idxNo >= metadata_.GetCompositeIndexesRange().begin ? GetCompositeFieldTypes(idx) : QueryField::CompositeTypesVecT{};
+	qField.SetIndexData(idxNo, idx.Name(), FieldsSet(idx.Fields()), idx.KeyType(), idx.SelectKeyType(),
+						IsArray(metadata_.IsArrayIndex(idxNo)), std::move(types));
+}
+
+QueryField::CompositeTypesVecT QueryFieldResolver::GetCompositeFieldTypes(const NamespaceMetadataView::IndexMetadata& idx) const {
+	const auto& fields = idx.Fields();
+	QueryField::CompositeTypesVecT types;
+	types.reserve(fields.Size());
+	for (const auto field : fields) {
+		if (const auto* fieldIdx = field.TryIndex()) [[likely]] {
+			assertrx_throw(*fieldIdx <= metadata_.GetCompositeIndexesRange().begin);
+			types.emplace_back(metadata_.GetIndexMetadata(*fieldIdx).SelectKeyType());
+		} else {
+			// Only full-text composite indexes can contain non-indexed JSON paths.
+			assertrx_throw(IsFullText(idx.Type()));
+			types.emplace_back(KeyValueType::String{});
 		}
 	}
-	qField.SetIndexData(idxNo, idx.Name(), FieldsSet(idx.Fields()), idx.KeyType(), idx.SelectKeyType(), std::move(compositeFieldsTypes));
+	return types;
 }
 
 void QueryFieldResolver::Resolve(QueryField& qField) const {
 	if (const auto idxNo = metadata_.TryGetIndexPosByNameOrJsonPath(qField.FieldName())) {
 		BindIndex(qField, *idxNo);
 	} else {
-		qField.SetField({metadata_.GetTagsPath(qField.FieldName())});
+		FieldsSet fields;
+		fields.PushBack(metadata_.GetTagsPath(qField.FieldName()));
+		qField.SetField(std::move(fields));
+	}
+}
+
+void QueryFieldResolver::VerifyFloatVectorCondition(int idxNo, CondType cond) const {
+	if (metadata_.IsFloatVectorIndex(idxNo) && cond != CondKnn && cond != CondAny && cond != CondEmpty) {
+		const auto index = metadata_.GetIndexMetadata(idxNo);
+		throw Error{errParams, "Valid conditions for float vector index are KNN, Empty, Any; attempt to use '{}' on field '{}'",
+					CondTypeToStrShort(cond), index.Name()};
 	}
 }
 

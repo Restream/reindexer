@@ -2,6 +2,7 @@ Checks: 'clang-diagnostic-*,
          clang-analyzer-*,
          performance-*,
          bugprone-*,
+         misc-include-cleaner,
          modernize-use-emplace,
          rx-*,
          -bugprone-branch-clone,
@@ -30,11 +31,16 @@ Checks: 'clang-diagnostic-*,
 # bugprone-std-namespace-modification - we have a lot of std::hash/operator>>. Consider fixing
 # bugprone-throwing-static-initialization - seems irrelevant
 # bugprone-signed-bitwise - intentional signed operations and integer promotions produce excessive noise
+# misc-include-cleaner.IgnoreHeaders — semicolon-separated regexes; a missing trailing '$' is appended
 # Keep h_vector out of modernize-use-emplace due to its emplace methods' limited exception safety.
 WarningsAsErrors: '*'
 HeaderFilterRegex: '.*/cpp_src/([^v]|v[^e]|ve[^n]|ven[^d]|vend[^o]|vendo[^r]).*$'
 FormatStyle:     none
 CheckOptions:
+    - { key: misc-include-cleaner.DeduplicateFindings, value: true }
+    - { key: misc-include-cleaner.UnusedIncludes, value: true }
+    - { key: misc-include-cleaner.MissingIncludes, value: false }
+    - { key: misc-include-cleaner.IgnoreHeaders, value: 'yaml-cpp/yaml\.h;formatters/[^/]*_fmt\.h;iomanip;utf8cpp/utf8\.h;oscompat\.h;openssl\.h;msgpack/msgpack\.h;ssize_t\.h' }
     - { key: bugprone-implicit-widening-of-multiplication-result.IgnoreConstantIntExpr, value: 1 }
     - { key: performance-unnecessary-value-param.AllowedTypes, value: 'span;IdType;ReplicationStatsCollector;KeyValueType;reverse_iterator' }
     - { key: performance-move-const-arg.CheckTriviallyCopyableMove, value: 0 }

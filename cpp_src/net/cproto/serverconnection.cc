@@ -112,12 +112,8 @@ ServerConnection::BaseConnT::ReadResT ServerConnection::onRead() {
 			BaseConnT::closeConn_ = true;
 			return BaseConnT::ReadResT::Default;
 		}
-		// Enable compression, only if clients sand compressed data to us
-#ifdef WIN32
-		enableSnappy_ = false;	// Disable compression on Windows #1823
-#else
+		// Enable compression only if clients send compressed data to us.
 		enableSnappy_ = (hdr.version >= kCprotoMinSnappyVersion) && hdr.compressed;
-#endif
 
 		// Rebalance connection, when first message was received
 		if (balancingType_ == BalancingType::NotSet) [[unlikely]] {

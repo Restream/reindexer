@@ -29,9 +29,11 @@ static constexpr size_t kNProbe = 4;
 static constexpr size_t kWordsInFtIndex = 300;
 static constexpr size_t kDimention = 8;
 static constexpr size_t kNsSize = 1'500;
+static constexpr size_t kEfConstruction = 64;
 #else  // REINDEX_WITH_TSAN
 static constexpr size_t kK = 1'000;
 static constexpr size_t kNProbe = 16;
+static constexpr size_t kEfConstruction = 200;
 static constexpr size_t kWordsInFtIndex = 1'000;
 #if defined(RX_WITH_STDLIB_DEBUG) || defined(REINDEX_WITH_ASAN)
 static constexpr size_t kDimention = 32;
@@ -144,7 +146,7 @@ KnnBench<indexType, metric>::KnnBench(Reindexer* db, std::string_view name, With
 							  .SetDimension(kDimention)
 							  .SetMetric(metric)
 							  .SetM(16)
-							  .SetEfConstruction(200)
+							  .SetEfConstruction(kEfConstruction)
 							  .SetMultithreading(MultithreadingMode::MultithreadTransactions)
 							  .SetStartSize(kNsSize);
 

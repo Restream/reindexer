@@ -1,6 +1,7 @@
 #pragma once
 
 #include <gtest/gtest.h>
+#include <string_view>
 #include "reindexertestapi.h"
 
 namespace reindexer_tests {
@@ -34,6 +35,7 @@ public:
 	std::string RuRandString() { return rt.RuRandString(); }
 	std::vector<int> RandIntVector(size_t size, int start, int range) { return rt.RandIntVector(size, start, range); }
 	std::vector<std::string> RandStrVector(size_t size) { return rt.RandStrVector(size); }
+	void TurnOnJoinCache(std::string_view nsName, std::string_view mode = "on");
 	void AwaitIndexOptimization(std::string_view nsName) { rt.AwaitIndexOptimization(nsName); }
 
 public:

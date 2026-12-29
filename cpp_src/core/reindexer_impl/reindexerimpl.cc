@@ -7,21 +7,23 @@
 #include <tuple>
 #include "cluster/clustercontrolrequest.h"
 #include "cluster/clusterizator.h"
+#include "cluster/replication/rolesyncstatus.h"
 #include "core/activity/activity_container.h"
 #include "core/cjson/jsonbuilder.h"
 #include "core/cjson/protobufschemabuilder.h"
 #include "core/defnsconfigs.h"
 #include "core/embedding/embedder.h"
 #include "core/embedding/embedderscache.h"
+#include "core/embedding/model_registry.h"
 #include "core/ft/functions/ft_function.h"
 #include "core/function/precomputed_values.h"
 #include "core/iclientsstats.h"
 #include "core/id_type.h"
 #include "core/index/index.h"
-#include "core/nsselecter/querypreprocessor.h"
 #include "core/query/functions_optimizations.h"
 #include "core/query/sql/sql_suggestions.h"
 #include "core/query/sql/sqlsuggester.h"
+#include "core/storage/storagefactory.h"
 #include "debug/crashqueryreporter.h"
 #include "rx_selector.h"
 #include "server/outputparameters.h"
@@ -86,10 +88,11 @@ ReindexerImpl::ReindexerImpl(ReindexerConfig cfg, ActivityContainer& activities,
 	  config_(std::move(cfg)),
 	  proxyCallbacks_(std::move(proxyCallbacks)),
 	  observers_(config_.dbName, *clusterManager_, config_.maxReplUpdatesSize),
-	  embeddersCache_{std::make_shared<EmbeddersCache>()} {
+	  embeddersCache_{std::make_shared<EmbeddersCache>()},
+	  modelRegistry_{std::make_shared<embedding::ModelRegistry>(config_.embedding)} {
 	std::ignore = GetBackgroundThreadPool(config_.backgroundThreads);
 	configProvider_.setHandler(ProfilingConf, std::bind(&ReindexerImpl::onProfilingConfigLoad, this));
-	configProvider_.setHandler(EmbeddersConf, std::bind(&ReindexerImpl::onEmbeddersConfigLoad, this));
+	configProvider_.SetEmbeddersHandler([this](const auto& config) { std::ignore = embeddersCache_->UpdateConfig(config); });
 	replCfgHandlerID_ =
 		configProvider_.setHandler([this](const ReplicationConfigData& cfg) noexcept { observers_.SetEventsServerID(cfg.serverID); });
 	shardingConfig_.setHandled([this](const ShardinConfigPtr& cfg) noexcept {
@@ -140,6 +143,8 @@ ReindexerImpl::~ReindexerImpl() {
 	backgroundThread_.Stop();
 	annCachingThread_.Stop();
 	storageFlushingThread_.Stop();
+	// Upload sessions may keep the registry alive after the database, so the registry is closed here.
+	modelRegistry_->Shutdown();
 
 	const RdxContext dummyCtx;
 	for (auto& ns : namespaces_) {
@@ -247,6 +252,10 @@ Error ReindexerImpl::enableStorage(const std::string& storagePath) {
 	if (!err.ok()) {
 		return Error(err.code(), "Failed to activate storage for embedders cache: '%s'", err.what());
 	}
+	// Connect() checks ModelRegistry::LoadErrors() unless ConnectOpts::AllowEmbedderErrors() is set.
+	if (err = modelRegistry_->EnableStorage(storagePath_, storageType_); !err.ok()) {
+		logFmt(LogError, "{}", err.what());
+	}
 
 	Error res;
 	if (isHaveConfig) {
@@ -303,6 +312,11 @@ Error ReindexerImpl::Connect(const std::string& dsn, ConnectOpts opts) {
 		auto err = enableStorage(path);
 		if (!err.ok()) {
 			return err;
+		}
+		if (!opts.IsAllowEmbedderErrors()) {
+			if (err = modelRegistry_->LoadErrors(); !err.ok()) {
+				return err;
+			}
 		}
 		if (fs::ReadDir(path, foundNs) < 0) {
 			return Error(errParams, "Can't read database dir {}", path);
@@ -432,6 +446,49 @@ Error ReindexerImpl::Connect(const std::string& dsn, ConnectOpts opts) {
 	return err;
 }
 
+embedding::PutSession ReindexerImpl::BeginPutEmbedder(std::string_view name, uint64_t contentLength, const RdxContext& ctx) noexcept {
+	auto session = modelRegistry_->BeginPut(name, contentLength, ctx);
+	if (session.IsActive()) {
+		warnNodeLocalEmbedder("upload", name);
+	}
+	return session;
+}
+
+Error ReindexerImpl::DeleteEmbedder(std::string_view name, const RdxContext& ctx) noexcept {
+	auto err = modelRegistry_->Delete(name, ctx);
+	if (err.ok()) {
+		warnNodeLocalEmbedder("deletion", name);
+	}
+	return err;
+}
+
+void ReindexerImpl::warnNodeLocalEmbedder(std::string_view operation, std::string_view name) const noexcept {
+	try {
+		std::string configured;
+		const auto add = [&configured](std::string_view what) { configured.append(configured.empty() ? "" : ", ").append(what); };
+		if (shardingConfig_) {
+			add("sharding");
+		}
+		if (clusterConfig_) {
+			add("a RAFT cluster");
+		}
+		if (configProvider_.GetAsyncReplicationConfig().role != cluster::AsyncReplConfigData::Role::None) {
+			add("asynchronous replication");
+		}
+		if (!configured.empty()) {
+			logFmt(LogWarning,
+				   "Embedders: the {} of '{}' changes this node only. Embedders are not replicated, and this database has {} configured",
+				   operation, name, configured);
+		}
+		// NOLINTBEGIN(bugprone-empty-catch)
+	} catch (...) {
+		// The warning only informs, so a failure to write it does not fail the operation.
+	}
+	// NOLINTEND(bugprone-empty-catch)
+}
+
+Error ReindexerImpl::GetEmbedders(std::vector<embedding::ModelStatus>& models) noexcept { return modelRegistry_->List(models); }
+
 Error ReindexerImpl::AddNamespace(const NamespaceDef& nsDef, std::optional<NsReplicationOpts> replOpts, const RdxContext& rdxCtx) noexcept {
 	try {
 		const bool allowSpecialChars = false;
@@ -444,7 +501,7 @@ Error ReindexerImpl::AddNamespace(const NamespaceDef& nsDef, std::optional<NsRep
 }
 
 Error ReindexerImpl::OpenNamespace(std::string_view name, const StorageOpts& storageOpts, const NsReplicationOpts& replOpts,
-								   const RdxContext& ctx) {
+								   const RdxContext& ctx) noexcept {
 	return openNamespace(name, IsDBInitCall_False, storageOpts, {replOpts}, ctx);
 }
 
@@ -507,14 +564,13 @@ Error ReindexerImpl::closeNamespace(std::string_view nsName, const RdxContext& c
 		if (isSystemNamespaceNameStrict(nsName)) {
 			return Error(errLogic, "Can't delete system ns '{}'", nsName);
 		}
-		// Temporary save namespace. This will call destructor without lock
-		ns = nsIt->second;
-
 		const bool isTemporary = isTmpNamespaceName(nsName);
 		if (!isTemporary) {
-			checkDBClusterRole(nsName, ctx);
+			checkDBClusterRole(nsName, ctx, dropStorage);
 		}
 
+		// Keep the namespace alive until the map lock is released.
+		ns = nsIt->second;
 		if (dropStorage) {
 			ns->DeleteStorage(ctx);
 		} else {
@@ -553,34 +609,68 @@ Error ReindexerImpl::closeNamespace(std::string_view nsName, const RdxContext& c
 }
 
 Error ReindexerImpl::openNamespace(std::string_view name, IsDBInitCall isDBInitCall, const StorageOpts& storageOpts,
-								   std::optional<NsReplicationOpts> replOpts, const RdxContext& rdxCtx) {
+								   std::optional<NsReplicationOpts> replOpts, const RdxContext& rdxCtx) noexcept {
+	try {
+		// Opening an existing RAFT namespace can bypass CreationLock, which waits for the whole DB to sync.
+		// With an emitter, only this namespace needs to be ready before we enqueue EmptyUpdate.
+		for (;;) {
+			auto result = tryOpenNamespace(name, isDBInitCall, storageOpts, replOpts, rdxCtx);
+			if (!result.err.ok() || result.waitForSync.empty()) {
+				return std::move(result.err);
+			}
+			// Wait without holding either lock and repeat the lookup in case the namespace was dropped or replaced.
+			clusterManager_->AwaitInitialSync(result.waitForSync, rdxCtx);
+		}
+	} catch (std::exception& err) {
+		return Error{std::move(err)};
+	}
+}
+
+ReindexerImpl::OpenNamespaceResult ReindexerImpl::tryOpenNamespace(std::string_view name, IsDBInitCall isDBInitCall,
+																   const StorageOpts& storageOpts,
+																   const std::optional<NsReplicationOpts>& replOpts,
+																   const RdxContext& rdxCtx) noexcept {
 	NsCreationLockerT::Locks nsCreationLock;  // In case of error this lock should be destroyed after Namespace pointer
 	bool storageDirExisted = true;			  // Storage is not removed on error, until its absence is checked
-	auto awaitReplication = [this, &rdxCtx, &nsCreationLock](const Namespace::Ptr& ns, auto&& lock) -> Error {
+	auto awaitReplication = [this, &rdxCtx, &nsCreationLock](const auto& nsIt, auto lock) -> OpenNamespaceResult {
+		if (!rdxCtx.HasEmitterServer()) [[likely]] {
+			return {};
+		}
+		if (rdxCtx.GetOriginLSN().isEmpty() && !isSystemNamespaceNameFastReplication(nsIt->first) &&
+			clusterManager_->IsClusterNamespace(nsIt->first)) {
+			NamespaceName nsName(nsIt->first);
+			if (!clusterManager_->IsInitialSyncDone(nsName)) {
+				return {.waitForSync = std::move(nsName)};
+			}
+			nsCreationLock.UnlockIfOwns();
+			const auto replWard = rdxCtx.BeforeSimpleState(Activity::WaitReplication);
+			return {.err = observers_.SendUpdate(
+						{updates::URType::EmptyUpdate, std::move(nsName), rdxCtx.EmitterServerId()}, [&lock] { lock.unlock(); }, rdxCtx)};
+		}
+		// NOLINTNEXTLINE (performance-unnecessary-copy-initialization) Copy is required for safe access without nss map lock
+		const Namespace::Ptr ownedNs = nsIt->second;
 		lock.unlock();
 		nsCreationLock.UnlockIfOwns();
-		if (rdxCtx.HasEmitterServer()) {
-			const auto replWard = rdxCtx.BeforeSimpleState(Activity::WaitReplication);
-			return observers_.SendUpdate(UpdateRecord{updates::URType::EmptyUpdate, ns->GetName(rdxCtx), rdxCtx.EmitterServerId()},
-										 std::function<void()>(), rdxCtx);
-		}
-		return {};
+		const auto replWard = rdxCtx.BeforeSimpleState(Activity::WaitReplication);
+		return {.err = observers_.SendUpdate(UpdateRecord{updates::URType::EmptyUpdate, ownedNs->GetName(rdxCtx), rdxCtx.EmitterServerId()},
+											 std::function<void()>(), rdxCtx)};
 	};
 
 	try {
 		{
 			auto rlck = nsLock_.RLock(rdxCtx);
 			if (auto nsIt = namespaces_.find(name); nsIt != namespaces_.end() && nsIt->second) {
-				return awaitReplication(nsIt->second, std::move(rlck));
+				return awaitReplication(nsIt, std::move(rlck));
 			}
 		}
 		if (!isDBInitCall && !validateUserNsName(name)) {
-			return Error(errParams, "Namespace name '{}' contains invalid character. Only alphas, digits,'_','-', are allowed", name);
+			return {.err =
+						Error(errParams, "Namespace name '{}' contains invalid character. Only alphas, digits,'_','-', are allowed", name)};
 		}
 		NamespaceDef nsDef(name, storageOpts);
 		assertrx(clusterManager_);
 		auto ns = std::make_shared<Namespace>(nsDef.name, replOpts.has_value() ? replOpts->tmStateToken : std::optional<int32_t>(),
-											  *clusterManager_, observers_, embeddersCache_);
+											  *clusterManager_, bgDeleter_, observers_, embeddersCache_);
 
 		rdxCtx.WithNoWaitSync(ns->IsSystem(rdxCtx) || !clusterManager_->NamespaceIsInClusterConfig(nsDef.name));
 
@@ -593,7 +683,7 @@ Error ReindexerImpl::openNamespace(std::string_view name, IsDBInitCall isDBInitC
 			{
 				auto rlck = nsLock_.RLock(rdxCtx);
 				if (auto nsIt = namespaces_.find(name); nsIt != namespaces_.end() && nsIt->second) {
-					return awaitReplication(nsIt->second, std::move(rlck));
+					return awaitReplication(nsIt, std::move(rlck));
 				}
 			}
 			ns->EnableStorage(storagePath_, storageOpts, storageType_, rdxCtx);
@@ -607,10 +697,10 @@ Error ReindexerImpl::openNamespace(std::string_view name, IsDBInitCall isDBInitC
 			auto wlck = nsLock_.DataWLock(rdxCtx, name);
 
 			if (auto nsIt = namespaces_.find(name); nsIt != namespaces_.end() && nsIt->second) {
-				return awaitReplication(nsIt->second, std::move(wlck));
+				return awaitReplication(nsIt, std::move(wlck));
 			}
 
-			checkDBClusterRole(name, rdxCtx);
+			checkDBClusterRole(name, rdxCtx, !*isDBInitCall);
 			const lsn_t version = setNsVersion(ns, replOpts, rdxCtx);
 			setReplicatedNsClusterStatus(*ns, rdxCtx);
 
@@ -636,7 +726,7 @@ Error ReindexerImpl::openNamespace(std::string_view name, IsDBInitCall isDBInitC
 		if (nsCreationLock.OwnsLock() && !storageDirExisted) {
 			removeCreatedStorage(name);
 		}
-		return err;
+		return {.err = Error{std::move(err)}};
 	}
 
 	return {};
@@ -744,7 +834,8 @@ Error ReindexerImpl::renameNamespace(std::string_view srcNsName, const std::stri
 		//   Using wlock here to relock it later ignoring the context's timeout. It's slower, but that does not matter in the rename context
 		auto wlck = nsLock_.DataWLock(rdxCtx, srcNsName);
 
-		checkDBClusterRole(srcNsName, rdxCtx);
+		constexpr bool requireInitialSync = false;
+		checkDBClusterRole(srcNsName, rdxCtx, requireInitialSync);
 
 		auto srcIt = namespaces_.find(srcNsName);
 		if (srcIt == namespaces_.end()) {
@@ -964,7 +1055,7 @@ static bool isFromOwnRaftLeader(const ClusterRoleStatus& dbStatus, const RdxCont
 		   (originLsn.Server() == dbStatus.leaderId);
 }
 
-void ReindexerImpl::checkDBClusterRole(std::string_view nsName, const RdxContext& ctx) const {
+void ReindexerImpl::checkDBClusterRole(std::string_view nsName, const RdxContext& ctx, bool requireInitialSync) const {
 	if (!clusterManager_->NamespaceIsInClusterConfig(nsName)) {
 		if (ctx.IsClusterTargetReplication()) {
 			const std::string_view baseName = demangleTmpNamespaceName(nsName);
@@ -979,6 +1070,10 @@ void ReindexerImpl::checkDBClusterRole(std::string_view nsName, const RdxContext
 	switch (clusterStatus_.role) {
 		case ClusterOperationStatus::Role::None:
 			if (originLsn.isEmpty()) {
+				// Leadership may have changed since CreationLock checked the initial sync.
+				if (requireInitialSync && !clusterManager_->IsInitialSyncDone()) [[unlikely]] {
+					throw Error(errUpdateReplication, "Can't modify namespace '{}': node is not a synchronized RAFT leader", nsName);
+				}
 				// Namespaces, replicated from the primary cluster, are protected from the users by NamespaceImpl::checkClusterRole.
 				// The user may create a new namespace, the primary cluster overwrites it on the names conflict
 				break;
@@ -1772,14 +1867,24 @@ Error ReindexerImpl::EnumNamespaces(std::vector<NamespaceDef>& defs, EnumNamespa
 				return Error(errLogic, "Could not read database dir");
 			}
 
-			for (auto& d : dirs) {
+			const auto isOpen = [this, &rdxCtx](std::string_view name) {
+				auto rlck = nsLock_.RLock(rdxCtx);
+				return namespaces_.find(name) != namespaces_.end();
+			};
+
+			for (const auto& d : dirs) {
 				if (d.isDir && d.name != "." && d.name != ".." && opts.MatchNameFilter(d.name) &&
 					!EmbeddersCache::IsEmbedderSystemName(d.name)) {
-					{
-						auto rlck = nsLock_.RLock(rdxCtx);
-						if (namespaces_.find(d.name) != namespaces_.end()) {
-							continue;
+					if (isOpen(d.name)) {
+						continue;
+					}
+					if (opts.IsOnlyNames()) {
+						// Open and rename can create the storage marker before publishing the namespace.
+						auto dirLock = nsLock_.StorageDirLock(d.name, rdxCtx);
+						if (!isOpen(d.name) && datastorage::StorageFactory::HasStorageMarker(fs::JoinPath(storagePath_, d.name))) {
+							defs.emplace_back(d.name, NamespaceDef::NameOnly{});
 						}
+						continue;
 					}
 					assertrx(clusterManager_);
 					auto tmpNs =
@@ -2117,14 +2222,32 @@ void ReindexerImpl::createEmbeddings(const Namespace::Ptr& ns, uint32_t batchSiz
 
 void ReindexerImpl::handleCreateEmbeddingsAction(const gason::JsonNode& action, const RdxContext& ctx) {
 	using namespace std::string_view_literals;
-	const auto& nsNode = action["namespace"sv];
+	const auto nsName = action["namespace"sv].As<std::string_view>(kWildcard);
 	const auto batchSize = action["batch_size"sv].As<uint32_t>(kDefaultEmbeddingBatchSize);
-	if (nsNode.isEmpty() || nsNode.As<std::string_view>() == kWildcard) {
-		for (auto& ns : getNamespaces(ctx)) {
-			createEmbeddings(ns.second, batchSize, ctx);
+	const bool localRequest = ctx.GetOriginLSN().isEmpty();
+	const bool skipClusterNs =
+		localRequest && nsName == kWildcard && clusterManager_->GetRaftInfo(false, ctx).role == cluster::RaftInfo::Role::Follower;
+	if (localRequest && (nsName == kWildcard || clusterManager_->NamespaceIsInClusterConfig(nsName))) {
+		if (!skipClusterNs) {
+			// Initial sync can create or replace namespaces. Resolve them and read the documents only after it completes.
+			clusterManager_->AwaitInitialSync(ctx);
 		}
-	} else if (auto ns = getNamespaceNoThrow(nsNode.As<std::string_view>(), ctx); ns) {
-		createEmbeddings(ns, batchSize, ctx);
+		ThrowOnCancel(ctx);
+	}
+	// Only the outer action reports completion. Once RAFT is ready, process batches without cancellation.
+	auto embedCtx = ctx.NoCancelAndCompletion();
+	embedCtx.WithNoWaitSync(false);
+	if (nsName == kWildcard) {
+		for (const auto& [name, ns] : getNamespaces(embedCtx)) {
+			if (skipClusterNs && !isSystemNamespaceNameFast(name) &&
+				clusterManager_->NamespaceIsInClusterConfig(demangleTmpNamespaceName(name))) {
+				logFmt(LogWarning, "Action 'create_embeddings' skipped cluster namespace '{}' on a RAFT follower", name);
+				continue;
+			}
+			createEmbeddings(ns, batchSize, embedCtx);
+		}
+	} else if (auto ns = getNamespaceNoThrow(nsName, embedCtx); ns) {
+		createEmbeddings(ns, batchSize, embedCtx);
 	}
 }
 
@@ -2365,7 +2488,7 @@ void ReindexerImpl::updateToSystemNamespace(std::string_view nsName, Item& item,
 			}
 
 			if (type == kActionConfigType) {
-				handleConfigAction(configJson[kActionConfigType], getNamespaces(ctx), ctx);
+				handleConfigAction(configJson[kActionConfigType], getNamespaces(ctx), ctx, rdxCtx);
 			}
 			completeConfigUpdate(ctx);
 		} catch (gason::Exception& e) {
@@ -2385,7 +2508,7 @@ void ReindexerImpl::updateToSystemNamespace(std::string_view nsName, Item& item,
 }
 
 void ReindexerImpl::handleConfigAction(const gason::JsonNode& action, const std::vector<std::pair<std::string, Namespace::Ptr>>& namespaces,
-									   const RdxContext& ctx) {
+									   const RdxContext& ctx, const RdxContext& requestCtx) {
 	if (!action.isEmpty()) {
 		std::string_view command = action["command"].As<std::string_view>();
 		if (command == "set_leader_node"sv) {
@@ -2455,7 +2578,7 @@ void ReindexerImpl::handleConfigAction(const gason::JsonNode& action, const std:
 		} else if (command == "rebuild_ivf_index"sv) {
 			handleRebuildIVFIndexAction(action, ctx);
 		} else if (command == "create_embeddings"sv) {
-			handleCreateEmbeddingsAction(action, ctx);
+			handleCreateEmbeddingsAction(action, requestCtx);
 		} else if (command == "clear_embedders_cache"sv) {
 			handleClearEmbeddersCacheAction(action);
 		}
@@ -2711,7 +2834,8 @@ ReindexerImpl::StatsLocker::StatsLockT ReindexerImpl::syncSystemNamespaces(std::
 			queriesperfstatsNs->Refill(items, ctx);
 		}
 	} else if (sysNsName == kActivityStatsNamespace) {
-		const auto data = activities_.List(configProvider_.GetReplicationConfig().serverID);
+		auto data = activities_.List(configProvider_.GetReplicationConfig().serverID);
+		modelRegistry_->AppendUploadActivities(data);
 		std::vector<Item> items;
 		WrSerializer ser;
 		items.reserve(data.size());
@@ -2787,11 +2911,6 @@ void ReindexerImpl::onProfilingConfigLoad() {
 	auto err = Delete(Impl(memStatsQuery), qr2, ctx);
 	err = Delete(Impl(queriesPerfStatsQuery), qr3, ctx);
 	err = Delete(Impl(perfStatsQuery), qr1, ctx);
-	(void)err;	// ignore
-}
-
-void ReindexerImpl::onEmbeddersConfigLoad() {
-	auto err = embeddersCache_->UpdateConfig(configProvider_.GetEmbeddersConfig());
 	(void)err;	// ignore
 }
 
@@ -3007,7 +3126,7 @@ Error ReindexerImpl::setClusterOperationStatus(std::string_view nsName, const Cl
 		getNamespace(nsName, ctx)->SetClusterOperationStatus(ClusterRoleStatus(status), ctx);
 	} else {
 		// Namespace ownership, relayed by the RAFT leader.
-		getNamespace(nsName, ctx)->SetIsPrimary(IsPrimary(status.isPrimary), ctx);
+		getNamespace(nsName, ctx)->SetIsPrimary(IsPrimary(status.isPrimary), ctx, status.sourceServerId);
 	}
 	return errOK;
 }
@@ -3074,8 +3193,12 @@ Error ReindexerImpl::ClusterControlRequest(const ClusterControlRequestData& requ
 				clusterManager_->ForceElections();
 				break;
 			case ClusterControlRequestData::Type::ApplyLeaderAsyncReplConfig:
-				asyncReplConfig_.ApplyClusterPart(std::get<ApplyLeaderAsyncReplConfigCommand>(request.data), RdxContext());
-				// The leader shows the source in its stats. It is published on the unlock in ApplyClusterPart, so is read afterwards
+				// Publish the source on unlock before reading it for the leader's stats.
+				{
+					const RdxContext ctx;
+					AsyncReplConfigManager::Lock lck(asyncReplConfig_, ctx);
+					asyncReplConfig_.ApplyClusterPart(std::get<ApplyLeaderAsyncReplConfigCommand>(request.data), ctx);
+				}
 				response.type = request.type;
 				response.data = ApplyLeaderAsyncReplConfigCommand{{.config = {}, .sourceId = asyncReplConfig_.GetSource()->sourceId}};
 				break;
@@ -3133,7 +3256,7 @@ Error ReindexerImpl::addNamespace(const NamespaceDef& nsDef, std::optional<NsRep
 		}
 		assertrx(clusterManager_);
 		ns = std::make_shared<Namespace>(nsDef.name, replOpts.has_value() ? replOpts->tmStateToken : std::optional<int32_t>(),
-										 *clusterManager_, observers_, embeddersCache_);
+										 *clusterManager_, bgDeleter_, observers_, embeddersCache_);
 
 		const bool isTemporary = ns->IsTemporary(rdxCtx);
 		const bool isSystem = ns->IsSystem(rdxCtx);
@@ -3163,7 +3286,7 @@ Error ReindexerImpl::addNamespace(const NamespaceDef& nsDef, std::optional<NsRep
 		{
 			auto wlck = nsLock_.DataWLock(rdxCtx, nsDef.name);
 
-			checkDBClusterRole(nsDef.name, rdxCtx);
+			checkDBClusterRole(nsDef.name, rdxCtx, !isSystem && !isTemporary);
 			setReplicatedNsClusterStatus(*ns, rdxCtx);
 
 			auto [it, inserted] = namespaces_.insert({nsDef.name, ns});

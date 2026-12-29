@@ -9,6 +9,7 @@
 #include <cstring>
 #include "leveldblogger.h"
 #include "tools/assertrx.h"
+#include "tools/catch_and_return.h"
 #include "tools/fsops.h"
 
 namespace reindexer {
@@ -191,6 +192,13 @@ std::string_view LevelDbIterator::Key() const {
 std::string_view LevelDbIterator::Value() const {
 	leveldb::Slice key = iterator_->value();
 	return std::string_view(key.data(), key.size());
+}
+
+Error LevelDbIterator::Status() const noexcept {
+	try {
+		const leveldb::Status status = iterator_->status();
+		return status.ok() ? Error() : Error(errLogic, status.ToString());
+	} CATCH_AND_RETURN
 }
 
 int LevelDbComparator::Compare(std::string_view a, std::string_view b) const {

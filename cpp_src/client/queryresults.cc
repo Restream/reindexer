@@ -1,6 +1,6 @@
 #include "client/queryresults.h"
-#include "client/namespace.h"
 #include "client/reindexerimpl.h"
+#include "core/cjson/tagsmatcher.h"
 
 namespace reindexer {
 namespace client {

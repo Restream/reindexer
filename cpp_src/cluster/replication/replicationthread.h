@@ -1,11 +1,13 @@
 #pragma once
 
 #include <span>
+#include <thread>
 #include "client/cororeindexer.h"
 #include "cluster/config.h"
 #include "cluster/logger.h"
 #include "cluster/stats/relicationstatscollector.h"
 #include "core/dbconfig.h"
+#include "coroutine/mutex.h"
 #include "coroutine/tokens_pool.h"
 #include "net/ev/ev.h"
 #include "terminationcontext.h"
@@ -44,7 +46,7 @@ struct [[nodiscard]] ReplThreadConfig {
 };
 
 struct [[nodiscard]] UpdateApplyStatus {
-	UpdateApplyStatus(Error&& _err = Error(), updates::URType _type = updates::URType::None) noexcept : err(std::move(_err)), type(_type) {}
+	UpdateApplyStatus(Error _err = Error(), updates::URType _type = updates::URType::None) noexcept : err(std::move(_err)), type(_type) {}
 	template <typename BehaviourParamT>
 	bool NeedsSingleNsResync() const noexcept;
 	template <typename BehaviourParamT>
@@ -77,12 +79,14 @@ public:
 	enum class [[nodiscard]] UnavailabilityCheck { NotStarted, SyncRetried, Confirmed };
 
 	Node(int _serverId, uint32_t _uid, const client::ReindexerConfig& config) : serverId(_serverId), uid(_uid), client(config) {}
-	void Reconnect(net::ev::dynamic_loop& loop, const ReplThreadConfig& config);
 	void Disconnect() noexcept;
-	void SetReplPermissionEpoch(uint64_t epoch) noexcept {
-		if (std::exchange(replPermissionEpoch, epoch) != epoch) {
-			unavailabilityCheck = UnavailabilityCheck::NotStarted;
+	void EndReplication();
+	bool SetReplPermissionEpoch(uint64_t epoch) noexcept {
+		if (std::exchange(replPermissionEpoch, epoch) == epoch) {
+			return false;
 		}
+		unavailabilityCheck = UnavailabilityCheck::NotStarted;
+		return true;
 	}
 
 	NamespaceData& NsData(const NamespaceName& nsName) {
@@ -103,6 +107,9 @@ public:
 	// Configured DSNs of the secondary cluster (cluster target only). 'dsn' is set to the validated leader among them
 	std::vector<DSN> clusterDsns;
 	client::CoroReindexer client;
+	// Serializes forced disconnects with reconnects across leadership epochs.
+	// The RPC client's mutex alone cannot recheck the epoch after acquiring the lock.
+	coroutine::mutex clientMtx;
 	std::unique_ptr<UpdatesChT> updateNotifier = std::make_unique<UpdatesChT>();
 	uint64_t nextUpdateId = 0;
 	bool requireResync = false;
@@ -112,7 +119,7 @@ public:
 	// Queued async replication configs with lower ids are covered by the config, pushed on the node's sync (0 = not pushed)
 	uint64_t asyncConfigPushedAtQueueId = 0;
 	std::optional<int64_t> connObserverId;
-	// Epoch of the async replication permission, which the current sync attempt has started with
+	// Leadership epoch captured at the start of the current replication attempt
 	uint64_t replPermissionEpoch = 0;
 	UnavailabilityCheck unavailabilityCheck = UnavailabilityCheck::NotStarted;
 
@@ -125,40 +132,31 @@ template <typename BehaviourParamT>
 class [[nodiscard]] ReplThread {
 public:
 	using UpdatesQueueT = updates::UpdatesQueue<updates::UpdateRecord, ReplicationStatsCollector, Logger>;
+	using NodesList = std::vector<std::pair<uint32_t, typename BehaviourParamT::NodeConfig>>;
 	using Node = repl_thread_impl::Node;
 	using NamespaceData = repl_thread_impl::NamespaceData;
 
 	ReplThread(int serverId_, ReindexerImpl& thisNode, std::shared_ptr<UpdatesQueueT>, std::shared_ptr<NamespacesSyncScheduler>,
 			   BehaviourParamT&&, ReplicationStatsCollector, const Logger&);
+	~ReplThread();
 
-	template <typename NodeConfigT>
-	void Run(ReplThreadConfig, const std::vector<std::pair<uint32_t, NodeConfigT>>& nodesList, size_t consensusCnt,
-			 size_t requiredReplicas);
-	void SetTerminate(bool val) noexcept;
-	bool Terminated() const noexcept { return terminate_; }
-	void DisconnectNodes();
-	void SetNodesRequireResync() {
-		for (auto& node : nodes) {
-			node.requireResync = true;
-			node.unavailabilityCheck = Node::UnavailabilityCheck::NotStarted;
-		}
-	}
-	void SendUpdatesAsyncNotification() { updatesAsync_.send(); }
-
-	std::deque<Node> nodes;
-	net::ev::dynamic_loop loop;
-	coroutine::wait_group wg;
-	ReindexerImpl& thisNode;
+	void Run(ReplThreadConfig config, NodesList&& nodesList, size_t totalNodesCount);
+	void SendTerminate() noexcept;
+	void AwaitTermination();
 
 private:
 	enum class [[nodiscard]] SyncMode { FullSync, OnlineSingleNs };
 
+	void run(const NodesList& nodesList);
 	constexpr static bool isClusterReplThread() noexcept;
 	void updateNodeStatus(size_t uid, NodeStats::Status st);
-	bool awaitReplPermission(Node& node);
-	bool suspendWhileForbidden(Node& node);
-	void discardSuspendedUpdates(Node& node);
-	bool isReplPermissionChanged(const Node& node) const noexcept;
+	std::optional<uint64_t> awaitReplPermission(Node& node);
+	bool discardSuspendedBlock(Node& node);
+	void discardAsyncUpdate(const Node& node, UpdatesQueueT::UpdateT& block, uint16_t offset);
+	bool discardUpdateIfCanceled(const Node& node, UpdatesQueueT::UpdateT& block, uint16_t offset);
+	bool isCanceled(const Node& node) const noexcept;
+	Error cancellationError(const Node& node, std::string_view nsName = {}) const noexcept;
+	bool reconnect(Node& node);
 	void nodeReplicationRoutine(Node& node);
 	void awaitSyncRetry(Node& node, const Error& err);
 	Error addConnectionObserver(Node& node) noexcept;
@@ -169,7 +167,6 @@ private:
 	Error nodeReplicationImpl(Node& node);
 	Expected<std::vector<NamespaceDef>> generateSyncNssList(const Node& node) const noexcept;
 	void updatesNotifier() noexcept;
-	void terminateNotifier() noexcept;
 	std::tuple<bool, UpdateApplyStatus> handleNetworkCheckRecord(Node& node, UpdatesQueueT::UpdatePtr& updPtr, uint16_t offset,
 																 bool currentlyOnline, const updates::UpdateRecord& rec) noexcept;
 
@@ -183,8 +180,8 @@ private:
 	Error syncAsyncReplicationConfig(Node& node) noexcept;
 	Error applyAsyncReplicationConfig(Node& node, const AsyncReplConfigSource& source) noexcept;
 	Error sendAsyncReplicationConfig(Node& node, const AsyncReplConfigSource& source, std::optional<int64_t>& appliedSourceId) noexcept;
-	Error setNamespaceOwnership(Node& node, std::string_view nsName, IsPrimary isPrimary) noexcept;
-	Error syncNamespaceOwnership(Node& node, std::string_view nsName, IsPrimary isPrimaryOnFollower) noexcept;
+	Error setNamespaceOwnership(Node& node, std::string_view nsName, const ClusterOperationStatus& status) noexcept;
+	Error syncNamespaceOwnership(Node& node, std::string_view nsName, const ClusterOperationStatus& followerStatus) noexcept;
 	Error connectToClusterTargetLeader(Node& node) noexcept;
 	bool isClusterTargetLeader(Node& node) noexcept;
 	void invalidateClusterTargetLeader(Node& node) noexcept;
@@ -209,6 +206,11 @@ private:
 	}
 	bool needForceSyncOnLogicError(const Error&) const noexcept;
 
+	std::thread thread_;
+	std::deque<Node> nodes_;
+	net::ev::dynamic_loop loop_;
+	coroutine::wait_group wg_;
+	ReindexerImpl& thisNode_;
 	const int serverId_ = -1;
 	uint32_t consensusCnt_ = 0;
 	uint32_t requiredReplicas_ = 0;
@@ -216,14 +218,14 @@ private:
 	std::shared_ptr<NamespacesSyncScheduler> nssSyncScheduler_;
 	net::ev::async updatesAsync_;
 	net::ev::timer updatesTimer_;
-	bool notificationInProgress_ = false;
-	bool hasPendingNotificaions_ = false;
+	// Tracks leadership changes only to avoid scheduling redundant disconnects
+	// on regular update notifications. Does not determine replication permission.
+	uint64_t lastDisconnectCheckEpoch_ = 0;
 	std::atomic<bool> terminate_ = {false};
 	const TerminationContext terminateCtx_{terminate_};
 	BehaviourParamT bhvParam_;
 	ReplThreadConfig config_;
 	std::shared_ptr<UpdatesQueueT> updates_;
-	coroutine::channel<bool> terminateCh_;
 	ReplicationStatsCollector statsCollector_;
 	const Logger& log_;
 };

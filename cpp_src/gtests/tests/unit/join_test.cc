@@ -1,6 +1,10 @@
+#include <gmock/gmock.h>
+#include <initializer_list>
+#include <map>
 #include <set>
 #include <thread>
 #include <unordered_set>
+#include <vector>
 #include "core/nsselecter/joins/item_context.h"
 #include "core/nsselecter/joins/iterators.h"
 #include "core/nsselecter/joins/preselect.h"
@@ -71,57 +75,208 @@ TEST_F(JoinSelectsCustomDataApi, JoinPreselectValuesMatchWhereForMixedTypes) {
 	EXPECT_TRUE(found);
 }
 
-TEST_F(JoinSelectsCustomDataApi, JoinCacheOwnsAllSetStrings) {
+static constexpr std::string_view kStringJoinLeft = "strings_left";
+
+static void initStringJoin(ReindexerTestApi<reindexer::Reindexer>& rt) {
+	rt.EnablePerfStats(*rt.reindexer);
+	rt.OpenNamespace(kStringJoinLeft);
+	rt.AddIndex(kStringJoinLeft, {"id", "hash", "int", IndexOpts{}.PK()});
+	rt.UpsertJSON(kStringJoinLeft, R"({"id":1})");
+	rt.UpsertJSON(kStringJoinLeft, R"({"id":2})");
+}
+
+static void checkJoinCacheStrings(ReindexerTestApi<reindexer::Reindexer>& rt, std::string_view name, std::vector<std::string> args,
+								  size_t index, char replacement, const auto& addConditions,
+								  std::initializer_list<reindexer::IndexDef> indexes = {}) {
 	using namespace reindexer;
-	static constexpr std::string_view mainNs = "allset_cache_main";
-	static constexpr std::string_view joinedNs = "allset_cache_joined";
-	// Keep the comparator in the cached iterator container instead of materializing values or an IdSet.
-	constexpr int itemCount = joins::PreSelect::MaxIterationsForValuesOptimization + 1;
-	for (const auto ns : {mainNs, joinedNs}) {
-		rt.OpenNamespace(ns);
-		rt.AddIndex(ns, IndexDef{"id", {"id"}, "hash", "int", IndexOpts{}.PK()});
+	SCOPED_TRACE(name);
+	// Give each case a cold cache and independent hit counters.
+	const auto rightNs = fmt::format("strings_{}", name);
+	rt.OpenNamespace(rightNs);
+	rt.AddIndex(rightNs, {"id", "hash", "int", IndexOpts{}.PK()});
+	for (const auto& idx : indexes) {
+		rt.AddIndex(rightNs, idx);
 	}
+	// Keep the comparators in the cached iterator tree.
+	constexpr int kRows = joins::PreSelect::MaxIterationsForValuesOptimization + 1;
 	rt.UpsertJSON(kConfigNamespace, fmt::format(R"({{"type":"namespaces","namespaces":[{{"namespace":"{}","join_cache_mode":"on",
 						"optimization_timeout_ms":1,"max_iterations_idset_preresult":{},
 						"cache":{{"joins_preselect_hit_to_cache":1}}}}]}})",
-												joinedNs, itemCount));
-	rt.UpsertJSON(mainNs, R"({"id":1})");
-	rt.UpsertJSON(mainNs, R"({"id":2})");
-	for (int id = 1; id <= itemCount; ++id) {
-		rt.UpsertJSON(joinedNs, fmt::format(R"({{"id":{},"tags":["alpha","beta"]}})", id));
+												rightNs, kRows));
+	for (int id = 1; id <= kRows; ++id) {
+		rt.UpsertJSON(rightNs, fmt::format(R"({{"id":{},"tags":["b","c"],"n":1,"label":"b","kind":{}}})", id, 1 + id % 2));
 	}
-	ASSERT_NO_FATAL_FAILURE(AwaitIndexOptimization(joinedNs));
+	ASSERT_NO_FATAL_FAILURE(rt.AwaitIndexOptimization(rightNs));
 
-	const auto check = [this](int id, const VariantArray& values) {
-		// Explain disables JOIN cache lookup, so it must stay off in this test.
-		const auto query =
-			Query(mainNs).Where("id", CondEq, id).LeftJoin(Query(joinedNs).Where("tags", CondAllSet, values), "id", CondEq, "id");
-		auto result = rt.Select(query);
-		ASSERT_EQ(result.Count(), 1);
-		auto joined = result.begin().GetJoinedContext();
-		ASSERT_EQ(joined.iterator.GetItemsCount(), 1);
+	const auto check = [&](int id, const VariantArray& values) {
+		Query right{rightNs};
+		addConditions(right, values);
+		auto result = rt.Select(Query(kStringJoinLeft).Where("id", CondEq, id).LeftJoin(std::move(right), "id", CondEq, "id"));
+		ASSERT_EQ(result.Count(), 1u);
+		EXPECT_EQ(result.begin().GetJoinedContext().iterator.GetItemsCount(), 1);
 	};
-	std::string first{"alpha"};
-	std::string second{"beta"};
-	{
-		const VariantArray borrowed{Variant{first.c_str()}, Variant{second.c_str()}};
-		ASSERT_FALSE(borrowed[0].OwnsHeap());
-		ASSERT_FALSE(borrowed[1].OwnsHeap());
-		for (int i = 0; i < 3; ++i) {
-			ASSERT_NO_FATAL_FAILURE(check(1, borrowed));
-		}
+	VariantArray borrowed, owned;
+	for (auto& arg : args) {
+		borrowed.emplace_back(arg.data());
+		owned.emplace_back(arg);
 	}
-	const auto stats = getMemStat(*rt.reindexer, joinedNs);
-	ASSERT_EQ(stats["join_cache.items_count"].As<int64_t>(), 2);
-	ASSERT_EQ(stats["join_cache.empty_count"].As<int64_t>(), 0);
-
-	// Reuse the original buffers after the queries are destroyed, without dangling pointers.
-	first[0] = 'z';
-	second[0] = 'z';
-	const VariantArray owned{Variant{std::string{"alpha"}}, Variant{std::string{"beta"}}};
-	// A different left id reuses the preselect cache but bypasses the cached per-item JOIN result.
+	ASSERT_NO_FATAL_FAILURE(check(1, borrowed));
+	// Reuse the live buffer. A different left ID can only hit the preselect cache.
+	args[index][0] = replacement;
 	ASSERT_NO_FATAL_FAILURE(check(2, owned));
-	EXPECT_EQ(getMemStat(*rt.reindexer, joinedNs)["join_cache.items_count"].As<int64_t>(), 3);
+	auto stats = rt.Select(Query(kPerfStatsNamespace).Where("name", CondEq, rightNs));
+	ASSERT_EQ(stats.Count(), 1u);
+	EXPECT_GT(stats.begin().GetItem()["join_cache.cache_hit_rate"].As<double>(), 0.0);
+}
+
+TEST_F(JoinSelectsCustomDataApi, JoinCacheOwnsConditionStrings) {
+	initStringJoin(rt);
+	const auto check = [&](std::string_view name, CondType cond, std::vector<std::string> args, char replacement, size_t index = 0) {
+		checkJoinCacheStrings(rt, name, std::move(args), index, replacement,
+							  [cond](Query& right, const reindexer::VariantArray& values) { right.Where("tags", cond, values); });
+	};
+	check("eq", CondEq, {"b"}, 'z');
+	check("lt", CondLt, {"c"}, 'a');
+	check("le", CondLe, {"b"}, 'a');
+	check("gt", CondGt, {"b"}, 'z');
+	check("ge", CondGe, {"c"}, 'z');
+	check("set", CondSet, {"x", "c"}, 'z', 1);
+	check("single_set", CondSet, {"c"}, 'z');
+	check("allset", CondAllSet, {"b", "c"}, 'z');
+	check("single_allset", CondAllSet, {"b"}, 'z');
+	check("range_lower", CondRange, {"a", "z"}, 'y');
+	check("range_upper", CondRange, {"a", "z"}, 'a', 1);
+}
+
+TEST_F(JoinSelectsCustomDataApi, JoinCacheOwnsArithmeticConditionStrings) {
+	using namespace reindexer;
+	initStringJoin(rt);
+	checkJoinCacheStrings(rt, "arithmetic_right", {"2"}, 0, '3', [](Query& right, const VariantArray& values) {
+		right.Where(expressions::ArithmeticExpression{"n+1"}, CondEq, values);
+	});
+	checkJoinCacheStrings(rt, "arithmetic_left", {"b"}, 0, 'z',
+						  [](Query& right, const VariantArray& values) { right.Where(values, CondRange, "tags"); });
+}
+
+TEST_F(JoinSelectsCustomDataApi, JoinCacheOwnsCompositeKeyStrings) {
+	using namespace reindexer;
+	initStringJoin(rt);
+	const auto addConditions = [](Query& right, const VariantArray& values) {
+		// The first condition bounds the scan so the large composite SET falls back to a comparator.
+		VariantArray kinds;
+		for (int i = 1; i <= 40; ++i) {
+			kinds.emplace_back(i);
+		}
+		right.Where("n", CondEq, 1).Where("label", CondEq, values).Where("kind", CondSet, kinds);
+	};
+	checkJoinCacheStrings(rt, "composite", {"b"}, 0, 'z', addConditions,
+						  {{"n", "hash", "int", IndexOpts{}},
+						   {"label", "hash", "string", IndexOpts{}},
+						   {"kind", "hash", "int", IndexOpts{}},
+						   {"combined", {"label", "kind"}, "hash", "composite", IndexOpts{}}});
+}
+
+TEST_F(JoinSelectsCustomDataApi, JoinCacheSkipsPreselectedVectors) {
+#if !RX_WITH_BUILTIN_ANN_INDEXES
+	GTEST_SKIP() << "Requires the vec_bf index";
+#endif
+	using namespace reindexer;
+	constexpr std::string_view kLeftNs = "vec_left";
+	rt.EnablePerfStats(*rt.reindexer);
+	rt.OpenNamespace(kLeftNs);
+	rt.AddIndex(kLeftNs, {"id", "hash", "int", IndexOpts{}.PK()});
+	rt.UpsertJSON(kLeftNs, R"({"id":1})");
+
+	for (const auto* mode : {"on", "aggressive"}) {
+		SCOPED_TRACE(mode);
+		const auto rightNs = fmt::format("vec_right_{}", mode);
+		rt.OpenNamespace(rightNs);
+		rt.AddIndex(rightNs, {"id", "hash", "int", IndexOpts{}.PK()});
+		rt.AddIndex(rightNs, {"vec", "vec_bf", "float_vector",
+							  IndexOpts{}.SetFloatVector(IndexVectorBruteforce, FloatVectorIndexOpts{}.SetDimension(2))});
+		TurnOnJoinCache(rightNs, mode);
+		rt.UpsertJSON(rightNs, R"({"id":1,"vec":[1,2]})");
+		ASSERT_NO_FATAL_FAILURE(AwaitIndexOptimization(rightNs));
+
+		for (const auto* field : {"vec", "vectors()"}) {
+			SCOPED_TRACE(field);
+			const auto query = Query(kLeftNs).InnerJoin(Query(rightNs).Select("id", field), "id", CondEq, "id");
+			for (int i = 0; i < 3; ++i) {
+				auto result = rt.Select(query);
+				auto stats = rt.Select(Query(kMemStatsNamespace).Where("name", CondEq, rightNs));
+				ASSERT_EQ(stats.Count(), 1u);
+				ASSERT_EQ(stats.begin().GetItem()["join_cache.items_count"].As<int64_t>(), 0);
+				ASSERT_EQ(result.Count(), 1u);
+				auto joined = result.begin().GetJoinedContext();
+				auto rows = joined.iterator.At(0).ToQueryResults(joined);
+				ASSERT_EQ(rows.Count(), 1u);
+				const auto item = rows.begin().GetItem();
+				const auto vec = item["vec"].As<ConstFloatVectorView>();
+				ASSERT_FALSE(vec.IsStrippedOrEmpty());
+				EXPECT_THAT(vec.Span(), testing::ElementsAre(1.f, 2.f));
+			}
+		}
+
+		// The same namespace can still cache a preselect without vectors.
+		const auto scalarJoin = Query(kLeftNs).InnerJoin(Query(rightNs).Select("id"), "id", CondEq, "id");
+		for (int i = 0; i < 3; ++i) {
+			ASSERT_EQ(rt.Select(scalarJoin).Count(), 1u);
+		}
+		auto stats = rt.Select(Query(kPerfStatsNamespace).Where("name", CondEq, rightNs));
+		ASSERT_EQ(stats.Count(), 1u);
+		EXPECT_GT(stats.begin().GetItem()["join_cache.cache_hit_rate"].As<double>(), 0.0);
+	}
+}
+
+TEST_F(JoinSelectsCustomDataApi, AggressiveJoinCacheSkipsRejectedPreselect) {
+	using namespace reindexer;
+	constexpr std::string_view kLeftNs = "cache_left";
+	constexpr int kRows = 4;
+	rt.OpenNamespace(kLeftNs);
+	rt.AddIndex(kLeftNs, IndexDef{"id", {"id"}, "hash", "int", IndexOpts{}.PK()});
+	rt.UpsertJSON(kConfigNamespace, R"({"type":"profiling","profiling":{"perfstats":true,"memstats":true}})");
+	for (int i = 0; i < kRows; ++i) {
+		rt.UpsertJSON(kLeftNs, fmt::format(R"({{"id":{},"fk":1}})", i));
+	}
+
+	struct [[nodiscard]] Case {
+		std::string_view rightNs;
+		int cacheSize;
+		int hitsToCache;
+		int expectedLookups;
+		int expectedHits;
+	};
+	// Each right namespace starts with a cold cache and independent counters. All four left rows share one lookup key.
+	constexpr Case kCases[] = {
+		{.rightNs = "rejected_immediately", .cacheSize = 2048, .hitsToCache = 1, .expectedLookups = 5, .expectedHits = 3},
+		{.rightNs = "rejected_after_warmup", .cacheSize = 2048, .hitsToCache = 2, .expectedLookups = 6, .expectedHits = 2},
+		{.rightNs = "stored", .cacheSize = 64 * 1024, .hitsToCache = 1, .expectedLookups = 9, .expectedHits = 7},
+	};
+	for (const auto& param : kCases) {
+		SCOPED_TRACE(param.rightNs);
+		rt.OpenNamespace(param.rightNs);
+		rt.AddIndex(param.rightNs, IndexDef{"id", {"id"}, "hash", "int", IndexOpts{}.PK()});
+		rt.UpsertJSON(kConfigNamespace,
+					  fmt::format(R"({{"type":"namespaces","namespaces":[{{"namespace":"{}","join_cache_mode":"aggressive",
+						"optimization_timeout_ms":1,"cache":{{"joins_preselect_hit_to_cache":{},"joins_preselect_cache_size":{}}}}}]}})",
+								  param.rightNs, param.hitsToCache, param.cacheSize));
+		for (int i = 0; i < 512; ++i) {
+			rt.UpsertJSON(param.rightNs, fmt::format(R"({{"id":{}}})", i));
+		}
+		ASSERT_NO_FATAL_FAILURE(AwaitIndexOptimization(param.rightNs));
+		auto result = rt.Select(Query(kLeftNs).LeftJoin(Query(param.rightNs), "fk", CondEq, "id"));
+		ASSERT_EQ(result.Count(), kRows);
+		for (const auto& row : result) {
+			auto joined = row.GetJoinedContext();
+			ASSERT_EQ(joined.iterator.GetItemsCount(), 1);
+		}
+
+		auto stats = rt.Select(Query(kPerfStatsNamespace).Where("name", CondEq, param.rightNs));
+		ASSERT_EQ(stats.Count(), 1);
+		const auto stat = stats.begin().GetItem();
+		EXPECT_EQ(stat["join_cache.total_queries"].As<int64_t>(), param.expectedLookups);
+		EXPECT_DOUBLE_EQ(stat["join_cache.cache_hit_rate"].As<double>(), double(param.expectedHits) / param.expectedLookups);
+	}
 }
 
 TEST_F(JoinSelectsCustomDataApi, SortByJoinedFielWithPreselectCache) {
@@ -160,6 +315,50 @@ TEST_F(JoinSelectsCustomDataApi, SortByJoinedFielWithPreselectCache) {
 	ASSERT_EQ(stats["join_cache.empty_count"].As<int64_t>(), 0);
 
 	checkSorted();
+}
+
+TEST_F(JoinSelectsCustomDataApi, InnerJoinOffsetAndTotalRequireBothOnConditionsOnSameRow) {
+	using namespace reindexer;
+	constexpr std::string_view left = "pairs_left";
+	constexpr std::string_view right = "pairs_right";
+	for (const auto ns : {left, right}) {
+		rt.OpenNamespace(ns);
+		rt.AddIndex(ns, IndexDef{"id", {"id"}, "hash", "int", IndexOpts().PK()});
+		rt.AddIndex(ns, IndexDef{"a", {"a"}, "hash", "int", IndexOpts()});
+		rt.AddIndex(ns, IndexDef{"b", {"b"}, "hash", "int", IndexOpts()});
+	}
+	rt.AddIndex(left, IndexDef{"seq", {"seq"}, "tree", "int", IndexOpts()});
+
+	for (int id = 0; id < 400; ++id) {
+		rt.UpsertJSON(left, fmt::format(R"({{"id":{0},"a":{1},"b":{2},"seq":{0}}})", id, (id / 2) % 2, id % 2));
+	}
+	rt.UpsertJSON(right, R"({"id":1,"a":0,"b":0})");
+	rt.UpsertJSON(right, R"({"id":2,"a":1,"b":1})");
+	ASSERT_NO_FATAL_FAILURE(AwaitIndexOptimization(left));
+
+	const auto join = Query(left).Join(InnerJoin, Query(right)).OpenBracket().On("a", CondEq, "a").On("b", CondEq, "b").CloseBracket();
+	const auto ordered = Query(join).Sort("seq", SortOrder::Asc);
+	auto full = rt.Select(ordered);
+	ASSERT_EQ(full.Count(), 200u);
+	std::vector<int> ids;
+	for (auto it : full) {
+		ids.push_back(it.GetItem()["id"].As<int>());
+	}
+
+	for (unsigned offset : {0u, 1u, 2u, 3u, 199u}) {
+		SCOPED_TRACE(offset);
+		auto page = rt.Select(Query(ordered).Offset(offset).Limit(1));
+		ASSERT_EQ(page.Count(), 1u);
+		EXPECT_EQ(page.begin().GetItem()["id"].As<int>(), ids[offset]);
+	}
+	EXPECT_EQ(rt.Select(Query(ordered).Offset(200).Limit(1)).Count(), 0u);
+
+	EXPECT_EQ(rt.Select(Query(ordered).Limit(0).ReqTotal()).TotalCount(), 200u);
+	EXPECT_EQ(rt.Select(Query(ordered).Limit(1).ReqTotal()).TotalCount(), 200u);
+	EXPECT_EQ(rt.Select(Query(ordered).Offset(2).Limit(1).ReqTotal()).TotalCount(), 200u);
+	EXPECT_EQ(rt.Select(Query(join).Limit(0).ReqTotal()).TotalCount(), 200u);
+	EXPECT_EQ(rt.Select(Query(join).Limit(1).ReqTotal()).TotalCount(), 200u);
+	EXPECT_EQ(rt.Select(Query(join).Sort("id", SortOrder::Asc).Limit(0).ReqTotal()).TotalCount(), 200u);
 }
 
 TEST_F(JoinSelectsApi, JoinsAsWhereConditionsTest) {
@@ -228,6 +427,27 @@ TEST_F(JoinSelectsApi, ArithmeticInJoinPreselectWithCache) {
 		SCOPED_TRACE(std::to_string(i));
 		EXPECT_EQ(rt.Select(makeQuery()).Count(), expectedCount);
 	}
+}
+
+TEST_F(JoinSelectsApi, JoinCacheAccountsForArithmeticInBuffers) {
+	using namespace reindexer;
+	// Keep the arithmetic comparator in the preselect iterator tree.
+	rt.UpsertJSON(kConfigNamespace, fmt::format(R"({{"type":"namespaces","namespaces":[{{"namespace":"{}","join_cache_mode":"on",
+						"max_iterations_idset_preresult":1000,"cache":{{"joins_preselect_hit_to_cache":1}}}}]}})",
+												books_namespace));
+	ASSERT_NO_FATAL_FAILURE(AwaitIndexOptimization(books_namespace));
+
+	constexpr int kCount = 4096;
+	VariantArray ids;
+	ids.reserve(kCount);
+	for (int i = 0; i < kCount; ++i) {
+		ids.emplace_back(i);
+	}
+	auto books = Query(books_namespace).Where(expressions::ArithmeticExpression{std::string{bookid} + "+1"}, CondSet, std::move(ids));
+	auto result = rt.Select(Query(authors_namespace).Limit(1).LeftJoin(std::move(books), authorid, CondEq, authorid_fk));
+	ASSERT_EQ(result.Count(), 1);
+	constexpr int64_t kMinSize = sizeof(joins::PreSelect) + kCount * (sizeof(Variant) + sizeof(ExprScalar) + sizeof(int64_t));
+	EXPECT_GE(getMemStat(*rt.reindexer, books_namespace)["join_cache.total_size"].As<int64_t>(), kMinSize);
 }
 
 TEST_F(JoinSelectsApi, ArithmeticNowBypassesJoinCache) {
@@ -1333,6 +1553,56 @@ TEST_F(JoinSelectsCustomDataApi, JoinedCompositeFulltextSortUsesIndexPaths) {
 	}
 }
 
+TEST_F(JoinSelectsCustomDataApi, JoinOnCompositeIndexDisablesPreselectedValues) {
+	using namespace reindexer;
+	const std::string leftNs = "join_on_composite_left";
+	const std::string rightNs = "join_on_composite_right";
+	for (const auto& ns : {leftNs, rightNs}) {
+		rt.OpenNamespace(ns);
+		rt.AddIndex(ns, IndexDef{"id", {"id"}, "hash", "int", IndexOpts{}.PK()});
+		rt.AddIndex(ns, IndexDef{"first", {"first"}, "hash", "int", IndexOpts{}});
+		rt.AddIndex(ns, IndexDef{"second", {"second"}, "hash", "int", IndexOpts{}});
+		rt.AddIndex(ns, IndexDef{"first+second", {"first", "second"}, "hash", "composite", IndexOpts{}});
+	}
+	rt.UpsertJSON(leftNs, R"({"id":1,"first":1,"second":2})");
+	rt.UpsertJSON(rightNs, R"({"id":10,"first":1,"second":2})");
+	rt.UpsertJSON(rightNs, R"({"id":11,"first":1,"second":3})");
+
+	struct [[nodiscard]] Case {
+		std::string field;
+		std::string method;
+		std::string description;
+		std::set<int> joinedIds;
+	};
+	for (const auto& c : {Case{"first", "preselected_values", "", {10, 11}},
+						  Case{"first+second", "preselected_rows", "composite index condition in the ON-clause", {10}}}) {
+		SCOPED_TRACE(c.field);
+		auto result = rt.Select(Query(leftNs).Explain().InnerJoin(Query(rightNs), c.field, CondEq, c.field));
+		ASSERT_EQ(result.Count(), 1);
+		std::set<int> joinedIds;
+		for (const auto& it : result.ToLocalQr()) {
+			auto joined = it.GetJoinedContext();
+			ASSERT_EQ(joined.iterator.GetFieldsCount(), 1);
+			for (auto row : joined.iterator.At(0).ToQueryResults(joined)) {
+				joinedIds.insert(row.GetItem()["id"].As<int>());
+			}
+		}
+		EXPECT_EQ(joinedIds, c.joinedIds);
+
+		gason::JsonParser parser;
+		const auto explain = parser.Parse(result.GetExplainResults());
+		bool found = false;
+		for (const auto& selector : explain["selectors"]) {
+			if (selector["field"].As<std::string>() == "inner_join " + rightNs) {
+				EXPECT_EQ(selector["method"].As<std::string>(), c.method);
+				EXPECT_THAT(selector["description"].As<std::string>(), testing::HasSubstr(c.description));
+				found = true;
+			}
+		}
+		EXPECT_TRUE(found);
+	}
+}
+
 TEST_F(JoinSelectsApi, JoinTestSelectNonIndexedField) {
 	Query authorsQuery = Query(authors_namespace);
 	auto qr = rt.Select(Query(books_namespace)
@@ -1881,53 +2151,54 @@ TEST_F(JoinOnConditionsApi, TestInvalidConditions) {
 	EXPECT_FALSE(err.ok());
 }
 
-void CheckJoinIds(const std::map<int, std::vector<std::set<int>>>& ids, const reindexer::QueryResults& qr) {
+void CheckJoinedItemsIds(const std::map<int, std::vector<std::set<int>>>& ids, const reindexer::QueryResults& qr) {
 	ASSERT_EQ(ids.size(), qr.Count());
 	for (auto it : qr) {
-		{
-			const auto item = it.GetItem();
-			const int id = item["id"].Get<int>();
-			const auto idIt = ids.find(id);
-			ASSERT_NE(idIt, ids.end()) << id;
+		const auto item = it.GetItem();
+		const int id = item["id"].Get<int>();
+		const auto idIt = ids.find(id);
+		ASSERT_NE(idIt, ids.end()) << id;
 
-			auto joinedCtx = it.GetJoinedContext();
-			auto& joined = joinedCtx.iterator;
-			const auto& joinedIds = idIt->second;
-			ASSERT_EQ(joinedIds.size(), joined.GetFieldsCount());
-			for (size_t i = 0; i < joinedIds.size(); ++i) {
-				const auto& joinedFieldIt = joined.At(i);
-				const auto& joinedIdsSet = joinedIds[i];
-				ASSERT_EQ(joinedIds[i].size(), joinedFieldIt.ItemsCount());
-				for (auto it : joinedFieldIt.ToQueryResults(joinedCtx)) {
-					auto item{it.GetItem()};
-					const int joinedId{item["id"].Get<int>()};
-					EXPECT_NE(joinedIdsSet.find(joinedId), joinedIdsSet.end()) << joinedId;
-				}
+		auto joinedCtx = it.GetJoinedContext();
+		auto& joined = joinedCtx.iterator;
+		const auto& joinedIds = idIt->second;
+		ASSERT_EQ(joinedIds.size(), joined.GetFieldsCount());
+		for (size_t i = 0; i < joinedIds.size(); ++i) {
+			const auto& joinedFieldIt = joined.At(i);
+			const auto& joinedIdsSet = joinedIds[i];
+			ASSERT_EQ(joinedIds[i].size(), joinedFieldIt.ItemsCount());
+			for (auto it : joinedFieldIt.ToQueryResults(joinedCtx)) {
+				auto item{it.GetItem()};
+				const int joinedId{item["id"].Get<int>()};
+				EXPECT_NE(joinedIdsSet.find(joinedId), joinedIdsSet.end()) << joinedId;
 			}
 		}
+	}
+}
 
-		{
-			reindexer::WrSerializer ser;
-			const auto err = it.GetJSON(ser, false);
-			ASSERT_TRUE(err.ok()) << err.what();
-			gason::JsonParser parser;
-			const auto mainNode = parser.Parse(ser.Slice());
-			const int id = mainNode["id"].As<int>();
-			const auto idIt = ids.find(id);
-			ASSERT_NE(idIt, ids.end()) << id;
+void CheckJoinIds(const std::map<int, std::vector<std::set<int>>>& ids, const reindexer::QueryResults& qr) {
+	CheckJoinedItemsIds(ids, qr);
+	for (auto it : qr) {
+		reindexer::WrSerializer ser;
+		const auto err = it.GetJSON(ser, false);
+		ASSERT_TRUE(err.ok()) << err.what();
+		gason::JsonParser parser;
+		const auto mainNode = parser.Parse(ser.Slice());
+		const int id = mainNode["id"].As<int>();
+		const auto idIt = ids.find(id);
+		ASSERT_NE(idIt, ids.end()) << id;
 
-			for (size_t i = 0, s = idIt->second.size(); i < s; ++i) {
-				auto& joinedIds = idIt->second[i];
-				const std::string joinedFieldName = "joined_" + (idIt->second.size() == 1 ? "" : std::to_string(i + 1) + '_') + "join_ns";
-				size_t found = 0;
-				for (const auto joinedNode : mainNode[joinedFieldName]) {
-					const int joinedId = joinedNode["id"].As<int>();
-					const auto joinedIdIt = joinedIds.find(joinedId);
-					EXPECT_NE(joinedIdIt, joinedIds.end()) << joinedFieldName << ' ' << joinedId;
-					found += (joinedIdIt != joinedIds.end());
-				}
-				EXPECT_EQ(joinedIds.size(), found) << joinedFieldName;
+		for (size_t i = 0, s = idIt->second.size(); i < s; ++i) {
+			auto& joinedIds = idIt->second[i];
+			const std::string joinedFieldName = "joined_" + (idIt->second.size() == 1 ? "" : std::to_string(i + 1) + '_') + "join_ns";
+			size_t found = 0;
+			for (const auto joinedNode : mainNode[joinedFieldName]) {
+				const int joinedId = joinedNode["id"].As<int>();
+				const auto joinedIdIt = joinedIds.find(joinedId);
+				EXPECT_NE(joinedIdIt, joinedIds.end()) << joinedFieldName << ' ' << joinedId;
+				found += (joinedIdIt != joinedIds.end());
 			}
+			EXPECT_EQ(joinedIds.size(), found) << joinedFieldName;
 		}
 	}
 }
@@ -1974,6 +2245,276 @@ TEST_F(JoinSelectsApi, SeveralJoinsByTheSameNs) {
 					   .LeftJoin(Query(joinNs), "join_id", CondGe, "id")
 					   .LeftJoin(Query(joinNs), "join_id", CondEq, "id"));
 	CheckJoinIds({{0, {{0}, {0, 1, 2}, {2}}}, {1, {{1}, {0, 1, 2, 3}, {3}}}}, qr);
+}
+
+TEST_F(JoinSelectsCustomDataApi, WhereAndJoinMatchDifferentArrayElements) {
+	using namespace reindexer;
+	struct {
+		std::string name;
+		std::string indexType;
+		IndexOpts opts;
+	} const cases[]{{"hash_array", "hash", IndexOpts().Array()},
+					{"tree_array", "tree", IndexOpts().Array()},
+					{"hash_sparse_array", "hash", IndexOpts().Sparse().Array()},
+					{"tree_sparse_array", "tree", IndexOpts().Sparse().Array()},
+					{"not_indexed", "", IndexOpts()}};
+	for (const auto& [name, indexType, opts] : cases) {
+		SCOPED_TRACE(name);
+		const auto l = "l_" + name;
+		const auto r = "r_" + name;
+		const auto other = "other_" + name;
+		for (const auto& ns : {l, r, other}) {
+			rt.OpenNamespace(ns);
+			rt.AddIndex(ns, IndexDef{"id", {"id"}, "hash", "int", IndexOpts().PK()});
+			if (!indexType.empty()) {
+				rt.AddIndex(ns, IndexDef{"tags", {"tags"}, indexType, "int", opts});
+			}
+		}
+		rt.UpsertJSON(l, R"({"id":1,"tags":[1,2]})");
+		rt.UpsertJSON(r, R"({"id":2,"tags":[2]})");
+		rt.UpsertJSON(r, R"({"id":3,"tags":[1]})");
+		rt.UpsertJSON(other, R"({"id":4,"tags":[3]})");
+
+		for (const auto cond : {CondEq, CondLt}) {
+			SCOPED_TRACE(CondTypeToStr(cond));
+			const auto left = Query(l).Where("tags", cond, cond == CondEq ? 1 : 2);
+			CheckJoinedItemsIds({{1, {{2, 3}}}}, rt.Select(Query(left).InnerJoin(Query(r), "tags", CondEq, "tags")));
+			CheckJoinedItemsIds({{2, {{1}}}, {3, {{1}}}}, rt.Select(Query(r).InnerJoin(Query(left), "tags", CondEq, "tags")));
+			// WHERE matches, ON does not
+			CheckJoinedItemsIds({}, rt.Select(Query(left).InnerJoin(Query(other), "tags", CondEq, "tags")));
+			CheckJoinedItemsIds({}, rt.Select(Query(other).InnerJoin(Query(left), "tags", CondEq, "tags")));
+		}
+
+		// ON matches, WHERE does not
+		const auto left = Query(l).Where("tags", CondEq, 3);
+		CheckJoinedItemsIds({}, rt.Select(Query(left).InnerJoin(Query(r), "tags", CondEq, "tags")));
+		CheckJoinedItemsIds({}, rt.Select(Query(r).InnerJoin(Query(left), "tags", CondEq, "tags")));
+	}
+}
+
+static void checkSqlJoinIds(ReindexerTestApi<reindexer::Reindexer>& rt, std::string_view sql,
+							const std::map<int, std::vector<std::set<int>>>& expected) {
+	SCOPED_TRACE(sql);
+	CheckJoinedItemsIds(expected, rt.Select(reindexer::Query::FromSQL(sql)));
+}
+
+static void openPushdownNamespaces(ReindexerTestApi<reindexer::Reindexer>& rt, std::initializer_list<std::string_view> namespaces) {
+	using namespace reindexer;
+	for (const auto ns : namespaces) {
+		rt.OpenNamespace(ns);
+		rt.AddIndex(ns, IndexDef{"id", {"id"}, "hash", "int", IndexOpts().PK()});
+		rt.AddIndex(ns, IndexDef{"value", {"value"}, "hash", "int", IndexOpts()});
+		rt.AddIndex(ns, IndexDef{"tags", {"tags"}, "hash", "int", IndexOpts().Array()});
+	}
+}
+
+struct [[nodiscard]] JoinSelectors {
+	using Conditions = std::map<std::string, std::set<std::string>>;
+	Conditions main;
+	Conditions preselect;
+};
+
+static JoinSelectors explainSingleMatchJoin(ReindexerTestApi<reindexer::Reindexer>& rt, std::string_view sql) {
+	SCOPED_TRACE(sql);
+	auto result = rt.Select(reindexer::Query::FromSQL(sql).Explain());
+	EXPECT_EQ(result.Count(), 1u);
+	const auto& explainJson = result.GetExplainResults();
+	gason::JsonParser parser;
+	const auto explain = parser.Parse(std::string_view{explainJson});
+	JoinSelectors selectors;
+	for (const auto& selector : explain["selectors"]) {
+		const auto field = selector["field"].As<std::string>();
+		if (field.starts_with("inner_join ")) {
+			for (const auto& right : selector["explain_preselect"]["selectors"]) {
+				selectors.preselect[right["field"].As<std::string>()].emplace(right["condition"].As<std::string>());
+			}
+		} else {
+			selectors.main[field].emplace(selector["condition"].As<std::string>());
+		}
+	}
+	EXPECT_FALSE(selectors.preselect.empty()) << explainJson;
+	return selectors;
+}
+
+TEST_F(JoinSelectsCustomDataApi, WherePushdownBetweenArrayAndScalar) {
+	openPushdownNamespaces(rt, {"arr", "scalar"});
+	rt.UpsertJSON("arr", R"({"id":1,"value":0,"tags":[1,2]})");
+	rt.UpsertJSON("scalar", R"({"id":2,"value":2,"tags":[]})");
+
+	checkSqlJoinIds(rt, "SELECT * FROM arr WHERE tags = 1 INNER JOIN scalar ON arr.tags = scalar.value", {{1, {{2}}}});
+	checkSqlJoinIds(rt, "SELECT * FROM arr INNER JOIN (SELECT * FROM scalar WHERE value = 2) ON arr.tags = scalar.value", {{1, {{2}}}});
+	checkSqlJoinIds(rt, "SELECT * FROM scalar WHERE value = 2 INNER JOIN arr ON scalar.value = arr.tags", {{2, {{1}}}});
+	checkSqlJoinIds(rt, "SELECT * FROM scalar INNER JOIN (SELECT * FROM arr WHERE tags = 1) ON scalar.value = arr.tags", {{2, {{1}}}});
+	checkSqlJoinIds(rt, "SELECT * FROM arr WHERE tags = 3 INNER JOIN scalar ON arr.tags = scalar.value", {});
+	checkSqlJoinIds(rt, "SELECT * FROM arr INNER JOIN (SELECT * FROM scalar WHERE value = 1) ON arr.tags = scalar.value", {});
+	checkSqlJoinIds(rt, "SELECT * FROM scalar WHERE value = 1 INNER JOIN arr ON scalar.value = arr.tags", {});
+	checkSqlJoinIds(rt, "SELECT * FROM scalar INNER JOIN (SELECT * FROM arr WHERE tags = 3) ON scalar.value = arr.tags", {});
+}
+
+TEST_F(JoinSelectsCustomDataApi, ArrayJoinOnLargePrimaryKey) {
+	using namespace reindexer;
+	openPushdownNamespaces(rt, {"l", "r"});
+	constexpr int kRows = joins::PreSelect::MaxIterationsForValuesOptimization + 1;
+	rt.UpsertJSON(kConfigNamespace, fmt::format(R"({{"type":"namespaces","namespaces":[{{"namespace":"r",
+						"max_iterations_idset_preresult":{},"max_preselect_size":4}}]}})",
+												kRows));
+	for (int id = 1; id <= kRows; ++id) {
+		rt.UpsertJSON("r", fmt::format(R"({{"id":{},"value":{}}})", id, id % 2));
+	}
+	rt.UpsertJSON("l", R"({"id":1,"tags":[1,2,3,4]})");
+	rt.UpsertJSON("l", R"({"id":2,"tags":[1,5,5,6,7,8]})");
+	rt.UpsertJSON("l", R"({"id":3,"tags":[]})");
+	rt.UpsertJSON("l", R"({"id":4,"tags":[3]})");
+	rt.UpsertJSON("l", R"({"id":5,"tags":[3,9,10]})");
+
+	const auto q = Query("l").Where("tags", CondSet, {1, 3}).InnerJoin(Query("r"), "tags", CondSet, "id");
+	CheckJoinedItemsIds({{1, {{1, 2, 3, 4}}}, {2, {{1, 5, 6, 7, 8}}}, {4, {{3}}}, {5, {{3, 9, 10}}}}, rt.Select(q));
+	checkSqlJoinIds(rt, "SELECT * FROM l LEFT JOIN r ON l.tags IN r.id",
+					{{1, {{1, 2, 3, 4}}}, {2, {{1, 5, 6, 7, 8}}}, {3, {{}}}, {4, {{3}}}, {5, {{3, 9, 10}}}});
+	checkSqlJoinIds(rt, "SELECT * FROM l INNER JOIN (SELECT * FROM r WHERE id IN (2, 6, 9)) ON l.tags IN r.id",
+					{{1, {{2}}}, {2, {{6}}}, {5, {{9}}}});
+}
+
+TEST_F(JoinSelectsCustomDataApi, WherePushdownWithIdInArraySet) {
+	openPushdownNamespaces(rt, {"l", "r"});
+	for (int id : {1, 2, 3}) {
+		rt.UpsertJSON("l", fmt::format(R"({{"id":{},"value":0,"tags":[]}})", id));
+	}
+	rt.UpsertJSON("r", R"({"id":10,"value":0,"tags":[1,2]})");
+
+	checkSqlJoinIds(rt, "SELECT * FROM l INNER JOIN (SELECT * FROM r WHERE tags = 1) ON l.id IN r.tags", {{1, {{10}}}, {2, {{10}}}});
+	checkSqlJoinIds(rt, "SELECT * FROM l WHERE id = 2 INNER JOIN r ON l.id IN r.tags", {{2, {{10}}}});
+	checkSqlJoinIds(rt, "SELECT * FROM l WHERE id = 2 INNER JOIN (SELECT * FROM r WHERE tags = 1) ON l.id IN r.tags", {{2, {{10}}}});
+	checkSqlJoinIds(rt, "SELECT * FROM l WHERE id = 3 INNER JOIN r ON l.id IN r.tags", {});
+	checkSqlJoinIds(rt, "SELECT * FROM l INNER JOIN (SELECT * FROM r WHERE tags = 3) ON l.id IN r.tags", {});
+}
+
+TEST_F(JoinSelectsCustomDataApi, WherePushdownWithScalarAndArrayOnConditions) {
+	openPushdownNamespaces(rt, {"l", "r"});
+	rt.UpsertJSON("l", R"({"id":1,"value":0,"tags":[1,2]})");
+	rt.UpsertJSON("l", R"({"id":2,"value":0,"tags":[1,2]})");
+	rt.UpsertJSON("r", R"({"id":1,"value":0,"tags":[2]})");
+	rt.UpsertJSON("r", R"({"id":2,"value":0,"tags":[3]})");
+
+	for (const std::string_view on : {"l.id = r.id AND l.tags = r.tags", "l.tags = r.tags AND l.id = r.id"}) {
+		for (const std::string_view where : {"tags = 1", "id = 1", "id = 1 AND tags = 1"}) {
+			checkSqlJoinIds(rt, fmt::format("SELECT * FROM r INNER JOIN (SELECT * FROM l WHERE {}) ON ({})", where, on), {{1, {{1}}}});
+
+			const auto sql = fmt::format("SELECT * FROM l WHERE {} INNER JOIN r ON ({})", where, on);
+			checkSqlJoinIds(rt, sql, {{1, {{1}}}});
+			SCOPED_TRACE(sql);
+			const auto fields = explainSingleMatchJoin(rt, sql).preselect;
+			EXPECT_EQ(fields.contains("id"), where.starts_with("id"));
+			EXPECT_FALSE(fields.contains("tags"));
+		}
+	}
+}
+
+TEST_F(JoinSelectsCustomDataApi, ExplainShowsPushdownOnlyForScalarWhere) {
+	openPushdownNamespaces(rt, {"l", "r"});
+	rt.UpsertJSON("l", R"({"id":1,"value":5,"raw":5,"tags":[5,6]})");
+	rt.UpsertJSON("r", R"({"id":2,"value":5,"tags":[5]})");
+	rt.UpsertJSON("r", R"({"id":3,"value":7,"tags":[7]})");
+
+	EXPECT_TRUE(
+		explainSingleMatchJoin(rt, "SELECT * FROM l WHERE value = 5 INNER JOIN r ON l.value = r.value").preselect.contains("value"));
+	EXPECT_TRUE(explainSingleMatchJoin(rt, "SELECT * FROM l WHERE value = 5 INNER JOIN r ON l.value = r.tags").preselect.contains("tags"));
+	EXPECT_FALSE(explainSingleMatchJoin(rt, "SELECT * FROM l WHERE tags = 5 INNER JOIN r ON l.tags = r.tags").preselect.contains("tags"));
+	EXPECT_FALSE(explainSingleMatchJoin(rt, "SELECT * FROM l WHERE tags = 5 INNER JOIN r ON l.tags = r.value").preselect.contains("value"));
+	EXPECT_FALSE(explainSingleMatchJoin(rt, "SELECT * FROM l WHERE raw = 5 INNER JOIN r ON l.raw = r.value").preselect.contains("value"));
+	EXPECT_FALSE(explainSingleMatchJoin(rt, "SELECT * FROM l WHERE raw = 5 INNER JOIN r ON l.raw = r.tags").preselect.contains("tags"));
+}
+
+TEST_F(JoinSelectsCustomDataApi, WhereComparisonPushdownInBothDirections) {
+	openPushdownNamespaces(rt, {"l", "r"});
+	rt.UpsertJSON("l", R"({"id":1,"value":5,"raw":5,"tags":[1,5,9]})");
+	rt.UpsertJSON("r", R"({"id":2,"tags":[5]})");
+
+	const std::pair<std::string_view, std::string> cases[]{{"value", "<= 6"}, {"value", "> 4"}, {"tags", "<= 3"},
+														   {"tags", "> 7"},	  {"raw", "<= 6"},	{"raw", "> 4"}};
+	for (const auto& [field, condition] : cases) {
+		SCOPED_TRACE(fmt::format("{} {}", field, condition));
+		const bool shouldPush = field == "value";
+		const auto fromMain = fmt::format("SELECT * FROM l WHERE {} {} INNER JOIN r ON l.{} = r.tags", field, condition, field);
+		auto preselect = explainSingleMatchJoin(rt, fromMain).preselect;
+		if (shouldPush) {
+			EXPECT_TRUE(preselect["tags"].contains(condition));
+		} else {
+			EXPECT_FALSE(preselect.contains("tags"));
+		}
+
+		// ON also adds a selector for tags. Only the range condition can come from the subquery's WHERE.
+		const auto intoMain =
+			fmt::format("SELECT * FROM r INNER JOIN (SELECT * FROM l WHERE {} {}) ON r.tags = l.{}", field, condition, field);
+		EXPECT_EQ(explainSingleMatchJoin(rt, intoMain).main["tags"].contains(condition), shouldPush);
+	}
+
+	checkSqlJoinIds(rt, "SELECT * FROM r INNER JOIN (SELECT * FROM l WHERE tags < 3) ON r.tags < l.tags", {{2, {{1}}}});
+	checkSqlJoinIds(rt, "SELECT * FROM r INNER JOIN (SELECT * FROM l WHERE tags > 7) ON r.tags > l.tags", {{2, {{1}}}});
+
+	// TODO #2887 Enable this case once FromMain stops incorrectly inferring r.id < 2 from l.id < 2 and l.id < r.id.
+	// checkSqlJoinIds(rt, "SELECT * FROM l WHERE id < 2 INNER JOIN r ON l.id < r.id", {{1, {{2}}}});
+}
+
+TEST_F(JoinSelectsCustomDataApi, JoinCacheWithArrayWhere) {
+	rt.EnablePerfStats(*rt.reindexer);
+	openPushdownNamespaces(rt, {"l", "r"});
+	rt.UpsertJSON(reindexer::kConfigNamespace, R"({"type":"namespaces","namespaces":[
+		{"namespace":"l","join_cache_mode":"on","optimization_timeout_ms":1,"cache":{"joins_preselect_hit_to_cache":1}},
+		{"namespace":"r","join_cache_mode":"on","optimization_timeout_ms":1,"cache":{"joins_preselect_hit_to_cache":1}}]})");
+	rt.UpsertJSON("l", R"({"id":1,"value":5,"tags":[1,2]})");
+	rt.UpsertJSON("l", R"({"id":2,"value":6,"tags":[3]})");
+	rt.UpsertJSON("r", R"({"id":10,"value":5,"tags":[2]})");
+	rt.UpsertJSON("r", R"({"id":20,"value":6,"tags":[3]})");
+	for (const std::string_view ns : {"l", "r"}) {
+		ASSERT_NO_FATAL_FAILURE(AwaitIndexOptimization(ns));
+	}
+
+	const std::pair<std::string_view, std::map<int, std::vector<std::set<int>>>> cases[]{
+		{"SELECT * FROM l WHERE tags = 4 INNER JOIN r ON l.tags = r.tags", {}},
+		{"SELECT * FROM l WHERE tags = 1 INNER JOIN r ON l.tags = r.tags", {{1, {{10}}}}},
+		{"SELECT * FROM l WHERE tags = 3 INNER JOIN r ON l.tags = r.tags", {{2, {{20}}}}},
+		{"SELECT * FROM r INNER JOIN (SELECT * FROM l WHERE tags = 4) ON r.tags = l.tags", {}},
+		{"SELECT * FROM r INNER JOIN (SELECT * FROM l WHERE tags = 1) ON r.tags = l.tags", {{10, {{1}}}}},
+		{"SELECT * FROM r INNER JOIN (SELECT * FROM l WHERE tags = 3) ON r.tags = l.tags", {{20, {{2}}}}},
+		{"SELECT * FROM l WHERE value = 5 INNER JOIN r ON l.value = r.value", {{1, {{10}}}}},
+		{"SELECT * FROM l WHERE value = 6 INNER JOIN r ON l.value = r.value", {{2, {{20}}}}}};
+	for (int round = 0; round < 3; ++round) {
+		SCOPED_TRACE(fmt::format("round {}", round));
+		for (const auto& [sql, expected] : cases) {
+			checkSqlJoinIds(rt, sql, expected);
+			checkSqlJoinIds(rt, sql, expected);
+		}
+	}
+	for (const std::string_view ns : {"l", "r"}) {
+		SCOPED_TRACE(ns);
+		EXPECT_GT(getMemStat(*rt.reindexer, ns)["join_cache.items_count"].As<int64_t>(), 0);
+		const auto perfStats = rt.Select(Query(reindexer::kPerfStatsNamespace).Where("name", CondEq, ns));
+		ASSERT_EQ(perfStats.Count(), 1);
+		EXPECT_GT(perfStats.begin().GetItem(false)["join_cache.cache_hit_rate"].As<double>(), 0.0);
+	}
+}
+
+TEST_F(JoinSelectsCustomDataApi, NestedAndOrInnerJoinWithArrayWhere) {
+	openPushdownNamespaces(rt, {"l", "r", "t", "miss"});
+	rt.UpsertJSON("l", R"({"id":1,"value":0,"tags":[1,2]})");
+	rt.UpsertJSON("l", R"({"id":5,"value":0,"tags":[2]})");
+	rt.UpsertJSON("r", R"({"id":2,"value":0,"tags":[2]})");
+	rt.UpsertJSON("t", R"({"id":3,"value":0,"tags":[2]})");
+	rt.UpsertJSON("miss", R"({"id":4,"value":0,"tags":[9]})");
+
+	const std::pair<std::string_view, std::map<int, std::vector<std::set<int>>>> cases[]{
+		{"SELECT * FROM l WHERE tags = 1 INNER JOIN (SELECT * FROM r INNER JOIN t ON r.tags = t.tags) ON l.tags = r.tags", {{1, {{2}}}}},
+		{"SELECT * FROM t INNER JOIN (SELECT * FROM l WHERE tags = 1 INNER JOIN r ON l.tags = r.tags) ON t.tags = l.tags", {{3, {{1}}}}},
+		{"SELECT * FROM t INNER JOIN (SELECT * FROM r INNER JOIN (SELECT * FROM l WHERE tags = 1) ON r.tags = l.tags) ON t.tags = r.tags",
+		 {{3, {{2}}}}},
+		{"SELECT * FROM l WHERE tags = 1 INNER JOIN miss ON l.tags = miss.tags OR INNER JOIN r ON l.tags = r.tags", {{1, {{}, {2}}}}},
+		{"SELECT * FROM l WHERE tags = 1 INNER JOIN r ON l.tags = r.tags OR INNER JOIN miss ON l.tags = miss.tags", {{1, {{2}, {}}}}},
+		{"SELECT * FROM r INNER JOIN miss ON r.tags = miss.tags OR INNER JOIN (SELECT * FROM l WHERE tags = 1) ON r.tags = l.tags",
+		 {{2, {{}, {1}}}}}};
+	for (const auto& [sql, expected] : cases) {
+		checkSqlJoinIds(rt, sql, expected);
+	}
 }
 
 }  // namespace reindexer_tests

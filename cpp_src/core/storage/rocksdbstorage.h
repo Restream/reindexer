@@ -48,11 +48,12 @@ public:
 		batchWrite_.Put(rocksdb::Slice(key.data(), key.size()), rocksdb::Slice(value.data(), value.size()));
 	}
 	void Remove(std::string_view key) override { batchWrite_.Delete(rocksdb::Slice(key.data(), key.size())); }
-	void Clear() override { batchWrite_.Clear(); }
+	size_t DataSize() const noexcept override { return batchWrite_.GetDataSize(); }
 	void Id(uint64_t id) noexcept override { batchId_ = id; }
 	uint64_t Id() const noexcept override { return batchId_; }
 
 private:
+	void clear() override { batchWrite_.Clear(); }
 	rocksdb::WriteBatch batchWrite_;
 	friend class RocksDbStorage;
 	uint64_t batchId_;
@@ -76,6 +77,7 @@ public:
 
 	std::string_view Key() const override;
 	std::string_view Value() const override;
+	Error Status() const noexcept override;
 
 	Comparator& GetComparator() override { return comparator_; }
 

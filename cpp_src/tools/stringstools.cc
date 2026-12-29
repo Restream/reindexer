@@ -274,13 +274,31 @@ std::string unescapeString(std::string_view str) {
 						}
 
 						if (is_valid_hex && code > 0 && code <= 0xFFFF) {
+							// A high surrogate followed by an escaped low surrogate is one code point.
+							if (code >= 0xD800 && code <= 0xDBFF && curr_pos + 6 < str.length() && str[curr_pos + 1] == '\\' &&
+								str[curr_pos + 2] == 'u') {
+								unsigned int low = 0;
+								size_t j = curr_pos + 3;
+								for (; j < curr_pos + 7 && stringtools_impl::isHexDigit(str[j]); ++j) {
+									low = low * 16 + stringtools_impl::charToInt(str[j]);
+								}
+								if (j == curr_pos + 7 && low >= 0xDC00 && low <= 0xDFFF) {
+									code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+									curr_pos += 6;
+								}
+							}
 							if (code < 0x80) {
 								dst += static_cast<char>(code);
 							} else if (code < 0x800) {
 								dst += static_cast<char>(0xC0 | (code >> 6));
 								dst += static_cast<char>(0x80 | (code & 0x3F));
-							} else {
+							} else if (code < 0x10000) {
 								dst += static_cast<char>(0xE0 | (code >> 12));
+								dst += static_cast<char>(0x80 | ((code >> 6) & 0x3F));
+								dst += static_cast<char>(0x80 | (code & 0x3F));
+							} else {
+								dst += static_cast<char>(0xF0 | (code >> 18));
+								dst += static_cast<char>(0x80 | ((code >> 12) & 0x3F));
 								dst += static_cast<char>(0x80 | ((code >> 6) & 0x3F));
 								dst += static_cast<char>(0x80 | (code & 0x3F));
 							}

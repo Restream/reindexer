@@ -7,10 +7,12 @@
 namespace reindexer {
 
 class WrSerializer;
+class TreeNode;
 
 template <typename T>
 void buildPayloadTuple(const PayloadIface<T>& pl, const TagsMatcher* tagsMatcher, WrSerializer& wrser,
 					   ScalarIndexesSetT& objectScalarIndexes);
+void buildPayloadTree(const ConstPayload& pl, const TagsMatcher& tagsMatcher, TreeNode& root, ScalarIndexesSetT& objectScalarIndexes);
 
 template <typename Validator>
 void copyCJsonValue(TagType, Serializer&, WrSerializer&, const Validator&);

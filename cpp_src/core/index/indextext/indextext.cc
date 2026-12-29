@@ -22,6 +22,7 @@
 #include "estl/contexted_locks.h"
 #include "estl/expected.h"
 #include "estl/smart_lock.h"
+#include "fieldsgetter.h"
 #include "sort/pdqsort.hpp"
 #include "tools/clock.h"
 #include "tools/customhash.h"
@@ -40,30 +41,28 @@ namespace reindexer {
 using std::chrono::duration_cast;
 using std::chrono::milliseconds;
 
-static FtCtx::Ptr createFtCtx(const Index::SelectContext& selectCtx) {
+static FtCtx createFtCtx(const Index::SelectContext& selectCtx, const FtCtxData::Ptr& cached = {}) {
 	assertrx_throw(selectCtx.selectFuncCtx);
-	assertrx_dbg(!selectCtx.selectFuncCtx->ranks);
-	selectCtx.selectFuncCtx->ranks = make_intrusive<RanksHolder>();
-	return selectCtx.selectFuncCtx->selectFunc.CreateCtx(selectCtx.selectFuncCtx->nm, selectCtx.selectFuncCtx->indexNo,
-														 selectCtx.selectFuncCtx->ranks);
+	const auto& func = selectCtx.selectFuncCtx.value();
+	assertrx_dbg(!func.ranks);
+	auto data = func.selectFunc.CreateCtx(func.nm, func.indexNo, cached);
+	func.ranks = data->ranks;
+	return FtCtx{std::move(data)};
 }
 
 template <typename StoreType>
-void IndexText<StoreType>::initSearchers() {
-	size_t jsonPathIdx = 0;
-
+void IndexText<StoreType>::initSearchers(const TagsMatcher& tm) {
 	if (this->payloadType_) {
 		const auto& fields = this->Fields();
-		for (unsigned i = 0, s = fields.size(); i < s; i++) {
-			auto fieldIdx = fields[i];
-			if (fieldIdx == IndexValueType::SetByJsonPath) {
-				assertrx(jsonPathIdx < fields.getJsonPathsLength());
-				ftFields_.emplace(fields.getJsonPath(jsonPathIdx++), FtIndexFieldPros{.isIndexed = false, .fieldNumber = i});
+		for (unsigned i = 0; const auto field : fields) {
+			if (const auto* index = field.TryIndex()) {
+				ftFields_.emplace(this->payloadType_->Field(*index).Name(), FtIndexFieldPros{.isIndexed = true, .fieldNumber = i});
 			} else {
-				ftFields_.emplace(this->payloadType_->Field(fieldIdx).Name(), FtIndexFieldPros{.isIndexed = true, .fieldNumber = i});
+				ftFields_.emplace(tm.Path2Name(field.GetPath()), FtIndexFieldPros{.isIndexed = false, .fieldNumber = i});
 			}
+			++i;
 		}
-		if (ftFields_.size() != fields.size()) [[unlikely]] {
+		if (ftFields_.size() != fields.Size()) [[unlikely]] {
 			throw Error(errParams, "Composite fulltext index '{}' contains duplicated fields", this->name_);
 		}
 		if (ftFields_.size() > kMaxFtCompositeFields) [[unlikely]] {
@@ -134,6 +133,7 @@ IndexText<StoreType>::IndexText(const IndexText<StoreType>& other, IndexCloneKin
 	  cache_ft_(other.cacheMaxSize_, other.hitsToCache_),
 	  cacheMaxSize_(other.cacheMaxSize_),
 	  hitsToCache_(other.hitsToCache_),
+	  ftFields_(other.ftFields_),
 	  rowId2VdocId_(other.rowId2VdocId_),
 	  indexedRowId2VdocId_(other.indexedRowId2VdocId_),
 	  activeVdocs_(other.activeVdocs_),
@@ -148,7 +148,6 @@ IndexText<StoreType>::IndexText(const IndexText<StoreType>& other, IndexCloneKin
 			   equal_vdoc(payloadType_, fields_, vdocs_)) {
 	cache_ft_.CopyInternalPerfStatsFrom(other.cache_ft_);
 
-	initSearchers();
 	initConfig(other.cfg_.get());
 	deletedDocsSinceOptimization_ = other.deletedDocsSinceOptimization_;
 	isBuilt_ = false;
@@ -163,14 +162,14 @@ IndexText<StoreType>::IndexText(const IndexText<StoreType>& other, IndexCloneKin
 }
 
 template <typename StoreType>
-IndexText<StoreType>::IndexText(const IndexDef& idef, PayloadType&& payloadType, FieldsSet&& fields,
+IndexText<StoreType>::IndexText(const IndexDef& idef, PayloadType&& payloadType, FieldsSet&& fields, const TagsMatcher& tm,
 								const NamespaceCacheConfigData& cacheCfg)
 	: Base(idef, std::move(payloadType), std::move(fields)),
 	  cache_ft_(cacheCfg.ftIdxCacheSize, cacheCfg.ftIdxHitsToCache),
 	  cacheMaxSize_(cacheCfg.ftIdxCacheSize),
 	  hitsToCache_(cacheCfg.ftIdxHitsToCache),
 	  vdocSet_(1000, hash_vdoc(payloadType_, fields_, vdocs_), equal_vdoc(payloadType_, fields_, vdocs_)) {
-	initSearchers();
+	initSearchers(tm);
 	initConfig();
 
 	static StoreType a;
@@ -897,6 +896,10 @@ IdSetPlain::Ptr IndexText<StoreType>::afterSelect(FtCtx& ftCtx, MergeType&& merg
 	}
 
 	mergedIds->reserve(rowsToReserve);
+	auto& ranks = ftCtx.Ranks();
+	if (useExternSt == FtUseExternStatuses::No) {
+		ranks.Reserve(rowsToReserve);
+	}
 	if constexpr (std::is_same_v<ft::MergeData, MergeType>) {
 		for (auto& md : mergeData) {
 			for (IdType rowId : vdocs_[md.id.ToNumber()].RowIds()) {
@@ -932,9 +935,8 @@ IdSetPlain::Ptr IndexText<StoreType>::afterSelect(FtCtx& ftCtx, MergeType&& merg
 		static_assert(!sizeof(MergeType), "incorrect MergeType");
 	}
 
-	assertrx_throw(mergedIds->Size() == ftCtx.Ranks().Size());
+	assertrx_throw(mergedIds->Size() == ranks.Size());
 
-	auto& ranks = ftCtx.Ranks();
 	if (cfg_->logLevel >= LogInfo) [[unlikely]] {
 		logFmt(LogInfo, "Total merge out: {} ids", mergedIds->Size());
 		std::string str;
@@ -977,7 +979,7 @@ template <typename VectorType>
 IdSetPlain::Ptr IndexText<StoreType>::applyCtxTypeAndSelect(DataHolder<VectorType>* d, FtCtx& ftCtx, FtDSLQuery&& dsl, bool inTransaction,
 															RankSortType rankSortType, FtMergeStatuses&& statuses,
 															FtUseExternStatuses useExternSt, const RdxContext& rdxCtx) {
-	Selector<VectorType> selector{*d, holder_->cfg_->splitOptions, this->Fields().size(), holder_->cfg_->maxAreasInDoc};
+	Selector<VectorType> selector{*d, holder_->cfg_->splitOptions, this->Fields().Size(), holder_->cfg_->maxAreasInDoc};
 	ftCtx.SetSplitter(this->holder_->GetSplitter());
 
 	switch (ftCtx.Type()) {
@@ -1024,58 +1026,29 @@ IdSetPlain::Ptr IndexText<StoreType>::Select(FtCtx& ftCtx, FtDSLQuery&& dsl, boo
 }
 
 template <typename StoreType>
-SelectKeyResults IndexText<StoreType>::resultFromCache(std::string_view key, FtIdSetCache::Iterator&& it, FtCtx& ftCtx,
-													   RanksHolder::Ptr& ranks) {
-	if (cfg_->logLevel >= LogInfo) [[unlikely]] {
-		logFmt(LogInfo, "Get search results for '{}' in '{}' from cache", key, this->payloadType_ ? this->payloadType_->Name() : "");
-	}
-	assertrx(it.val.ctx);
-	ftCtx.SetData(std::move(it.val.ctx));
-	ranks = ftCtx.RanksPtr();
-	return SelectKeyResult{{SingleSelectKeyResult{std::move(it.val.ids)}}};
-}
-
-template <typename StoreType>
-SelectKeyResults IndexText<StoreType>::doSelectKey(std::string_view key, FtDSLQuery&& dsl, std::optional<IdSetCacheKey>&& ckey,
+SelectKeyResults IndexText<StoreType>::doSelectKey(std::string_view key, FtDSLQuery&& dsl, CachePut cachePut,
 												   FtMergeStatuses&& mergeStatuses, FtUseExternStatuses useExternSt, bool inTransaction,
 												   RankSortType rankSortType, FtCtx& ftCtx, const RdxContext& rdxCtx) {
 	if (cfg_->logLevel >= LogInfo) [[unlikely]] {
 		logFmt(LogInfo, "Searching for '{}' in '{}' {}", key, this->payloadType_ ? this->payloadType_->Name() : "",
-			   ckey ? "(will cache)" : "");
+			   cachePut.key ? "(will cache)" : "");
 	}
 
 	IdSetPlain::Ptr mergedIds = Select(ftCtx, std::move(dsl), inTransaction, rankSortType, std::move(mergeStatuses), useExternSt, rdxCtx);
 	SelectKeyResult res;
 	if (mergedIds) {
-		auto ftCtxDataBase = ftCtx.GetData();
-		bool need_put = (useExternSt == FtUseExternStatuses::No) && ckey.has_value();
-		// count the number of Areas and determine whether the request should be cached
-		if (ftCtx.Type() == FtCtxType::kFtArea && need_put && mergedIds->Size()) {
-			auto ftCtxDataArea = static_ctx_pointer_cast<FtCtxAreaData<Area>>(ftCtxDataBase);
-
-			if (cfg_ && cfg_->maxTotalAreasToCache >= 0) {
-				size_t totalAreas = 0;
-				assertrx_throw(ftCtxDataArea->holders.has_value());
-				// NOLINTNEXTLINE(bugprone-unchecked-optional-access)
-				for (auto& area : ftCtxDataArea->holders.value()) {
-					totalAreas += ftCtxDataArea->area[area.second].GetAreasCount();
+		if (useExternSt == FtUseExternStatuses::No && cachePut.key && mergedIds->Size()) {
+			ftCtx.VisitData([&](auto& data) {
+				const auto ctxSize = data.SizeForCache(cfg_->maxTotalAreasToCache);
+				if (!ctxSize) {
+					return;
 				}
-
-				if (totalAreas > unsigned(cfg_->maxTotalAreasToCache)) {
-					need_put = false;
+				FtIdSetCacheVal value{mergedIds, ftCtx.GetData(), *ctxSize};
+				if (value.ApproximateHeapSize() <= cachePut.maxValueSize) {
+					data.CommitAreas();
+					std::ignore = cache_ft_.Put(*cachePut.key, std::move(value));
 				}
-			}
-			if (need_put && ftCtxDataArea->holders.has_value()) {
-				// NOLINTNEXTLINE(bugprone-unchecked-optional-access)
-				for (auto& area : ftCtxDataArea->holders.value()) {
-					if (auto& aData = ftCtxDataArea->area[area.second]; !aData.IsCommitted()) {
-						aData.Commit();
-					}
-				}
-			}
-		}
-		if (need_put && mergedIds->Size()) {
-			cache_ft_.Put(*ckey, FtIdSetCacheVal{IdSetPlain::Ptr(mergedIds), std::move(ftCtxDataBase)});
+			});
 		}
 
 		res.emplace_back(std::move(mergedIds));
@@ -1109,24 +1082,25 @@ SelectKeyResults IndexText<StoreType>::SelectKey(const VariantArray& keys, CondT
 	dsl.Parse(keys[0].As<p_string>());
 
 	this->build(rdxCtx);
-	bool needPutCache = false;
 	const auto rankSortType = RankSortType(selectCtx.opts.rankSortType);
-	IdSetCacheKey ckey{keys, condition, rankSortType};
-	auto cache_ft = cache_ft_.Get(ckey);
-	FtCtx::Ptr ftCtx = createFtCtx(selectCtx);
-	if (cache_ft.valid) {
-		if (!cache_ft.val.IsInitialized()) {
-			needPutCache = true;
-		} else if (ftCtx->Type() == FtCtxType::kFtArea && (!cache_ft.val.ctx || cache_ft.val.ctx->type != FtCtxType::kFtArea)) {
-			needPutCache = true;
-		} else {
-			// NOLINTNEXTLINE(bugprone-unchecked-optional-access)
-			return resultFromCache(key, std::move(cache_ft), *ftCtx, selectCtx.selectFuncCtx->ranks);
+	const IdSetCacheKey ckey{keys, condition, rankSortType};
+	CachePut cachePut;
+	auto cache_ft = cache_ft_.GetWithDeferredStats(ckey, &cachePut.maxValueSize);
+	auto ftCtx = createFtCtx(selectCtx, cache_ft.val.ctx);
+	const bool cacheHit = cache_ft.valid && cache_ft.val.IsInitialized() && ftCtx.GetData() == cache_ft.val.ctx;
+	cache_ft_.RecordLookupResult(cacheHit);
+	if (cacheHit) {
+		if (cfg_->logLevel >= LogInfo) [[unlikely]] {
+			logFmt(LogInfo, "Get search results for '{}' in '{}' from cache", key, this->payloadType_ ? this->payloadType_->Name() : "");
 		}
+		return SelectKeyResult{{SingleSelectKeyResult{std::move(cache_ft.val.ids)}}};
 	}
 
-	return doSelectKey(key, std::move(dsl), needPutCache ? std::optional{std::move(ckey)} : std::nullopt, FtMergeStatuses{},
-					   FtUseExternStatuses::No, selectCtx.opts.inTransaction, rankSortType, *ftCtx, rdxCtx);
+	if (cache_ft.valid) {
+		cachePut.key = &ckey;
+	}
+	return doSelectKey(key, std::move(dsl), cachePut, FtMergeStatuses{}, FtUseExternStatuses::No, selectCtx.opts.inTransaction,
+					   rankSortType, ftCtx, rdxCtx);
 }
 
 template <typename StoreType>
@@ -1141,9 +1115,9 @@ SelectKeyResults IndexText<StoreType>::SelectKey(const VariantArray& keys, CondT
 	const std::string_view key = keys[0].As<p_string>();
 	dsl.Parse(keys[0].As<p_string>());
 
-	FtCtx::Ptr ftCtx = createFtCtx(selectCtx);
-	return doSelectKey(key, std::move(dsl), std::nullopt, std::move(preselect), FtUseExternStatuses::Yes, selectCtx.opts.inTransaction,
-					   RankSortType(selectCtx.opts.rankSortType), *ftCtx, rdxCtx);
+	auto ftCtx = createFtCtx(selectCtx);
+	return doSelectKey(key, std::move(dsl), {}, std::move(preselect), FtUseExternStatuses::Yes, selectCtx.opts.inTransaction,
+					   RankSortType(selectCtx.opts.rankSortType), ftCtx, rdxCtx);
 }
 
 template <typename StoreType>
@@ -1188,7 +1162,7 @@ void IndexText<StoreType>::commitFulltextImpl() {
 		auto tm1 = system_clock_w::now();
 
 		std::vector<VDocWordCounts> vdocsWordsCountsByFields;
-		holder_->Process(vdocsTexts, vdocsToIndex, vdocs_.size(), NumDeletedDocs(), Fields().size(), vdocsWordsCountsByFields,
+		holder_->Process(vdocsTexts, vdocsToIndex, vdocs_.size(), NumDeletedDocs(), Fields().Size(), vdocsWordsCountsByFields,
 						 !*this->opts_.IsDense());
 		for (size_t idx = 0; idx < vdocsToIndex.size(); ++idx) {
 			const uint32_t vdocId = vdocsToIndex[idx].vdocId;
@@ -1226,14 +1200,14 @@ void IndexText<StoreType>::commitFulltextImpl() {
 	}
 }
 
-std::unique_ptr<Index> IndexText_New(const IndexDef& idef, PayloadType&& payloadType, FieldsSet&& fields,
+std::unique_ptr<Index> IndexText_New(const IndexDef& idef, PayloadType&& payloadType, FieldsSet&& fields, const TagsMatcher& tm,
 									 const NamespaceCacheConfigData& cacheCfg) {
 	if (idef.IndexType() == IndexFastFT) {
-		return std::make_unique<IndexText<key_string>>(idef, std::move(payloadType), std::move(fields), cacheCfg);
+		return std::make_unique<IndexText<key_string>>(idef, std::move(payloadType), std::move(fields), tm, cacheCfg);
 	}
 
 	if (idef.IndexType() == IndexCompositeFastFT) {
-		return std::make_unique<IndexText<PayloadValue>>(idef, std::move(payloadType), std::move(fields), cacheCfg);
+		return std::make_unique<IndexText<PayloadValue>>(idef, std::move(payloadType), std::move(fields), tm, cacheCfg);
 	}
 
 	throw_as_assert;

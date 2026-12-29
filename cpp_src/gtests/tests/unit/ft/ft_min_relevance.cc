@@ -1,4 +1,3 @@
-#include <gtest/gtest-param-test.h>
 #include "ft_api.h"
 
 namespace reindexer_tests {

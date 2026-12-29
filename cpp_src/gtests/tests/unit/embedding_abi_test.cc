@@ -11,6 +11,7 @@
 #include <thread>
 #include <vector>
 #include "core/embedding/rx_embed.h"
+#include "gtests/tests/unit/embedder_fixtures.h"
 
 #ifndef _WIN32
 #include <dlfcn.h>
@@ -565,29 +566,13 @@ TEST_F(EmbeddingAbi, MetadataTheModuleMustRefuse) {
 	// The stub has to refuse exactly what the module refuses, otherwise a test can pass here and fail against the real thing.
 	ASSERT_NO_FATAL_FAILURE(initialize());
 	const rx_embed_load_options options = loadOptions();
-	const struct {
-		const char* fixture;
-		rx_embed_status expected;
-	} cases[] = {
-		{"invalid_pooling", RX_EMBED_ERR_MODEL_INVALID},
-		{"invalid_truncation", RX_EMBED_ERR_MODEL_INVALID},
-		{"invalid_padding", RX_EMBED_ERR_MODEL_INVALID},
-		{"missing_graph_file", RX_EMBED_ERR_MODEL_INVALID},
-		{"missing_tokenizer_file", RX_EMBED_ERR_MODEL_INVALID},
-		{"missing_graph_output", RX_EMBED_ERR_MODEL_INVALID},
-		{"missing_normalize", RX_EMBED_ERR_MODEL_INVALID},
-		{"missing_input_role", RX_EMBED_ERR_MODEL_INVALID},
-		{"duplicate_input_roles", RX_EMBED_ERR_MODEL_INVALID},
-		// Each half is legal on its own; only the combination is refused, and with a different status.
-		{"cls_with_left_padding", RX_EMBED_ERR_MODEL_UNSUPPORTED},
-	};
-	for (const auto& item : cases) {
+	for (const auto& fixture : reindexer_tests::kRefusedMetadataFixtures) {
 		rx_embed_model* model = kHandleSentinel;
 		std::memset(err_, 0, sizeof(err_));
-		const std::string path = modelPath(item.fixture);
-		EXPECT_EQ(api_->model_load(path.c_str(), &options, &model, err_, sizeof(err_)), item.expected) << item.fixture;
-		EXPECT_EQ(model, kHandleSentinel) << item.fixture;
-		EXPECT_GT(std::strlen(err_), 0u) << item.fixture << " must name the field it refused";
+		const std::string path = modelPath(fixture.name);
+		EXPECT_EQ(api_->model_load(path.c_str(), &options, &model, err_, sizeof(err_)), fixture.status) << fixture.name;
+		EXPECT_EQ(model, kHandleSentinel) << fixture.name;
+		EXPECT_GT(std::strlen(err_), 0u) << fixture.name << " must name the field it refused";
 	}
 }
 

@@ -3,6 +3,7 @@
 #include "cluster/consts.h"
 #include "cluster/stats/replicationstats.h"
 #include "core/query/query.h"
+#include "core/rdxcontext.h"
 #include "core/system_ns_names.h"
 #include "coroutine/waitgroup.h"
 #include "estl/gift_str.h"
@@ -33,16 +34,17 @@ client::ReindexerConfig makeClientConfig(const ReplThreadConfig& config) {
 }
 
 // Expects the connected client
-void probeNode(NodeProbe& probe, const DSN& dsn) noexcept {
+void probeNode(NodeProbe& probe, const DSN& dsn, const IRdxCancelContext* ctx) noexcept {
 	try {
-		probe.err = probe.client.Status(true);
+		auto client{probe.client.WithContext(ctx)};
+		probe.err = client.Status(true);
 		if (!probe.err.ok()) {
 			return;
 		}
 		probe.reachable = true;
-		probe.err = CheckClusterTargetCompatibility(probe.client, dsn);
+		probe.err = CheckClusterTargetCompatibility(client, dsn);
 		if (probe.err.ok()) {
-			probe.err = probe.client.GetRaftInfo(probe.info);
+			probe.err = client.GetRaftInfo(probe.info);
 		}
 	} catch (std::exception& e) {
 		probe.err = Error(e);
@@ -106,7 +108,15 @@ Error checkClusterStats(const ReplicationStats& stats, std::span<const DSN> dsns
 
 Expected<size_t> ValidateClusterTarget(net::ev::dynamic_loop& loop, const ReplThreadConfig& config, std::span<const DSN> dsns) noexcept {
 	try {
-		const auto clientConfig = makeClientConfig(config);
+		return ValidateClusterTarget(loop, makeClientConfig(config), config.ClusterID, dsns, nullptr);
+	} catch (const std::exception& e) {
+		return Unexpected(Error(e));
+	}
+}
+
+Expected<size_t> ValidateClusterTarget(net::ev::dynamic_loop& loop, const client::ReindexerConfig& clientConfig, int clusterId,
+									   std::span<const DSN> dsns, const IRdxCancelContext* ctx) noexcept {
+	try {
 		std::vector<NodeProbe> probes;
 		probes.reserve(dsns.size());
 		auto stopClients = MakeScopeGuard([&probes]() noexcept {
@@ -116,18 +126,34 @@ Expected<size_t> ValidateClusterTarget(net::ev::dynamic_loop& loop, const ReplTh
 		});
 
 		// Connect does not perform any network requests, so it is called before the probing coroutines' start
-		const auto connectOpts = client::ConnectOpts().WithExpectedClusterID(config.ClusterID);
+		const auto connectOpts = client::ConnectOpts().WithExpectedClusterID(clusterId);
 		for (const auto& dsn : dsns) {
 			auto& probe = probes.emplace_back(clientConfig);
 			probe.err = probe.client.Connect(dsn, loop, connectOpts);
 		}
+		// Reserve half of the remaining time for stats checking and role reset.
+		std::optional<RdxDeadlineContext> probeDeadline;
+		if (const auto remaining{ctx ? ctx->GetRemainingTimeout() : std::nullopt}; remaining.has_value()) {
+			probeDeadline.emplace(RdxDeadlineContext::ClockT::now() + *remaining / 2, ctx);
+		}
+		const auto probeAt = [&](size_t i) noexcept { probeNode(probes[i], dsns[i], probeDeadline ? &*probeDeadline : ctx); };
 		coroutine::wait_group wg;
-		for (size_t i = 0; i < dsns.size(); ++i) {
-			if (probes[i].err.ok()) {
-				loop.spawn(wg, [&probe = probes[i], &dsn = dsns[i]]() noexcept { probeNode(probe, dsn); });
+		Error spawnError;
+		try {
+			for (size_t i = 0; i < dsns.size(); ++i) {
+				if (probes[i].err.ok()) {
+					loop.spawn(wg, [&probeAt, i]() noexcept { probeAt(i); });
+				}
 			}
+		} catch (const std::exception& e) {
+			spawnError = Error{e};
+		} catch (...) {
+			spawnError = Error{errSystem, "Unable to schedule secondary cluster probes"};
 		}
 		wg.wait();
+		if (!spawnError.ok()) {
+			return Unexpected(std::move(spawnError));
+		}
 
 		std::optional<size_t> leaderIdx;
 		Error lastNetworkErr;
@@ -152,7 +178,8 @@ Expected<size_t> ValidateClusterTarget(net::ev::dynamic_loop& loop, const ReplTh
 									lastNetworkErr.ok() ? "" : ". Last network error: ", lastNetworkErr.what()));
 		}
 
-		auto stats = getClusterStats(probes[*leaderIdx].client);
+		auto leader{probes[*leaderIdx].client.WithContext(ctx)};
+		auto stats = getClusterStats(leader);
 		if (!stats) {
 			return Unexpected(Error(stats.error().code(), "Unable to get secondary cluster's stats from '{}': {}", dsns[*leaderIdx],
 									stats.error().what()));

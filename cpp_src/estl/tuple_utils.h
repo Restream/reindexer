@@ -1,5 +1,9 @@
 #pragma once
 
+#include <cstddef>
+#include <tuple>
+#include <utility>
+
 namespace reindexer {
 
 template <typename T, size_t... I>

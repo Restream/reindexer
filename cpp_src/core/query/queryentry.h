@@ -22,6 +22,7 @@
 namespace reindexer {
 
 class Query;
+struct IndexOpts;
 
 namespace builders {
 class JsonBuilder;
@@ -59,6 +60,7 @@ public:
 	int IndexNo() const noexcept { return idxNo_; }
 	bool IsFieldIndexed() const noexcept { return idxNo_ >= 0; }
 	bool FieldsHaveBeenSet() const noexcept { return idxNo_ != IndexValueType::NotSet; }
+	bool IsArrayIndex() const noexcept { return *isArrayIndex_; }
 	const FieldsSet& Fields() const& noexcept { return fieldsSet_; }
 	const std::string& FieldName() const& noexcept { return fieldName_; }
 	KeyValueType FieldType() const noexcept { return fieldType_; }
@@ -67,7 +69,7 @@ public:
 	bool HaveEmptyField() const;
 	void SetField(FieldsSet&& fields) &;
 	void SetIndexData(int idxNo, std::string_view idxName, FieldsSet&& fields, KeyValueType fieldType, KeyValueType selectType,
-					  CompositeTypesVecT&& compositeFieldsTypes) &;
+					  IsArray isArrayIndex, CompositeTypesVecT&& compositeFieldsTypes) &;
 
 	QueryField& operator=(const QueryField&) = delete;
 	auto Fields() const&& = delete;
@@ -80,6 +82,7 @@ private:
 	FieldsSet fieldsSet_;
 	KeyValueType fieldType_{KeyValueType::Undefined{}};
 	KeyValueType selectType_{KeyValueType::Undefined{}};
+	IsArray isArrayIndex_{IsArray_False};
 	CompositeTypesVecT compositeFieldsTypes_;
 };
 
@@ -93,6 +96,8 @@ template <VerifyQueryEntryFlags = VerifyQueryEntryFlags::null>
 void VerifyQueryEntryValues(CondType, const VariantArray&);
 extern template void VerifyQueryEntryValues<VerifyQueryEntryFlags::null>(CondType, const VariantArray&);
 extern template void VerifyQueryEntryValues<VerifyQueryEntryFlags::ignoreEmptyValues>(CondType, const VariantArray&);
+
+void ThrowIfRangeRightFieldIsNotArray(const QueryField& field, const IndexOpts* indexOpts, ErrorCode code = errQueryExec);
 
 class [[nodiscard]] QueryEntry : private QueryField {
 public:
@@ -144,6 +149,7 @@ public:
 	const VariantArray& Values() const& noexcept { return values_; }
 	VariantArray&& Values() && noexcept { return std::move(values_); }
 	auto UpdatableValues() & noexcept { return VerifyingUpdater<QueryEntry, VariantArray, &QueryEntry::values_>{*this}; }
+	void HoldStrings();
 	IsDistinct Distinct() const noexcept { return distinct_; }
 	IsForcedSortOptEntry ForcedSortOptEntry() const noexcept { return forcedSortOptEntry_; }
 	void Distinct(IsDistinct d) noexcept { distinct_ = d; }
@@ -441,6 +447,7 @@ public:
 
 	const VariantArray& LeftValues() const& noexcept { return leftValues_; }
 	const VariantArray& Values() const& noexcept { return values_; }
+	void HoldStrings();
 
 	bool UsesNow() const noexcept {
 		return (leftKind_ == LeftKind::Arithmetic && leftExpr_.UsesNow()) || (rightKind_ == RightKind::Arithmetic && rightExpr_.UsesNow());
@@ -628,7 +635,10 @@ public:
 	size_t QueryIndex() const noexcept { return queryIndex_; }
 	SubQueryType GetSubqueryType() const noexcept { return subqueryType_; }
 	const VariantArray& Values() const& noexcept { return values_; }
-	bool ApplySubqueryValues(const VariantArray& subqueryValues) const;
+	VariantArray&& Values() && noexcept { return std::move(values_); }
+	void ReplaceValue(size_t i, Variant&& value) noexcept { values_[i] = std::move(value); }
+	bool RemoveNullValues();
+	bool ApplySubqueryValues(const VariantArray& subqueryValues, const CollateOpts&, IsIndexed) const;
 	bool operator==(const SubQueryEntry& other) const noexcept {
 		return subqueryType_ == other.subqueryType_ && condition_ == other.condition_ && queryIndex_ == other.queryIndex_ &&
 			   values_.RelaxCompare<WithString::Yes, NotComparable::Return, kDefaultNullsHandling>(other.values_) == ComparationResult::Eq;
@@ -892,7 +902,7 @@ public:
 	}
 	bool ContainsKnnCondition() const noexcept;
 	static bool CheckIfSatisfyCondition(const VariantArray& lValues, CondType, const VariantArray& rValues,
-										const CollateOpts& collate = CollateOpts{});
+										const CollateOpts& collate = CollateOpts{}, IsIndexed = IsIndexed_True);
 	template <JoinConditionInsertionDirection>
 	size_t InsertConditionsFromOnConditions(size_t position, const h_vector<QueryJoinEntry, 1>& joinEntries,
 											const QueryEntries& joinedQueryEntries, size_t joinedQueryNo,

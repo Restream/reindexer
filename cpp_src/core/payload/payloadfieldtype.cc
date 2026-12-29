@@ -1,5 +1,4 @@
 #include "payloadfieldtype.h"
-#include <sstream>
 #include "core/embedding/embedder.h"
 #include "core/embedding/embedderscache.h"
 #include "core/embedding/protocol/iembed_protocol.h"
@@ -112,19 +111,6 @@ size_t PayloadFieldType::ElemSizeof() const noexcept {
 			assertrx(0);
 			abort();
 		});
-}
-
-std::string PayloadFieldType::ToString() const {
-	std::stringstream ss;
-	ss << "{ type: " << type_.Name() << ", name: " << name_ << ", jsonpaths: [";
-	for (auto jit = jsonPaths_.cbegin(); jit != jsonPaths_.cend(); ++jit) {
-		if (jit != jsonPaths_.cbegin()) {
-			ss << ", ";
-		}
-		ss << *jit;
-	}
-	ss << "] }";
-	return ss.str();
 }
 
 void PayloadFieldType::createEmbedders(std::string_view nsName, const std::optional<FloatVectorIndexOpts::EmbeddingOpts>& embeddingOpts,

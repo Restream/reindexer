@@ -7,7 +7,7 @@ namespace reindexer {
 
 class [[nodiscard]] RelaxedAllSet {
 public:
-	explicit RelaxedAllSet(const VariantArray& values) : values_{values} { values_.EnsureHold(); }
+	explicit RelaxedAllSet(const VariantArray& values) : values_{values} {}
 
 	const VariantArray& Values() const noexcept { return values_; }
 

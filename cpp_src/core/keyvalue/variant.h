@@ -1,6 +1,7 @@
 #pragma once
 
 #include <optional>
+#include "core/payload/fieldsset.h"
 
 #include "core/definitions/collateopts.h"
 #include "core/key_value_type.h"
@@ -15,7 +16,6 @@
 namespace reindexer {
 
 class PayloadType;
-class FieldsSet;
 class VariantArray;
 class Uuid;
 class Variant;
@@ -377,6 +377,13 @@ public:
 		isArrayValue = isObjectValue = false;
 		Base::clear<FreeHeapMemory>();
 	}
+	size_t HeldHeapSize() const noexcept {
+		size_t bytes = heap_size();
+		for (const Variant& v : *this) {
+			bytes += v.HeldHeapSize();
+		}
+		return bytes;
+	}
 	size_t Hash() const noexcept {
 		size_t ret = this->size();
 		for (auto& v : *this) {
@@ -417,6 +424,11 @@ public:
 			return Compare<NotComparable::Return, nullsHandling>(other, opts);
 		} catch (...) {
 			return ComparationResult::NotComparable;
+		}
+	}
+	void EnsureUTF8() const {
+		for (const Variant& v : *this) {
+			v.EnsureUTF8();
 		}
 	}
 	void EnsureHold() {

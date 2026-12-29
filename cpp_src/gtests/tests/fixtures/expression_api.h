@@ -1,6 +1,5 @@
 #pragma once
 
-#include "core/query/expression/arithmetic_expression.h"
 #include "reindexer_api.h"
 
 namespace reindexer_tests {

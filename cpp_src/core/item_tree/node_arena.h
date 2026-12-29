@@ -198,7 +198,8 @@ private:
 
 	[[nodiscard]] Slab* addSlab() {
 		void* memory = arena_.Allocate(sizeof(Slab), alignof(Slab));
-		auto* slab = std::construct_at(static_cast<Slab*>(memory));
+		// Default-initialize the slab so its unused storage is left untouched.
+		auto* slab = ::new (memory) Slab;
 		if (current_) {
 			current_->next = slab;
 		} else {

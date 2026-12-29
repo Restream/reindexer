@@ -1,9 +1,29 @@
 #include "reindexer_api.h"
+#include "core/cjson/jsonbuilder.h"
 #include "core/system_ns_names.h"
+#include "tools/serilize/wrserializer.h"
 
 namespace reindexer_tests {
 
 using namespace reindexer;
+
+void ReindexerApi::TurnOnJoinCache(std::string_view nsName, std::string_view mode) {
+	WrSerializer ser;
+	JsonBuilder jb(ser);
+
+	jb.Put("type", "namespaces");
+	auto nsArray = jb.Array("namespaces");
+	auto ns = nsArray.Object();
+	ns.Put("namespace", nsName);
+	ns.Put("log_level", "none");
+	ns.Put("join_cache_mode", mode);
+	ns.Put("start_copy_policy_tx_size", 10000);
+	ns.End();
+	nsArray.End();
+	jb.End();
+
+	rt.UpsertJSON(kConfigNamespace, ser.Slice());
+}
 
 void ReindexerApi::initializeDefaultNs() {
 	rt.OpenNamespace(default_namespace, StorageOpts().Enabled());

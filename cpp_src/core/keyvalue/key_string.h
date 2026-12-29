@@ -4,7 +4,6 @@
 #include <cstddef>
 #include <cstring>
 #include <limits>
-#include <new>
 #include <string_view>
 #include "estl/fast_hash_traits.h"
 

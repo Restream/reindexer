@@ -1,7 +1,11 @@
 #pragma once
 
-#include <string_view>
 #include "spdlog/spdlog.h"
+
+// Thanks to windows.h include (spdlog)
+#ifdef DELETE
+#undef DELETE
+#endif
 
 namespace reindexer_server {
 

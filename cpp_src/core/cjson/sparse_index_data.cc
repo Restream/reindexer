@@ -5,11 +5,11 @@ namespace reindexer {
 
 SparseIndexData::SparseIndexData(std::string n, IndexType idxType, KeyValueType t, IsArray a, const FieldsSet& fs)
 	: name{std::move(n)}, dataType{t}, indexType{idxType}, isArray{a} {
-	assertrx(fs.size() > 0);
-	paths.reserve(fs.size());
-	for (size_t i = 0, s = fs.size(); i < s; ++i) {
-		assertrx(fs[i] == SetByJsonPath);
-		paths.push_back(fs.getTagsPath(i));
+	assertrx(fs.Size() > 0);
+	assertrx(fs.Paths().size() == fs.Size());
+	paths.reserve(fs.Size());
+	for (const auto& path : fs.Paths()) {
+		paths.push_back(path);
 	}
 }
 

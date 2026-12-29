@@ -100,6 +100,13 @@ public:
 	Iterator cbegin() const noexcept { return data_.cbegin(); }
 	Iterator cend() const noexcept { return data_.cend(); }
 	size_t size() const noexcept { return data_.size(); }
+	size_t approximate_heap_size() const noexcept {
+		size_t size = data_.capacity() * sizeof(StoringType);
+		for (const auto& index : indexes_) {
+			size += index.capacity() * sizeof(index.front());
+		}
+		return size;
+	}
 
 private:
 	StoreType data_;
@@ -121,6 +128,7 @@ public:
 	using Base::insert;
 	using Base::find;
 	using Base::size;
+	using Base::approximate_heap_size;
 	using typename Base::Iterator;
 	// NOLINTNEXTLINE (bugprone-return-const-ref-from-parameter)
 	static const typename Base::KeyType& getKey(const typename Base::StoringType& v) noexcept { return v; }

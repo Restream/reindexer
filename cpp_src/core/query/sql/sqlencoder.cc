@@ -382,6 +382,26 @@ static void dumpSqlValues(WrSerializer& ser, auto& formatter, const VariantArray
 	}
 }
 
+static void dumpDWithinArguments(WrSerializer& ser, const VariantArray& values, bool stripArgs) {
+	if (stripArgs) {
+		ser << ", ?, ?)";
+		return;
+	}
+	if (values.size() != 2) [[unlikely]] {
+		throw Error(errParams, "Within-condition must contain exactly 2 elements, but {} was provided", values.size());
+	}
+	Point point;
+	double distance;
+	if (values[0].Type().Is<KeyValueType::Tuple>()) {
+		point = values[0].As<Point>();
+		distance = values[1].As<double>();
+	} else {
+		point = values[1].As<Point>();
+		distance = values[0].As<double>();
+	}
+	ser << ", ST_GeomFromText('POINT(" << point.X() << ' ' << point.Y() << ")'), " << distance << ')';
+}
+
 template <NeedQuote needQuote, FunctionAsString functionAsString = FunctionAsString::No>
 static void dumpCondWithValues(WrSerializer& ser, auto& formatter, std::string_view fieldName, CondType cond, const VariantArray& values,
 							   bool stripArgs) {
@@ -389,23 +409,7 @@ static void dumpCondWithValues(WrSerializer& ser, auto& formatter, std::string_v
 		case CondDWithin:
 			ser << "ST_DWithin(";
 			indexToSql<needQuote>(fieldName, ser);
-			if (stripArgs) {
-				ser << ", ?, ?)";
-			} else {
-				if (values.size() != 2) [[unlikely]] {
-					throw Error(errParams, "Within-condition must contain exactly 2 elements, but {} was provided", values.size());
-				}
-				Point point;
-				double distance;
-				if (values[0].Type().Is<KeyValueType::Tuple>()) {
-					point = values[0].As<Point>();
-					distance = values[1].As<double>();
-				} else {
-					point = values[1].As<Point>();
-					distance = values[0].As<double>();
-				}
-				ser << ", ST_GeomFromText('POINT(" << point.X() << ' ' << point.Y() << ")'), " << distance << ')';
-			}
+			dumpDWithinArguments(ser, values, stripArgs);
 			break;
 		case CondAny:
 		case CondEmpty:
@@ -521,6 +525,15 @@ void SQLEncoder<Formatter>::dumpWhereEntries(QueryEntries::const_iterator from, 
 			[&](const SubQueryEntry& sqe) {
 				if (sqe.GetSubqueryType() == SubQueryEntry::SubQueryType::Right) {
 					dumpSubqueryAndSide(sqe, [&] { dumpSqlValues(ser, formatter_, sqe.Values(), stripArgs); });
+					return;
+				}
+				if (sqe.Condition() == CondDWithin) {
+					ser << "ST_DWithin(";
+					{
+						const auto parenthesisGuard = formatter_.OpenParenthesis();
+						SQLEncoder{Impl(query_.SubQueries()[sqe.QueryIndex()]), formatter_}.DumpSQL(stripArgs);
+					}
+					dumpDWithinArguments(ser, sqe.Values(), stripArgs);
 					return;
 				}
 				{

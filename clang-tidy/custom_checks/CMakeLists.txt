@@ -13,9 +13,6 @@ message(STATUS "LLVM found: ${LLVM_DIR}")
 message(STATUS "Clang found: ${Clang_DIR}")
 
 add_definitions(${LLVM_DEFINITIONS})
-include_directories(${LLVM_INCLUDE_DIRS})
-include_directories(${CLANG_INCLUDE_DIRS})
-include_directories(${PROJECT_SOURCE_DIR}/src)
 
 file (
   GLOB_RECURSE
@@ -24,6 +21,11 @@ file (
 )
 
 add_library(${TARGET} MODULE ${SRCS})
+target_include_directories(${TARGET} PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_include_directories(${TARGET} SYSTEM PRIVATE
+    ${LLVM_INCLUDE_DIRS}
+    ${CLANG_INCLUDE_DIRS}
+)
 
 target_link_libraries(${TARGET}
     clangTidy

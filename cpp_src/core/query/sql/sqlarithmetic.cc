@@ -1,7 +1,7 @@
 #include "sqlarithmetic.h"
 #include <algorithm>
 #include <cctype>
-#include "core/formatters/tokenizer_range.h"
+#include "core/formatters/tokenizer_range_fmt.h"
 
 namespace reindexer {
 
@@ -41,20 +41,22 @@ bool isArithmeticOperandTerminator(const Token& tok) noexcept {
 	return false;
 }
 
-// Expects that '(' is already consumed. Returns false if the end of the query was reached first
-bool skipToClosingBracket(Tokenizer& parser) {
+// Expects that the opening bracket is already consumed. Returns false if the end of the query was reached first
+bool skipToClosingBracket(Tokenizer& parser, std::string_view open, std::string_view close) {
 	for (int depth = 1;;) {
 		const auto tok = parser.NextToken(kArithmeticTokFlags);
 		if (tok.Type() == TokenEnd) {
 			return false;
 		}
-		if (isSymbol(tok, "("sv)) {
+		if (isSymbol(tok, open)) {
 			++depth;
-		} else if (isSymbol(tok, ")"sv) && --depth == 0) {
+		} else if (isSymbol(tok, close) && --depth == 0) {
 			return true;
 		}
 	}
 }
+
+bool skipToClosingBracket(Tokenizer& parser) { return skipToClosingBracket(parser, "("sv, ")"sv); }
 
 bool isReservedFieldName(const Token& tok) noexcept {
 	return tok.IsKeyword("select"sv) || tok.IsKeyword("not"sv) || tok.IsKeyword("equal_position"sv);
@@ -145,23 +147,28 @@ BracketContent bracketContent(Tokenizer& parser) noexcept {
 			return BracketContent::NotBracket;
 		}
 		parser.SkipToken(kArithmeticTokFlags);
-		if (isBareSqlLiteral(parser.PeekToken(kArithmeticTokFlags)) && isSymbol(parser.PeekSecondToken(kArithmeticTokFlags), ")"sv)) {
+		const auto first = parser.PeekToken(kArithmeticTokFlags);
+		if (isSymbol(first, "{"sv)) {
+			return BracketContent::ValueList;
+		}
+		if (isBareSqlLiteral(first) && isSymbol(parser.PeekSecondToken(kArithmeticTokFlags), ")"sv)) {
 			return BracketContent::SingleLiteral;
 		}
-		for (int depth = 1; depth > 0;) {
+		for (;;) {
 			const auto tok = parser.NextToken(kArithmeticTokFlags);
 			if (tok.Type() == TokenEnd) {
 				return BracketContent::Unclosed;
 			}
-			if (isSymbol(tok, "("sv)) {
-				++depth;
-			} else if (isSymbol(tok, ")"sv)) {
-				--depth;
-			} else if (depth == 1 && isSymbol(tok, ","sv)) {
+			if (isSymbol(tok, ","sv)) {
 				return BracketContent::ValueList;
 			}
+			if (isSymbol(tok, ")"sv)) {
+				return BracketContent::Operand;
+			}
+			if (isSymbol(tok, "("sv) && !skipToClosingBracket(parser)) {
+				return BracketContent::Unclosed;
+			}
 		}
-		return BracketContent::Operand;
 	} catch (const std::exception&) {
 		return BracketContent::InvalidToken;
 	}
@@ -257,44 +264,28 @@ bool isArithmeticValueBracket(Tokenizer& parser) noexcept {
 		parser.SkipToken(kArithmeticTokFlags);
 		bool arithmetic = false;
 		bool afterPrimary = false;
-		for (int depth = 1;;) {
+		for (;;) {
 			const auto tok = parser.NextToken(kArithmeticTokFlags);
-			if (tok.Type() == TokenEnd) {
+			if (tok.Type() == TokenEnd || isSymbol(tok, ","sv)) {
 				return false;
 			}
-			if (isSymbol(tok, "("sv)) {
-				arithmetic = arithmetic || depth == 1;
-				afterPrimary = false;
-				++depth;
-				continue;
-			}
 			if (isSymbol(tok, ")"sv)) {
-				if (--depth == 0) {
-					break;
-				}
-				afterPrimary = true;
-				continue;
+				break;
 			}
-			if (depth > 1) {
+			if (isSymbol(tok, "("sv)) {
+				if (!skipToClosingBracket(parser)) {
+					return false;
+				}
+				arithmetic = true;
+				afterPrimary = true;
 				continue;
 			}
 			if (isSymbol(tok, "{"sv)) {
-				for (int braces = 1; braces > 0;) {
-					const auto inner = parser.NextToken(kArithmeticTokFlags);
-					if (inner.Type() == TokenEnd) {
-						return false;
-					}
-					if (isSymbol(inner, "{"sv)) {
-						++braces;
-					} else if (isSymbol(inner, "}"sv)) {
-						--braces;
-					}
+				if (!skipToClosingBracket(parser, "{"sv, "}"sv)) {
+					return false;
 				}
 				afterPrimary = true;
 				continue;
-			}
-			if (isSymbol(tok, ","sv)) {
-				return false;
 			}
 			if (isArithmeticOperator(tok)) {
 				arithmetic = arithmetic || afterPrimary;

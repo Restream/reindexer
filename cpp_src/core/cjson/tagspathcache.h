@@ -2,6 +2,7 @@
 
 #include <stdlib.h>
 #include <memory>
+#include <optional>
 #include <span>
 #include "core/enums.h"
 #include "core/key_value_type.h"

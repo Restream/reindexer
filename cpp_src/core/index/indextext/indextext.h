@@ -12,7 +12,6 @@
 #include "estl/algorithm.h"
 #include "estl/marked_mutex.h"
 #include "estl/shared_mutex.h"
-#include "fieldsgetter.h"
 #include "vendor/sparse-map/sparse_set.h"
 
 namespace reindexer {
@@ -218,7 +217,8 @@ class [[nodiscard]] IndexText : public Index {
 	using Base = Index;
 
 public:
-	IndexText(const IndexDef& idef, PayloadType&& payloadType, FieldsSet&& fields, const NamespaceCacheConfigData& cacheCfg);
+	IndexText(const IndexDef& idef, PayloadType&& payloadType, FieldsSet&& fields, const TagsMatcher&,
+			  const NamespaceCacheConfigData& cacheCfg);
 
 	bool HoldsStrings() const noexcept override { return std::is_same_v<StoreType, key_string>; }
 
@@ -387,14 +387,18 @@ private:
 
 	using Mutex = MarkedMutex<shared_timed_mutex, MutexMark::IndexText>;
 
-	IndexText(const IndexText<StoreType>& other, IndexCloneKind kind);
-	SelectKeyResults doSelectKey(std::string_view key, FtDSLQuery&&, std::optional<IdSetCacheKey>&&, FtMergeStatuses&&,
-								 FtUseExternStatuses useExternSt, bool inTransaction, RankSortType, FtCtx&, const RdxContext&);
+	struct [[nodiscard]] CachePut {
+		const IdSetCacheKey* key = nullptr;
+		size_t maxValueSize = 0;
+	};
 
-	SelectKeyResults resultFromCache(std::string_view key, FtIdSetCache::Iterator&&, FtCtx&, RanksHolder::Ptr&);
+	IndexText(const IndexText<StoreType>& other, IndexCloneKind kind);
+	SelectKeyResults doSelectKey(std::string_view key, FtDSLQuery&&, CachePut, FtMergeStatuses&&, FtUseExternStatuses useExternSt,
+								 bool inTransaction, RankSortType, FtCtx&, const RdxContext&);
+
 	void build(const RdxContext& rdxCtx);
 
-	void initSearchers();
+	void initSearchers(const TagsMatcher&);
 
 	template <typename MergeType>
 	IdSetPlain::Ptr afterSelect(FtCtx& fctx, MergeType&& mergeData, RankSortType, FtMergeStatuses&& statuses, FtUseExternStatuses);
@@ -508,7 +512,7 @@ private:
 	VDocSetType vdocSet_;
 };
 
-std::unique_ptr<Index> IndexText_New(const IndexDef& idef, PayloadType&& payloadType, FieldsSet&& fields,
+std::unique_ptr<Index> IndexText_New(const IndexDef& idef, PayloadType&& payloadType, FieldsSet&& fields, const TagsMatcher&,
 									 const NamespaceCacheConfigData& cacheCfg);
 
 }  // namespace reindexer

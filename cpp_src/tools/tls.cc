@@ -1,8 +1,11 @@
 #include "tls.h"
+#include "tools/errors.h"
+
+#ifdef WITH_OPENSSL
 #include "net/ev/ev.h"
 #include "tools/crypt.h"
-#include "tools/errors.h"
 #include "tools/logger.h"
+#endif	// WITH_OPENSSL
 
 namespace reindexer::openssl {
 #ifdef WITH_OPENSSL

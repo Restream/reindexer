@@ -1,7 +1,7 @@
 #pragma once
 
 #include <string>
-#include "estl/fast_hash_set.h"
+#include "hopscotch/hopscotch_sc_set.h"
 #include "tools/stringstools.h"
 
 namespace reindexer {

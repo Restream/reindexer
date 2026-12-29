@@ -1,7 +1,6 @@
 #include "types.h"
 
 #include <iostream>
-#include <vector>
 #include "core/key_value_type.h"
 
 namespace reindexer_tests {

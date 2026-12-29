@@ -11,6 +11,7 @@
 namespace reindexer {
 
 class Embedder;
+class BackgroundNamespaceDeleter;
 
 class [[nodiscard]] Namespace {
 	template <auto fn, typename... Args>
@@ -53,7 +54,7 @@ class [[nodiscard]] Namespace {
 
 				auto wlck = ns->dataWLock(nsCtx.rdxContext);
 				cg.Reset();
-				qr.AddNamespace(ns, true);
+				ns->retainForResults(qr);
 				std::shared_ptr<const FieldsFilter> allFieldsFilter;
 				if (ns->haveFloatVectorsIndexes()) {
 					allFieldsFilter = FieldsFilter::AllFieldsPtr();
@@ -87,9 +88,10 @@ class [[nodiscard]] Namespace {
 public:
 	using Ptr = shared_ptr<Namespace>;
 
-	Namespace(const std::string& name, std::optional<int32_t> stateToken, cluster::IDataSyncer& clusterManager, UpdatesObservers& observers,
-			  const std::shared_ptr<EmbeddersCache>& embeddersCache)
-		: ns_(make_intrusive<NamespaceImpl>(name, std::move(stateToken), clusterManager, observers, embeddersCache)) {}
+	Namespace(const std::string& name, std::optional<int32_t> stateToken, cluster::IDataSyncer& clusterManager,
+			  BackgroundNamespaceDeleter& bgDeleter, UpdatesObservers& observers, const std::shared_ptr<EmbeddersCache>& embeddersCache)
+		: ns_(make_intrusive<NamespaceImpl>(name, std::move(stateToken), clusterManager, observers, embeddersCache)),
+		  bgDeleter_(bgDeleter) {}
 
 	void CommitTransaction(LocalTransaction& tx, LocalQueryResults& result, const NsContext& ctx);
 	NamespaceName GetName(const RdxContext& ctx) const { return nsFuncWrapper<&NamespaceImpl::GetName>(ctx); }
@@ -205,7 +207,9 @@ public:
 	void ResetClusterOperationStatus(int expectedLeaderId, const RdxContext& ctx) {
 		nsFuncWrapper<&NamespaceImpl::ResetClusterOperationStatus>(expectedLeaderId, ctx);
 	}
-	void SetIsPrimary(IsPrimary isPrimary, const RdxContext& ctx) { nsFuncWrapper<&NamespaceImpl::SetIsPrimary>(isPrimary, ctx); }
+	void SetIsPrimary(IsPrimary isPrimary, const RdxContext& ctx, int sourceServerId = -1) {
+		nsFuncWrapper<&NamespaceImpl::SetIsPrimary>(isPrimary, ctx, sourceServerId);
+	}
 	void GetSnapshot(Snapshot& snapshot, const SnapshotOpts& opts, const RdxContext& ctx) {
 		nsFuncWrapper<&NamespaceImpl::GetSnapshot>(snapshot, opts, ctx);
 	}
@@ -288,9 +292,10 @@ private:
 		lock_guard lck(nsPtrSpinlock_);
 		return ns_;
 	}
-	void atomicStoreMainNs(NamespaceImpl::Ptr&& ns) {
+	NamespaceImpl::Ptr atomicExchangeMainNs(NamespaceImpl::Ptr ns) {
 		lock_guard lck(nsPtrSpinlock_);
-		ns_ = std::move(ns);
+		ns_.swap(ns);
+		return ns;
 	}
 
 	NamespaceImpl::Ptr ns_;
@@ -306,6 +311,7 @@ private:
 	PerfStatCounterMT copyStatsCounter_;
 	std::atomic<LongTxLoggingParams> longTxLoggingParams_;
 	std::atomic<LongQueriesLoggingParams> longUpdDelLoggingParams_;
+	BackgroundNamespaceDeleter& bgDeleter_;
 };
 
 }  // namespace reindexer

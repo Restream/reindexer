@@ -127,7 +127,8 @@ Error DBManager::loadOrCreateDatabase(const std::string& dbName, bool allowDBErr
 														 .WithClientStats(clientsStats_)
 														 .WithUpdatesSize(config_.MaxUpdatesSize)
 														 .WithDBName(dbName)
-														 .WithBackgroundThreads(config_.BackgroundThreads));
+														 .WithBackgroundThreads(config_.BackgroundThreads)
+														 .WithEmbeddingRuntimeConfig(config_.Embedders));
 	StorageTypeOpt storageType = kStorageTypeOptLevelDB;
 	switch (storageType_) {
 		case datastorage::StorageType::LevelDB:
@@ -137,7 +138,8 @@ Error DBManager::loadOrCreateDatabase(const std::string& dbName, bool allowDBErr
 			storageType = kStorageTypeOptRocksDB;
 			break;
 	}
-	auto opts = ConnectOpts().AllowNamespaceErrors(allowDBErrors).WithStorageType(storageType);
+	// allowDBErrors is true when a client creates the database; the errors of embedder models follow only the config.
+	auto opts = ConnectOpts().AllowNamespaceErrors(allowDBErrors).AllowEmbedderErrors(config_.StartWithErrors).WithStorageType(storageType);
 	if (auth.checkClusterID_) {
 		opts = opts.WithExpectedClusterID(auth.expectedClusterID_);
 	}

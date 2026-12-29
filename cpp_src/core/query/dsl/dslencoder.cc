@@ -202,7 +202,7 @@ static void encodeSingleJoinQuery(ConstJoinedQueryImpl joinQuery, JsonBuilder& b
 static void putValues(JsonBuilder& builder, const VariantArray& values) {
 	if (values.empty()) {
 		return;
-	} else if (values.size() > 1 || values[0].Type().Is<KeyValueType::Tuple>()) {
+	} else if (values.size() > 1 || values[0].Type().Is<KeyValueType::Tuple>() || values[0].IsNullValue()) {
 		auto arrNode = builder.Array("value"sv);
 		for (const Variant& kv : values) {
 			arrNode.Put(TagName::Empty(), kv);

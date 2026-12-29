@@ -53,6 +53,7 @@ public:
 	}
 	void Reserve(size_t size) { ranks_.reserve(size); }
 	size_t Size() const noexcept { return ranks_.size(); }
+	size_t MemorySize() const noexcept { return sizeof(*this) + ranks_.heap_size() + positions_.capacity() * sizeof(size_t); }
 	bool Empty() const noexcept { return ranks_.empty(); }
 	std::span<const RankT> GetRanksSpan() const& noexcept { return ranks_; }
 	auto GetRanksSpan() const&& = delete;

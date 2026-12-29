@@ -805,11 +805,14 @@ Error RPCClient::GetSnapshot(std::string_view nsName, const SnapshotOpts& opts, 
 			snapshot = Snapshot(&conn_, int(args[0]), count, int64_t(args[2]), lsn_t(int64_t(args[3])),
 								count > 0 ? p_string(args[4]) : p_string(), config_.NetTimeout);
 			const unsigned nextArgNum = count > 0 ? 5 : 4;
-			if (args.size() >= nextArgNum + 1) {
-				const bool isPrimary = (args.size() <= nextArgNum + 2) || args[nextArgNum + 2].As<bool>();
+			if (args.size() >= nextArgNum + 2) {
+				const bool isPrimary = args.size() > nextArgNum + 2 ? args[nextArgNum + 2].As<bool>() : true;
+				const int sourceServerId = args.size() > nextArgNum + 3 ? int(args[nextArgNum + 3]) : -1;
+
 				snapshot.ClusterOperationStat(ClusterOperationStatus{
 					{.leaderId = int(args[nextArgNum]), .role = reindexer::ClusterOperationStatus::Role(int(args[nextArgNum + 1]))},
-					isPrimary});
+					isPrimary,
+					sourceServerId});
 			}
 		}
 	} catch (std::exception& err) {

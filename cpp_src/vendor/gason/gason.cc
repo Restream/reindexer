@@ -243,6 +243,23 @@ static int jsonParse(std::span<char> str, char** endptr, JsonValue* value, JsonA
 										return JSON_BAD_STRING;
 									}
 								}
+								// A high surrogate followed by an escaped low surrogate is one code point of 4 UTF-8 bytes.
+								if (c >= 0xD800 && c <= 0xDBFF && l >= 7 && s[1] == '\\' && s[2] == 'u') {
+									int low = 0;
+									int i = 3;
+									for (; i < 7 && isxdigit(s[i]); ++i) {
+										low = low * 16 + char2int(s[i]);
+									}
+									if (i == 7 && low >= 0xDC00 && low <= 0xDFFF) {
+										const int codePoint = 0x10000 + ((c - 0xD800) << 10) + (low - 0xDC00);
+										*it++ = 0xF0 | (codePoint >> 18);
+										*it++ = 0x80 | ((codePoint >> 12) & 0x3F);
+										*it++ = 0x80 | ((codePoint >> 6) & 0x3F);
+										*it = 0x80 | (codePoint & 0x3F);
+										s += 6, l -= 6;
+										break;
+									}
+								}
 								if (c < 0x80) {
 									*it = c;
 								} else if (c < 0x800) {

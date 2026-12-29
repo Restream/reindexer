@@ -4,6 +4,7 @@
 #include "cluster/sharding/shardingcontrolrequest.h"
 #include "core/reindexer_impl/reindexerimpl.h"
 #include "estl/gift_str.h"
+#include "terminationcontext.h"
 #include "vendor/gason/gason.h"
 
 namespace reindexer::cluster {
@@ -12,22 +13,29 @@ namespace reindexer::cluster {
 constexpr static auto kLocalCallsTimeout = std::chrono::seconds(300);
 
 Error LeaderSyncer::Sync(elist<LeaderSyncQueue::Entry>&& entries, SharedSyncState& sharedSyncState, ReindexerImpl& thisNode,
-						 ReplicationStatsCollector statsCollector) {
+						 ReplicationStatsCollector statsCollector) noexcept {
 	Error err;
-	const LeaderSyncThread::Config thCfg{cfg_.dsns,		cfg_.maxWALDepthOnForceSync, cfg_.clusterId,
-										 cfg_.serverId, cfg_.enableCompression,		 cfg_.netTimeout};
-	unique_lock lck(mtx_);
-
-	syncQueue_.Refill(std::move(entries));
-	statsCollector.OnEnqueueNamespacesSync(ReplicationStatCounter::kLeaderUID, syncQueue_.Size());
-
-	assert(threads_.empty());
+	const LeaderSyncThread::Config thCfg{
+		cfg_.dsns, cfg_.maxWALDepthOnForceSync, cfg_.clusterId, cfg_.serverId, cfg_.enableCompression, cfg_.netTimeout, cfg_.epoch};
 	std::once_flag onceUpdShardingCfg;
-	for (size_t i = 0; i < cfg_.threadsCount; ++i) {
-		threads_.emplace_back(thCfg, syncQueue_, sharedSyncState, thisNode, statsCollector, log_, onceUpdShardingCfg);
-	}
-	lck.unlock();
+	try {
+		lock_guard lck(mtx_);
+		if (cancelRequested_) {
+			return Error(errCanceled, "Leader sync was canceled");
+		}
 
+		syncQueue_.Refill(std::move(entries));
+		statsCollector.OnEnqueueNamespacesSync(ReplicationStatCounter::kLeaderUID, syncQueue_.Size());
+
+		assertrx(threads_.empty());
+		for (size_t i = 0; i < cfg_.threadsCount; ++i) {
+			threads_.emplace_back(thCfg, syncQueue_, sharedSyncState, thisNode, statsCollector, log_, onceUpdShardingCfg);
+		}
+	} catch (std::exception& e) {
+		err = std::move(e);
+	}
+
+	// Even a partial startup may leave workers using thCfg and onceUpdShardingCfg.
 	for (auto& th : threads_) {
 		th.Join();
 		if (err.ok()) {
@@ -35,19 +43,12 @@ Error LeaderSyncer::Sync(elist<LeaderSyncQueue::Entry>&& entries, SharedSyncStat
 		}
 	}
 
-	bool wasTerminated = false;
-	for (auto& th : threads_) {
-		if (th.IsTerminated()) {
-			wasTerminated = true;
-			break;
-		}
-	}
-	if (!wasTerminated) {
-		assert(syncQueue_.Size() == 0);
-	}
-
-	lck.lock();
+	lock_guard lck(mtx_);
 	threads_.clear();
+	if (cancelRequested_ || sharedSyncState.LeadershipEpoch() != cfg_.epoch) {
+		return Error(errCanceled, "Leader sync was canceled");
+	}
+	assertrx(!err.ok() || syncQueue_.Size() == 0);
 	return err;
 }
 
@@ -78,6 +79,7 @@ void LeaderSyncThread::actualizeShardingConfig() {
 		config = *configPtr;
 	}
 
+	const TerminationContext terminateCtx(terminate_);
 	bool updated = false;
 	client::ReindexerConfig clCfg;
 	clCfg.AppName = "leader_sync-sharding_cfg_syncer";
@@ -89,6 +91,9 @@ void LeaderSyncThread::actualizeShardingConfig() {
 		loop_.spawn([&]() noexcept {
 			try {
 				client::CoroReindexer client(clCfg);
+				if (isCanceled()) {
+					return;
+				}
 				auto err = client.Connect(dsn, loop_, client::ConnectOpts().WithExpectedClusterID(cfg_.clusterId));
 				if (!err.ok()) {
 					logWarn("{}: Actualization sharding config error: {}", dsn, err.what());
@@ -96,7 +101,9 @@ void LeaderSyncThread::actualizeShardingConfig() {
 				}
 
 				sharding::ShardingControlResponseData response;
-				err = client.WithLSN(lsn_t{0}).ShardingControlRequest({sharding::ControlCmdType::GetNodeConfig}, response);
+				err = client.WithLSN(lsn_t{0})
+						  .WithContext(&terminateCtx)
+						  .ShardingControlRequest({sharding::ControlCmdType::GetNodeConfig}, response);
 				if (!err.ok()) {
 					logWarn("{}: Actualization sharding config error: {}", dsn, err.what());
 					return;
@@ -123,7 +130,7 @@ void LeaderSyncThread::actualizeShardingConfig() {
 
 	loop_.run();
 
-	if (updated) {
+	if (updated && !isCanceled()) {
 		using CallbackT = ReindexerImpl::CallbackT;
 		gason::JsonParser parser;
 		this->thisNode_.proxyCallbacks_.at({"leader_config_process", CallbackT::Type::System})(
@@ -149,25 +156,32 @@ LeaderSyncThread::LeaderSyncThread(const Config& cfg, LeaderSyncQueue& syncQueue
 	  log_(l),
 	  actShardingCfg_(actShardingCfg) {
 	terminateAsync_.set(loop_);
-	terminateAsync_.set([this](net::ev::async&) noexcept { client_.Stop(); });
+	terminateAsync_.set([this](net::ev::async&) { loop_.spawn([this]() noexcept { client_.Stop(); }); });
+	terminateAsync_.start();
 	// NOLINTNEXTLINE(bugprone-exception-escape) TODO: Currently there are no good ways to recover, crash is intended
 	thread_ = std::thread([this]() noexcept { sync(); });
 }
 
+void LeaderSyncThread::checkCancellation() const {
+	if (isCanceled()) {
+		throw Error(errCanceled, "Leader sync was canceled");
+	}
+}
+
 void LeaderSyncThread::sync() {
 	std::call_once(actShardingCfg_, &LeaderSyncThread::actualizeShardingConfig, this);
+	if (isCanceled()) {
+		return;
+	}
 
 	loop_.spawn([this] {
 		LeaderSyncQueue::Entry entry;
 		uint32_t idx = 0;
 		int32_t preferredNodeId = -1;
 
-		while (syncQueue_.TryToGetEntry(preferredNodeId, entry, idx)) {
+		while (!isCanceled() && syncQueue_.TryToGetEntry(preferredNodeId, entry, idx)) {
 			const uint32_t nodeId = entry.nodes[idx];
-			if (preferredNodeId != int32_t(nodeId)) {
-				preferredNodeId = int32_t(nodeId);
-				client_.Stop();
-			}
+			preferredNodeId = int32_t(nodeId);
 			const auto& node = entry.data[idx];
 			const auto expectedChecksum = node.checksum;
 			const uint64_t expectedDataCount = node.count;
@@ -179,25 +193,29 @@ void LeaderSyncThread::sync() {
 					logError("{}: Dropping '{}'...", cfg_.serverId, tmpNsName);
 					if (auto err = thisNode_.DropNamespace(tmpNsName, RdxContext()); err.ok()) {
 						logError("{}: '{}' was dropped", cfg_.serverId, tmpNsName);
+						tmpNsName.clear();
 					} else {
 						logError("{}: '{}' drop error: {}", cfg_.serverId, tmpNsName, err.what());
 					}
 				}
 			};
 			try {
-				// 2) Recv most recent data
+				checkCancellation();
 				auto err = client_.Connect(cfg_.dsns[nodeId], loop_, client::ConnectOpts().WithExpectedClusterID(cfg_.clusterId));
 				if (!err.ok()) {
 					throw err;
 				}
 				for (int retry = 0; retry < 2; ++retry) {
+					checkCancellation();
 					const bool fullResync = retry > 0;
 					syncNamespaceImpl(fullResync, entry, tmpNsName);
+					checkCancellation();
 					ReplicationStateV2 state;
 					err = thisNode_.GetReplState(tmpNsName.empty() ? std::string_view(entry.nsName) : tmpNsName, state, RdxContext());
 					if (!err.ok()) {
 						throw err;
 					}
+					checkCancellation();
 					const auto localLsn = ExtendedLsn(state.nsVersion, state.lastLsn);
 					if (state.checksum == expectedChecksum && expectedDataCount == state.dataCount) {
 						if (!tmpNsName.empty()) {
@@ -223,10 +241,12 @@ void LeaderSyncThread::sync() {
 						cfg_.serverId, entry.nsName, expectedChecksum, expectedDataCount, state.checksum, state.dataCount);
 					tryDropTmpNamespace();
 				}
-				sharedSyncState_.MarkSynchronized(entry.nsName);
-				statsCollector_.OnNamespaceSynchronized(ReplicationStatCounter::kLeaderUID);
-			} catch (const Error& err) {
-				lastError_ = err;
+				if (!isCanceled() && sharedSyncState_.MarkSynchronized(entry.nsName, cfg_.epoch)) {
+					statsCollector_.OnNamespaceSynchronized(ReplicationStatCounter::kLeaderUID);
+				}
+			} catch (Error& err) {
+				// NOLINTNEXTLINE(bugprone-use-after-move) Each iteration catches a new exception.
+				lastError_ = std::move(err);
 				logError("{}: Unable to sync local namespace '{}': {}", cfg_.serverId, entry.nsName, lastError_.what());
 				tryDropTmpNamespace();
 			} catch (...) {
@@ -255,6 +275,7 @@ void LeaderSyncThread::syncNamespaceImpl(bool forced, const LeaderSyncQueue::Ent
 			if (!err.ok()) {
 				throw err;
 			}
+			checkCancellation();
 			const auto clStat = snapshot.ClusterOperationStat();
 			if (clStat.has_value()) {
 				if (clStat->role != ClusterOperationStatus::Role::ClusterReplica) {
@@ -275,6 +296,7 @@ void LeaderSyncThread::syncNamespaceImpl(bool forced, const LeaderSyncQueue::Ent
 			const RdxDeadlineContext deadlineCtx(kLocalCallsTimeout);
 			auto ns = thisNode_.getNamespaceNoThrow(syncEntry.nsName, ctx.WithCancelCtx(deadlineCtx));
 			if (!ns || snapshot.HasRawData()) {
+				checkCancellation();
 				timeCounter.SetType(SyncTimeCounter::Type::InitialForceSync);
 				// TODO: Allow tmp ns without storage via config
 				err = thisNode_.CreateTemporaryNamespace(syncEntry.nsName, tmpNsName, StorageOpts().Enabled(),
@@ -287,14 +309,13 @@ void LeaderSyncThread::syncNamespaceImpl(bool forced, const LeaderSyncQueue::Ent
 			}
 
 			for (auto& ch : snapshot) {
-				if (terminate_) {
-					return;
-				}
+				checkCancellation();
 				ns->ApplySnapshotChunk(ch.Chunk(), true, ctx.WithCancelCtx(deadlineCtx));
 			}
 			if (clStat.has_value()) {
+				checkCancellation();
 				// Namespace, replicated from the primary cluster, has to stay read-only on the new leader
-				ns->SetIsPrimary(IsPrimary(clStat->isPrimary), ctx.WithCancelCtx(deadlineCtx));
+				ns->SetIsPrimary(IsPrimary(clStat->isPrimary), ctx.WithCancelCtx(deadlineCtx), clStat->sourceServerId);
 			}
 		} catch (std::exception& err) {
 			caught = Error(std::move(err));

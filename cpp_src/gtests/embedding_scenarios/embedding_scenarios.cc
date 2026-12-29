@@ -19,7 +19,10 @@
 #include <windows.h>
 #endif
 #include "core/embedding/embedding_module.h"
+#include "core/embedding/model_registry.h"
 #include "core/embedding/rx_embed.h"
+#include "core/rdxcontext.h"
+#include "tools/fsops.h"
 #include "tools/logger.h"
 
 namespace {
@@ -75,11 +78,13 @@ std::string modelPath(const char* root, std::string_view name) { return std::str
 }
 #endif
 
-// Shared by every scenario that expects the module to be unusable: before the first operation nothing is known and nothing is logged, and
-// after it the reason is in the log once and in Status().
+// Shared by every scenario that expects the module to be unusable: at first nothing is known and nothing is logged. Probe() returns the
+// reason without logging it, and the first operation writes it to the log once.
 void expectUnavailable(std::string_view reason, const char* modelDir) {
 	check(Module::Status().ok(), "nothing is known to be wrong before the module is used");
 	check(statusLines() == 0, "and nothing is written to the log");
+	check(Module::Probe().whatStr().find(reason) != std::string::npos, "a probe opens the library and returns the reason");
+	check(statusLines() == 0, "but writes nothing to the log");
 
 	Module::ModelHandle handle;
 	const Error loaded = Module::LoadModel(modelDir, EmbeddingRuntimeConfig{}, handle);
@@ -103,23 +108,6 @@ int scenarioAbsent(const char* dir) {
 // A file that exists and is not a library fails like a missing one.
 int scenarioBrokenLibrary(const char* dir) {
 	expectUnavailable("could not be loaded", dir);
-	return 0;
-}
-
-// A configuration mistake and a missing library at once: the mistake wins, and the library is not even opened.
-int scenarioInvalidConfigWithoutLibrary(const char* modelDir) {
-	EmbeddingRuntimeConfig broken;
-	broken.intraOpNumThreads = 3000000000u;	 // above INT32_MAX
-
-	Module::ModelHandle handle;
-	const Error refused = Module::LoadModel(modelDir, broken, handle);
-	check(refused.code() == errParams, "the configuration error is reported, not the missing library");
-	check(refused.whatStr().find("intra_op_num_threads") != std::string::npos, "and names the offending field");
-	check(!handle.IsValid(), "no model is produced");
-
-	check(Module::Status().ok(), "nothing was opened, so there is nothing to report");
-	check(Module::VersionString().empty(), "and nothing is known about the library");
-	check(statusLines() == 0, "and the log is silent");
 	return 0;
 }
 
@@ -277,6 +265,10 @@ int scenarioInitFails(const char* modelDir) {
 }
 
 int scenarioFirstLoadWins(const char* modelDir) {
+	// Probe() opens the library and does not start the module, so the load below is still the first one.
+	check(Module::Probe().ok() && !Module::VersionString().empty(), "a probe opens the library");
+	check(statusLines() == 0, "and writes nothing to the log");
+
 	// The first load fixes the process-wide value. The fixture refuses to load unless init received exactly 3, so this proves what reached
 	// the ABI and not only what the warning says.
 	EmbeddingRuntimeConfig first;
@@ -307,24 +299,121 @@ int scenarioFirstLoadWins(const char* modelDir) {
 	return 0;
 }
 
-// A process-wide value out of range is refused by the call that passes it. Nothing is remembered, so the next call with a correct value
-// works.
-int scenarioInvalidThreadCount(const char* modelDir) {
-	EmbeddingRuntimeConfig broken;
-	broken.intraOpNumThreads = 3000000000u;	 // above INT32_MAX
+// Through the model registry: every database passes its own configuration to LoadModel, and the database that loads a model first fixes
+// the process-wide value. The fixture loads only when init received exactly 3.
+int scenarioRegistryFirstLoadWins(const char* modelDir) {
+	using reindexer::embedding::ModelRegistry;
+	using reindexer::embedding::PutSession;
+	namespace fs = reindexer::fs;
 
-	Module::ModelHandle rejected;
-	const Error refused = Module::LoadModel(modelDir, broken, rejected);
-	check(refused.code() == errParams, "the call is refused with errParams");
-	check(refused.whatStr().find("intra_op_num_threads") != std::string::npos, "and names the offending field");
-	check(!rejected.IsValid(), "and produces no model");
-	check(Module::Status().ok(), "nothing was started, so nothing is wrong with the module");
-	check(statusLines() == 0, "and nothing was logged");
+	const std::string root = fs::JoinPath(fs::GetTempDir(), "rx_registry_first_load_wins");
+	std::ignore = fs::RmDirAll(root);
+	std::string container;
+	check(fs::ReadFile(std::string(modelDir) + "/../../stub_containers/expects_three_threads.container", container) > 0,
+		  "the container fixture is readable");
+	const auto upload = [&container](ModelRegistry& registry) {
+		PutSession session = registry.BeginPut("model", container.size(), reindexer::RdxContext());
+		if (!session.Status().ok()) {
+			return session.Status();
+		}
+		if (auto err = session.Append({container.data(), container.size()}); !err.ok()) {
+			return err;
+		}
+		return session.Finish();
+	};
 
-	Module::ModelHandle handle;
-	check(Module::LoadModel(modelDir, EmbeddingRuntimeConfig{}, handle).ok(), "a correct value works from then on");
-	check(handle.IsValid(), "the handle owns a model");
-	check(statusLines() == 1, "and the module reports its state once");
+	EmbeddingRuntimeConfig first;
+	first.intraOpNumThreads = 3;
+	EmbeddingRuntimeConfig second;
+	second.intraOpNumThreads = 5;
+	const auto a = std::make_shared<ModelRegistry>(first);
+	const auto b = std::make_shared<ModelRegistry>(second);
+	check(a->EnableStorage(fs::JoinPath(root, "a"), reindexer::datastorage::StorageType::LevelDB).ok(), "the first database opens");
+	check(b->EnableStorage(fs::JoinPath(root, "b"), reindexer::datastorage::StorageType::LevelDB).ok(), "the second database opens");
+
+	const Error firstUpload = upload(*a);
+	check(firstUpload.ok(), "the first database starts the module with its own thread count");
+	if (!firstUpload.ok()) {
+		std::printf(" the registry said: %s\n", firstUpload.what());
+	}
+	check(upload(*b).ok(), "a database with another value loads its model with the value in force");
+
+	size_t warnings = 0;
+	for (const auto& line : g_log) {
+		if (line.find("already fixed") != std::string::npos) {
+			++warnings;
+		}
+	}
+	check(warnings == 1, "the differing value of the second database is reported once");
+	check(logContains("intra_op_num_threads=3"), "the warning names the value of the first database");
+	check(logContains("requested value 5"), "and the value of the second one");
+	a->Shutdown();
+	b->Shutdown();
+	std::ignore = fs::RmDirAll(root);
+	return 0;
+}
+
+// The database shared by the two scenarios below. CTest runs registry_prepare_models first, as a fixture of registry_library_unavailable.
+std::string registryFixtureDb() { return reindexer::fs::JoinPath(reindexer::fs::GetTempDir(), "rx_registry_library_unavailable", "db"); }
+
+// Uploads two models while the library is available, so that another process can open them without it.
+int scenarioRegistryPrepareModels(const char* modelDir) {
+	using reindexer::embedding::ModelRegistry;
+	using reindexer::embedding::PutSession;
+	namespace fs = reindexer::fs;
+
+	std::ignore = fs::RmDirAll(fs::GetDirPath(registryFixtureDb()));
+	std::string container;
+	check(fs::ReadFile(std::string(modelDir) + "/../../stub_containers/good.container", container) > 0,
+		  "the container fixture is readable");
+	const auto registry = std::make_shared<ModelRegistry>(EmbeddingRuntimeConfig{});
+	check(registry->EnableStorage(registryFixtureDb(), reindexer::datastorage::StorageType::LevelDB).ok(), "the database opens");
+	for (const char* name : {"first", "second"}) {
+		PutSession session = registry->BeginPut(name, container.size(), reindexer::RdxContext());
+		Error err = session.Status();
+		if (err.ok()) {
+			err = session.Append({container.data(), container.size()});
+		}
+		if (err.ok()) {
+			err = session.Finish();
+		}
+		check(err.ok(), "a model is uploaded");
+	}
+	registry->Shutdown();
+	return 0;
+}
+
+// When the library is unavailable at startup, every model goes to Error with the reason, and they can all be deleted. Only the first model
+// tries the library: the others get its reason without a load, and an upload gets it before its body.
+int scenarioRegistryLibraryUnavailable(const char*) {
+	using reindexer::embedding::ModelRegistry;
+	using reindexer::embedding::ModelState;
+	using reindexer::embedding::ModelStatus;
+	namespace fs = reindexer::fs;
+
+	const auto registry = std::make_shared<ModelRegistry>(EmbeddingRuntimeConfig{});
+	check(registry->EnableStorage(registryFixtureDb(), reindexer::datastorage::StorageType::LevelDB).ok(), "the database opens");
+	check(!Module::Status().ok(), "opening the database has tried the library");
+	const Error refused = registry->BeginPut("third", 1000, reindexer::RdxContext()).Status();
+	check(refused.code() == Module::Status().code() && refused.whatStr() == Module::Status().whatStr(),
+		  "an upload is refused before its body with the reason of the library");
+
+	std::vector<ModelStatus> models;
+	check(registry->List(models).ok(), "the models are listed");
+	check(models.size() == 2, "both models are listed");
+	for (const auto& model : models) {
+		check(model.state == ModelState::Error, "a model goes to the Error state");
+		check(model.error.find("could not be loaded") != std::string::npos, "with the reason of the library");
+	}
+	const std::string loadErrors = registry->LoadErrors().whatStr();
+	check(loadErrors.find("'first': ") != std::string::npos && loadErrors.find("'second': ") != std::string::npos,
+		  "the load errors name both models");
+	check(registry->Delete("first", reindexer::RdxContext()).ok(), "a model in the Error state can be deleted");
+	check(registry->Delete("second", reindexer::RdxContext()).ok(), "and so can the other one");
+	check(registry->List(models).ok() && models.empty(), "nothing is left");
+	check(registry->LoadErrors().ok(), "without models the missing library is not a load error");
+	registry->Shutdown();
+	std::ignore = fs::RmDirAll(fs::GetDirPath(registryFixtureDb()));
 	return 0;
 }
 
@@ -469,21 +558,6 @@ int scenarioStatusMapping(const char* modelDir) {
 	return 0;
 }
 
-// The per-model part of the configuration is refused by Reindexer before the ABI is reached, so that the message names the configuration
-// field rather than an ABI status.
-int scenarioModelConfigRejected(const char* modelDir) {
-	EmbeddingRuntimeConfig zeroConcurrency;
-	zeroConcurrency.maxConcurrency = 0;	 // the ABI allows it, the configuration of Reindexer does not
-	Module::ModelHandle handle;
-	const Error refused = Module::LoadModel(modelDir, zeroConcurrency, handle);
-	check(refused.code() == errParams, "max_concurrency 0 is refused by the configuration");
-	check(refused.whatStr().find("max_concurrency") != std::string::npos, "and the message names the field");
-	check(!handle.IsValid(), "the handle stays empty");
-
-	check(Module::LoadModel(modelDir, EmbeddingRuntimeConfig{}, handle).ok(), "a valid per-model configuration still loads");
-	return 0;
-}
-
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -502,8 +576,6 @@ int main(int argc, char** argv) {
 		result = scenarioAbsent(modelDir);
 	} else if (scenario == "broken_library") {
 		result = scenarioBrokenLibrary(modelDir);
-	} else if (scenario == "invalid_config_without_library") {
-		result = scenarioInvalidConfigWithoutLibrary(modelDir);
 	} else if (scenario == "empty_override") {
 		result = scenarioEmptyOverride(modelDir);
 	} else if (scenario == "platform_default") {
@@ -528,16 +600,18 @@ int main(int argc, char** argv) {
 		result = scenarioInitFails(modelDir);
 	} else if (scenario == "first_load_wins") {
 		result = scenarioFirstLoadWins(modelDir);
-	} else if (scenario == "invalid_thread_count") {
-		result = scenarioInvalidThreadCount(modelDir);
+	} else if (scenario == "registry_first_load_wins") {
+		result = scenarioRegistryFirstLoadWins(modelDir);
+	} else if (scenario == "registry_prepare_models") {
+		result = scenarioRegistryPrepareModels(modelDir);
+	} else if (scenario == "registry_library_unavailable") {
+		result = scenarioRegistryLibraryUnavailable(modelDir);
 	} else if (scenario == "abi_load_before_init") {
 		result = scenarioAbiLoadBeforeInit(modelDir);
 	} else if (scenario == "abi_init_default_options") {
 		result = scenarioAbiInitDefaultOptions(modelDir);
 	} else if (scenario == "status_mapping") {
 		result = scenarioStatusMapping(modelDir);
-	} else if (scenario == "model_config_rejected") {
-		result = scenarioModelConfigRejected(modelDir);
 	} else {
 		std::fprintf(stderr, "unknown scenario '%s'\n", scenario.c_str());
 		return 2;

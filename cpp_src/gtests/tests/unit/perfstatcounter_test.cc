@@ -3,10 +3,12 @@
 #include <chrono>
 #include <thread>
 
+#include "core/namespace/asyncstorage.h"
 #include "core/perfstatcounter.h"
 
 namespace reindexer_tests {
 
+using reindexer::FlushPerfCounter;
 using reindexer::PerfStatCounterCountAvgST;
 using reindexer::PerfStatCounterST;
 using namespace std::chrono_literals;
@@ -88,6 +90,43 @@ TEST(PerfStatCounterCountAvg, HitAfterIdleKeepsSampleForNextBucket) {
 
 	std::this_thread::sleep_for(kPublishGap);
 	EXPECT_FLOAT_EQ(counter.Get(), 20.0f);
+}
+
+TEST(FlushPerfCounter, TracksCompletedIntervalsAndIdleTime) {
+	FlushPerfCounter counter;
+	const auto start = FlushPerfCounter::Clock::now();
+	counter.Hit(300us, 4, start);
+	counter.Hit(100us, 7, start + 10ms);
+	const auto first = counter.Get(start + 1s);
+	EXPECT_EQ(first.totalCount, 2);
+	EXPECT_EQ(first.lastSecCount, 2);
+	EXPECT_EQ(first.totalAvgLatencyUs, 200);
+	EXPECT_EQ(first.lastSecAvgLatencyUs, 200);
+	EXPECT_EQ(first.minLatencyUs, 100);
+	EXPECT_EQ(first.maxLatencyUs, 300);
+	EXPECT_EQ(first.lastFlushLatencyUs, 100);
+	EXPECT_EQ(first.totalFlushedUpdatesCount, 11);
+	EXPECT_EQ(first.lastSecFlushedUpdatesCount, 11);
+	EXPECT_EQ(first.lastFlushedUpdatesCount, 7);
+
+	counter.Hit(500us, 3, start + 1100ms);
+	const auto second = counter.Get(start + 2s);
+	EXPECT_EQ(second.lastSecCount, 1);
+	EXPECT_EQ(second.lastSecAvgLatencyUs, 500);
+	EXPECT_EQ(second.lastSecFlushedUpdatesCount, 3);
+	const auto idle = counter.Get(start + 5s);
+	EXPECT_EQ(idle.lastSecCount, 0);
+	EXPECT_EQ(idle.lastSecAvgLatencyUs, 0);
+	EXPECT_EQ(idle.lastSecFlushedUpdatesCount, 0);
+	EXPECT_EQ(idle.totalCount, 3);
+	EXPECT_EQ(idle.totalAvgLatencyUs, 300);
+	EXPECT_EQ(idle.totalFlushedUpdatesCount, 14);
+	EXPECT_EQ(idle.lastFlushLatencyUs, 500);
+	counter.Reset();
+	const auto reset = counter.Get();
+	EXPECT_EQ(reset.totalCount, 0);
+	EXPECT_EQ(reset.minLatencyUs, 0);
+	EXPECT_EQ(reset.lastFlushedUpdatesCount, 0);
 }
 
 }  // namespace reindexer_tests

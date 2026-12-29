@@ -1,7 +1,5 @@
 #include "comparator_indexed.h"
-#include <concepts>
 #include <ranges>
-#include <tuple>
 #include "core/formatters/key_string_fmt.h"
 #include "core/formatters/uuid_fmt.h"
 #include "core/nsselecter/comparator/helpers.h"
@@ -591,14 +589,14 @@ ComparatorIndexedOffsetArrayDWithinDistinct::ComparatorIndexedOffsetArrayDWithin
 ComparatorIndexedJsonPathDWithin::ComparatorIndexedJsonPathDWithin(const FieldsSet& fields, const PayloadType& payloadType,
 																   const VariantArray& values)
 	: payloadType_{payloadType},
-	  tagsPath_{fields.getTagsPath(0)},
+	  tagsPath_{fields.Paths().front()},
 	  point_{GetValue<Point>(CondDWithin, values, 0)},
 	  distance_{GetValue<double>(CondDWithin, values, 1)} {}
 
 ComparatorIndexedJsonPathDWithinDistinct::ComparatorIndexedJsonPathDWithinDistinct(const FieldsSet& fields, const PayloadType& payloadType,
 																				   const VariantArray& values)
 	: payloadType_{payloadType},
-	  tagsPath_{fields.getTagsPath(0)},
+	  tagsPath_{fields.Paths().front()},
 	  point_{GetValue<Point>(CondDWithin, values, 0)},
 	  distance_{GetValue<double>(CondDWithin, values, 1)} {}
 
@@ -637,36 +635,37 @@ comparators::ComparatorIndexedVariant<T> ComparatorIndexed<T>::createImpl(CondTy
 																		  const PayloadType& payloadType, const FieldsSet& fields,
 																		  const CollateOpts&) {
 	using namespace comparators;
-	if (fields.getTagsPathsLength() != 0) {
+	if (!fields.Paths().empty()) {
+		const auto& tagsPath = fields.Paths().front();
 		switch (cond) {
 			case CondEmpty:
-				return ComparatorIndexedJsonPathEmpty{fields.getTagsPath(0), payloadType};
+				return ComparatorIndexedJsonPathEmpty{tagsPath, payloadType};
 			case CondAny:
 				if (distinct) {
-					return ComparatorIndexedJsonPathAnyDistinct<T>{fields.getTagsPath(0), payloadType};
+					return ComparatorIndexedJsonPathAnyDistinct<T>{tagsPath, payloadType};
 				} else {
-					return ComparatorIndexedJsonPathAny{fields.getTagsPath(0), payloadType};
+					return ComparatorIndexedJsonPathAny{tagsPath, payloadType};
 				}
 			case CondEq:
 			case CondSet:
 			case CondAllSet:
 				if (values.size() == 1) {
 					if (distinct) {
-						return ComparatorIndexedJsonPathDistinct<T>{fields.getTagsPath(0), payloadType, values, CondEq};
+						return ComparatorIndexedJsonPathDistinct<T>{tagsPath, payloadType, values, CondEq};
 					} else {
-						return ComparatorIndexedJsonPath<T>{fields.getTagsPath(0), payloadType, values, CondEq};
+						return ComparatorIndexedJsonPath<T>{tagsPath, payloadType, values, CondEq};
 					}
 				} else if (cond == CondAllSet) {
 					if (distinct) {
-						return ComparatorIndexedJsonPathDistinct<T>{fields.getTagsPath(0), payloadType, values, CondAllSet};
+						return ComparatorIndexedJsonPathDistinct<T>{tagsPath, payloadType, values, CondAllSet};
 					} else {
-						return ComparatorIndexedJsonPath<T>{fields.getTagsPath(0), payloadType, values, CondAllSet};
+						return ComparatorIndexedJsonPath<T>{tagsPath, payloadType, values, CondAllSet};
 					}
 				} else {
 					if (distinct) {
-						return ComparatorIndexedJsonPathDistinct<T>{fields.getTagsPath(0), payloadType, values, CondSet};
+						return ComparatorIndexedJsonPathDistinct<T>{tagsPath, payloadType, values, CondSet};
 					} else {
-						return ComparatorIndexedJsonPath<T>{fields.getTagsPath(0), payloadType, values, CondSet};
+						return ComparatorIndexedJsonPath<T>{tagsPath, payloadType, values, CondSet};
 					}
 				}
 			case CondLt:
@@ -675,9 +674,9 @@ comparators::ComparatorIndexedVariant<T> ComparatorIndexed<T>::createImpl(CondTy
 			case CondGe:
 			case CondRange:
 				if (distinct) {
-					return ComparatorIndexedJsonPathDistinct<T>{fields.getTagsPath(0), payloadType, values, cond};
+					return ComparatorIndexedJsonPathDistinct<T>{tagsPath, payloadType, values, cond};
 				} else {
-					return ComparatorIndexedJsonPath<T>{fields.getTagsPath(0), payloadType, values, cond};
+					return ComparatorIndexedJsonPath<T>{tagsPath, payloadType, values, cond};
 				}
 			case CondDWithin:
 			case CondLike:
@@ -685,7 +684,7 @@ comparators::ComparatorIndexedVariant<T> ComparatorIndexed<T>::createImpl(CondTy
 				throw Error{errQueryExec, "Condition {} with type {}", CondTypeToStr(cond), typeToStr<T>()};
 		}
 	} else {
-		const auto offset = payloadType->Field(fields[0]).Offset();
+		const auto offset = payloadType->Field(fields[0].GetIndex()).Offset();
 		if (isArray) {
 			switch (cond) {
 				case CondEmpty:
@@ -829,36 +828,37 @@ comparators::ComparatorIndexedVariant<key_string> ComparatorIndexed<key_string>:
 	CondType cond, const VariantArray& values, const void* rawData, reindexer::IsDistinct distinct, IsArray isArray,
 	const PayloadType& payloadType, const FieldsSet& fields, const CollateOpts& collate) {
 	using namespace comparators;
-	if (fields.getTagsPathsLength() != 0) {
+	if (!fields.Paths().empty()) {
+		const auto& tagsPath = fields.Paths().front();
 		switch (cond) {
 			case CondEmpty:
-				return ComparatorIndexedJsonPathEmpty{fields.getTagsPath(0), payloadType};
+				return ComparatorIndexedJsonPathEmpty{tagsPath, payloadType};
 			case CondAny:
 				if (distinct) {
-					return ComparatorIndexedJsonPathAnyStringDistinct{fields.getTagsPath(0), payloadType, collate};
+					return ComparatorIndexedJsonPathAnyStringDistinct{tagsPath, payloadType, collate};
 				} else {
-					return ComparatorIndexedJsonPathAny{fields.getTagsPath(0), payloadType};
+					return ComparatorIndexedJsonPathAny{tagsPath, payloadType};
 				}
 			case CondEq:
 			case CondSet:
 			case CondAllSet:
 				if (values.size() == 1) {
 					if (distinct) {
-						return ComparatorIndexedJsonPathStringDistinct{fields.getTagsPath(0), payloadType, values, collate, CondEq};
+						return ComparatorIndexedJsonPathStringDistinct{tagsPath, payloadType, values, collate, CondEq};
 					} else {
-						return ComparatorIndexedJsonPathString{fields.getTagsPath(0), payloadType, values, collate, CondEq};
+						return ComparatorIndexedJsonPathString{tagsPath, payloadType, values, collate, CondEq};
 					}
 				} else if (cond == CondAllSet) {
 					if (distinct) {
-						return ComparatorIndexedJsonPathStringDistinct{fields.getTagsPath(0), payloadType, values, collate, CondAllSet};
+						return ComparatorIndexedJsonPathStringDistinct{tagsPath, payloadType, values, collate, CondAllSet};
 					} else {
-						return ComparatorIndexedJsonPathString{fields.getTagsPath(0), payloadType, values, collate, CondAllSet};
+						return ComparatorIndexedJsonPathString{tagsPath, payloadType, values, collate, CondAllSet};
 					}
 				} else {
 					if (distinct) {
-						return ComparatorIndexedJsonPathStringDistinct{fields.getTagsPath(0), payloadType, values, collate, CondSet};
+						return ComparatorIndexedJsonPathStringDistinct{tagsPath, payloadType, values, collate, CondSet};
 					} else {
-						return ComparatorIndexedJsonPathString{fields.getTagsPath(0), payloadType, values, collate, CondSet};
+						return ComparatorIndexedJsonPathString{tagsPath, payloadType, values, collate, CondSet};
 					}
 				}
 			case CondLt:
@@ -868,16 +868,16 @@ comparators::ComparatorIndexedVariant<key_string> ComparatorIndexed<key_string>:
 			case CondRange:
 			case CondLike:
 				if (distinct) {
-					return ComparatorIndexedJsonPathStringDistinct{fields.getTagsPath(0), payloadType, values, collate, cond};
+					return ComparatorIndexedJsonPathStringDistinct{tagsPath, payloadType, values, collate, cond};
 				} else {
-					return ComparatorIndexedJsonPathString{fields.getTagsPath(0), payloadType, values, collate, cond};
+					return ComparatorIndexedJsonPathString{tagsPath, payloadType, values, collate, cond};
 				}
 			case CondDWithin:
 			case CondKnn:
 				throw Error{errQueryExec, "Condition {} with type {}", CondTypeToStr(cond), typeToStr<key_string>()};
 		}
 	} else {
-		const auto offset = payloadType->Field(fields[0]).Offset();
+		const auto offset = payloadType->Field(fields[0].GetIndex()).Offset();
 		if (isArray) {
 			switch (cond) {
 				case CondEmpty:
@@ -1042,7 +1042,7 @@ comparators::ComparatorIndexedVariant<Point> ComparatorIndexed<Point>::createImp
 																				  IsArray isArray, const PayloadType& payloadType,
 																				  const FieldsSet& fields, const CollateOpts&) {
 	using namespace comparators;
-	if (fields.getTagsPathsLength() != 0) {
+	if (!fields.Paths().empty()) {
 		switch (cond) {
 			case CondDWithin:
 				if (distinct) {
@@ -1067,7 +1067,7 @@ comparators::ComparatorIndexedVariant<Point> ComparatorIndexed<Point>::createImp
 				throw Error{errQueryExec, "Invalid condition {} with type {}", int(cond), typeToStr<Point>()};
 		}
 	} else if (isArray) {
-		const auto offset = payloadType->Field(fields[0]).Offset();
+		const auto offset = payloadType->Field(fields[0].GetIndex()).Offset();
 		switch (cond) {
 			case CondAny:
 				throw Error{errQueryExec, "Only DWithin condition is available for RTree index"};
@@ -1104,7 +1104,7 @@ comparators::ComparatorIndexedVariant<FloatVector> ComparatorIndexed<FloatVector
 	switch (cond) {
 		case CondAny: {
 			assertrx_dbg(!distinct);
-			const auto offset = payloadType->Field(fields[0]).Offset();
+			const auto offset = payloadType->Field(fields[0].GetIndex()).Offset();
 			if (isArray) {
 				return ComparatorIndexedOffsetArrayAny{offset};
 			} else {
