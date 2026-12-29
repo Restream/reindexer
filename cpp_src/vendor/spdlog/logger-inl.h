@@ -4,7 +4,7 @@
 #pragma once
 
 #ifndef SPDLOG_HEADER_ONLY
-    #include <spdlog/logger.h>
+#include <spdlog/logger.h>
 #endif
 
 #include <spdlog/details/backtracer.h>
@@ -12,8 +12,6 @@
 #include <spdlog/sinks/sink.h>
 
 #include <cstdio>
-
-#include <tools/clock.h>
 
 namespace spdlog {
 
@@ -59,7 +57,7 @@ SPDLOG_INLINE void logger::swap(spdlog::logger &other) SPDLOG_NOEXCEPT {
     std::swap(tracer_, other.tracer_);
 }
 
-SPDLOG_INLINE void swap(logger &a, logger &b) { a.swap(b); }
+SPDLOG_INLINE void swap(logger &a, logger &b) noexcept { a.swap(b); }
 
 SPDLOG_INLINE void logger::set_level(level::level_enum log_level) { level_.store(log_level); }
 
@@ -165,27 +163,26 @@ SPDLOG_INLINE void logger::dump_backtrace_() {
     }
 }
 
-SPDLOG_INLINE bool logger::should_flush_(const details::log_msg &msg) {
+SPDLOG_INLINE bool logger::should_flush_(const details::log_msg &msg) const {
     auto flush_level = flush_level_.load(std::memory_order_relaxed);
     return (msg.level >= flush_level) && (msg.level != level::off);
 }
 
-SPDLOG_INLINE void logger::err_handler_(const std::string &msg) {
+SPDLOG_INLINE void logger::err_handler_(const std::string &msg) const {
     if (custom_err_handler_) {
         custom_err_handler_(msg);
     } else {
-        using reindexer::system_clock_w; // Using alternative clocks to avoid vDSO issues on some systems
         static std::mutex mutex;
-        static system_clock_w::time_point last_report_time;
+        static log_clock::time_point last_report_time;
         static size_t err_counter = 0;
         std::lock_guard<std::mutex> lk{mutex};
-        auto now = system_clock_w::now();
+        auto now = log_clock::now();
         err_counter++;
         if (now - last_report_time < std::chrono::seconds(1)) {
             return;
         }
         last_report_time = now;
-        auto tm_time = details::os::localtime(system_clock_w::to_time_t(now));
+        auto tm_time = details::os::localtime(log_clock::to_time_t(now));
         char date_buf[64];
         std::strftime(date_buf, sizeof(date_buf), "%Y-%m-%d %H:%M:%S", &tm_time);
 #if defined(USING_R) && defined(R_R_H)  // if in R environment

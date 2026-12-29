@@ -2,26 +2,40 @@
 #include "client/snapshot.h"
 #include "cluster/logger.h"
 #include "cluster/sharding/shardingcontrolrequest.h"
-#include "core/defnsconfigs.h"
 #include "core/reindexer_impl/reindexerimpl.h"
+#include "estl/gift_str.h"
+#include "terminationcontext.h"
+#include "vendor/gason/gason.h"
 
-namespace reindexer {
-namespace cluster {
+namespace reindexer::cluster {
 
-Error LeaderSyncer::Sync(std::list<LeaderSyncQueue::Entry>&& entries, SharedSyncState<>& sharedSyncState, ReindexerImpl& thisNode,
-						 ReplicationStatsCollector statsCollector) {
+// Some large value to avoid endless replicator lock in case of some core issues
+constexpr static auto kLocalCallsTimeout = std::chrono::seconds(300);
+
+Error LeaderSyncer::Sync(elist<LeaderSyncQueue::Entry>&& entries, SharedSyncState& sharedSyncState, ReindexerImpl& thisNode,
+						 ReplicationStatsCollector statsCollector) noexcept {
 	Error err;
-	const LeaderSyncThread::Config thCfg{cfg_.dsns,		cfg_.maxWALDepthOnForceSync, cfg_.clusterId,
-										 cfg_.serverId, cfg_.enableCompression,		 cfg_.netTimeout};
-	std::unique_lock lck(mtx_);
-	syncQueue_.Refill(std::move(entries));
-	assert(threads_.empty());
+	const LeaderSyncThread::Config thCfg{
+		cfg_.dsns, cfg_.maxWALDepthOnForceSync, cfg_.clusterId, cfg_.serverId, cfg_.enableCompression, cfg_.netTimeout, cfg_.epoch};
 	std::once_flag onceUpdShardingCfg;
-	for (size_t i = 0; i < cfg_.threadsCount; ++i) {
-		threads_.emplace_back(thCfg, syncQueue_, sharedSyncState, thisNode, statsCollector, log_, onceUpdShardingCfg);
-	}
-	lck.unlock();
+	try {
+		lock_guard lck(mtx_);
+		if (cancelRequested_) {
+			return Error(errCanceled, "Leader sync was canceled");
+		}
 
+		syncQueue_.Refill(std::move(entries));
+		statsCollector.OnEnqueueNamespacesSync(ReplicationStatCounter::kLeaderUID, syncQueue_.Size());
+
+		assertrx(threads_.empty());
+		for (size_t i = 0; i < cfg_.threadsCount; ++i) {
+			threads_.emplace_back(thCfg, syncQueue_, sharedSyncState, thisNode, statsCollector, log_, onceUpdShardingCfg);
+		}
+	} catch (std::exception& e) {
+		err = std::move(e);
+	}
+
+	// Even a partial startup may leave workers using thCfg and onceUpdShardingCfg.
 	for (auto& th : threads_) {
 		th.Join();
 		if (err.ok()) {
@@ -29,19 +43,12 @@ Error LeaderSyncer::Sync(std::list<LeaderSyncQueue::Entry>&& entries, SharedSync
 		}
 	}
 
-	bool wasTerminated = false;
-	for (auto& th : threads_) {
-		if (th.IsTerminated()) {
-			wasTerminated = true;
-			break;
-		}
-	}
-	if (!wasTerminated) {
-		assert(syncQueue_.Size() == 0);
-	}
-
-	lck.lock();
+	lock_guard lck(mtx_);
 	threads_.clear();
+	if (cancelRequested_ || sharedSyncState.LeadershipEpoch() != cfg_.epoch) {
+		return Error(errCanceled, "Leader sync was canceled");
+	}
+	assertrx(!err.ok() || syncQueue_.Size() == 0);
 	return err;
 }
 
@@ -72,51 +79,58 @@ void LeaderSyncThread::actualizeShardingConfig() {
 		config = *configPtr;
 	}
 
+	const TerminationContext terminateCtx(terminate_);
 	bool updated = false;
 	client::ReindexerConfig clCfg;
 	clCfg.AppName = "leader_sync-sharding_cfg_syncer";
 	clCfg.EnableCompression = false;
 	clCfg.RequestDedicatedThread = true;
 	for (const auto& dsn : cfg_.dsns) {
+		// TODO: Currently there are no good ways to recover, crash is intended
+		// NOLINTNEXTLINE(bugprone-exception-escape,rx-perf-lambda-to-std-function-allocation)
 		loop_.spawn([&]() noexcept {
 			try {
 				client::CoroReindexer client(clCfg);
+				if (isCanceled()) {
+					return;
+				}
 				auto err = client.Connect(dsn, loop_, client::ConnectOpts().WithExpectedClusterID(cfg_.clusterId));
 				if (!err.ok()) {
-					logWarn("%s: Actualization sharding config error: %s", dsn, err.what());
+					logWarn("{}: Actualization sharding config error: {}", dsn, err.what());
 					return;
 				}
 
 				sharding::ShardingControlResponseData response;
-				err = client.WithLSN(lsn_t{0}).ShardingControlRequest({sharding::ControlCmdType::GetNodeConfig}, response);
+				err = client.WithLSN(lsn_t{0})
+						  .WithContext(&terminateCtx)
+						  .ShardingControlRequest({sharding::ControlCmdType::GetNodeConfig}, response);
 				if (!err.ok()) {
-					logWarn("%s: Actualization sharding config error: %s", dsn, err.what());
+					logWarn("{}: Actualization sharding config error: {}", dsn, err.what());
 					return;
 				}
 
 				cluster::ShardingConfig nodeConfig = std::get<sharding::GetNodeConfigCommand>(response.data).config;
 
 				if (!isClusterEqualSomeShard(nodeConfig)) {
-					logWarn("%s: Different sets of nodes of the obtained config and the current cluster", dsn);
+					logWarn("{}: Different sets of nodes of the obtained config and the current cluster", dsn);
 					return;
 				}
 
-				if ((nodeConfig.sourceId & ~cluster::ShardingConfig::serverIdMask) >
-					(config.sourceId & ~cluster::ShardingConfig::serverIdMask)) {
+				if (ConfigSourceId::IsNewer(nodeConfig.sourceId, config.sourceId)) {
 					config = std::move(nodeConfig);
 					updated = true;
 				}
 			} catch (const Error& err) {
-				logWarn("%s: Actualization sharding config error: %s", dsn, err.what());
+				logWarn("{}: Actualization sharding config error: {}", dsn, err.what());
 			} catch (...) {
-				logWarn("%s: Unexpected exception during actualization sharding config", dsn);
+				logWarn("{}: Unexpected exception during actualization sharding config", dsn);
 			}
 		});
 	}
 
 	loop_.run();
 
-	if (updated) {
+	if (updated && !isCanceled()) {
 		using CallbackT = ReindexerImpl::CallbackT;
 		gason::JsonParser parser;
 		this->thisNode_.proxyCallbacks_.at({"leader_config_process", CallbackT::Type::System})(
@@ -124,82 +138,120 @@ void LeaderSyncThread::actualizeShardingConfig() {
 	}
 }
 
+LeaderSyncThread::LeaderSyncThread(const Config& cfg, LeaderSyncQueue& syncQueue, SharedSyncState& sharedSyncState, ReindexerImpl& thisNode,
+								   ReplicationStatsCollector statsCollector, const Logger& l, std::once_flag& actShardingCfg)
+	: cfg_(cfg),
+	  syncQueue_(syncQueue),
+	  sharedSyncState_(sharedSyncState),
+	  thisNode_(thisNode),
+	  statsCollector_(statsCollector),
+	  client_(client::ReindexerConfig{.FetchAmount = 10000,
+									  .ReconnectAttempts = 0,
+									  .NetTimeout = cfg_.netTimeout,
+									  .EnableCompression = cfg_.enableCompression,
+									  .RequestDedicatedThread = true,
+									  .AppName = "cluster_leader_syncer",
+									  .SyncRxCoroCount = 10,
+									  .ReplToken = {}}),
+	  log_(l),
+	  actShardingCfg_(actShardingCfg) {
+	terminateAsync_.set(loop_);
+	terminateAsync_.set([this](net::ev::async&) { loop_.spawn([this]() noexcept { client_.Stop(); }); });
+	terminateAsync_.start();
+	// NOLINTNEXTLINE(bugprone-exception-escape) TODO: Currently there are no good ways to recover, crash is intended
+	thread_ = std::thread([this]() noexcept { sync(); });
+}
+
+void LeaderSyncThread::checkCancellation() const {
+	if (isCanceled()) {
+		throw Error(errCanceled, "Leader sync was canceled");
+	}
+}
+
 void LeaderSyncThread::sync() {
 	std::call_once(actShardingCfg_, &LeaderSyncThread::actualizeShardingConfig, this);
+	if (isCanceled()) {
+		return;
+	}
 
 	loop_.spawn([this] {
 		LeaderSyncQueue::Entry entry;
 		uint32_t idx = 0;
 		int32_t preferredNodeId = -1;
-		while (syncQueue_.TryToGetEntry(preferredNodeId, entry, idx)) {
+
+		while (!isCanceled() && syncQueue_.TryToGetEntry(preferredNodeId, entry, idx)) {
 			const uint32_t nodeId = entry.nodes[idx];
-			if (preferredNodeId != int32_t(nodeId)) {
-				preferredNodeId = int32_t(nodeId);
-				client_.Stop();
-			}
+			preferredNodeId = int32_t(nodeId);
 			const auto& node = entry.data[idx];
-			const uint64_t expectedDataHash = node.hash;
-			const int64_t expectedDataCount = node.count;
-			logInfo("%d: Trying to sync ns '%s' from %d (TID: %d)", cfg_.serverId, entry.nsName, nodeId,
+			const auto expectedChecksum = node.checksum;
+			const uint64_t expectedDataCount = node.count;
+			logInfo("{}: Trying to sync ns '{}' from {} (TID: {})", cfg_.serverId, entry.nsName, nodeId,
 					static_cast<size_t>(std::hash<std::thread::id>()(std::this_thread::get_id())));
 			std::string tmpNsName;
 			auto tryDropTmpNamespace = [this, &tmpNsName] {
 				if (!tmpNsName.empty()) {
-					logError("%d: Dropping '%s'...", cfg_.serverId, tmpNsName);
+					logError("{}: Dropping '{}'...", cfg_.serverId, tmpNsName);
 					if (auto err = thisNode_.DropNamespace(tmpNsName, RdxContext()); err.ok()) {
-						logError("%d: '%s' was dropped", cfg_.serverId, tmpNsName);
+						logError("{}: '{}' was dropped", cfg_.serverId, tmpNsName);
+						tmpNsName.clear();
 					} else {
-						logError("%d: '%s' drop error: %s", cfg_.serverId, tmpNsName, err.what());
+						logError("{}: '{}' drop error: {}", cfg_.serverId, tmpNsName, err.what());
 					}
 				}
 			};
 			try {
-				// 2) Recv most recent data
+				checkCancellation();
 				auto err = client_.Connect(cfg_.dsns[nodeId], loop_, client::ConnectOpts().WithExpectedClusterID(cfg_.clusterId));
 				if (!err.ok()) {
 					throw err;
 				}
 				for (int retry = 0; retry < 2; ++retry) {
+					checkCancellation();
 					const bool fullResync = retry > 0;
 					syncNamespaceImpl(fullResync, entry, tmpNsName);
+					checkCancellation();
 					ReplicationStateV2 state;
 					err = thisNode_.GetReplState(tmpNsName.empty() ? std::string_view(entry.nsName) : tmpNsName, state, RdxContext());
 					if (!err.ok()) {
 						throw err;
 					}
+					checkCancellation();
 					const auto localLsn = ExtendedLsn(state.nsVersion, state.lastLsn);
-					if (state.dataHash == expectedDataHash && (expectedDataCount < 0 || expectedDataCount == state.dataCount)) {
+					if (state.checksum == expectedChecksum && expectedDataCount == state.dataCount) {
 						if (!tmpNsName.empty()) {
 							err = thisNode_.renameNamespace(tmpNsName, std::string(entry.nsName), true, true);
 							if (!err.ok()) {
 								throw err;
 							}
 						}
-						logInfo("%d: Local namespace '%s' was updated from node %d (ns version: %d, lsn: %d)", cfg_.serverId, entry.nsName,
+						logInfo("{}: Local namespace '{}' was updated from node {} (ns version: {}, lsn: {})", cfg_.serverId, entry.nsName,
 								nodeId, localLsn.NsVersion(), localLsn.LSN());
 						break;
 					}
 
 					if (fullResync) {
-						throw Error(errDataHashMismatch,
-									"%d: Datahash or datacount missmatch after full resync for local namespace '%s'. Expected: { datahash: "
-									"%d, datacount: %d }; actual: { datahash: %d, datacount: %d }",
-									cfg_.serverId, entry.nsName, expectedDataHash, expectedDataCount, state.dataHash, state.dataCount);
+						throw Error(errChecksumMismatch,
+									"{}: Checksum or datacount mismatch after full resync for local namespace '{}'. Expected: {{ checksum: "
+									"{}, datacount: {} }}; actual: {{ checksum: {}, datacount: {} }}",
+									cfg_.serverId, entry.nsName, expectedChecksum, expectedDataCount, state.checksum, state.dataCount);
 					}
 					logWarn(
-						"%d: Datahash missmatch after local namespace '%s' sync. Expected: { datahash: %d, datacount: %d }; actual: { "
-						"datahash: %d, datacount: %d }. Forcing full resync...",
-						cfg_.serverId, entry.nsName, expectedDataHash, expectedDataCount, state.dataHash, state.dataCount);
+						"{}: Checksum mismatch after local namespace '{}' sync. Expected: {{ checksum: {}, datacount: {} }}; actual: {{ "
+						"checksum: {}, datacount: {} }}. Forcing full resync...",
+						cfg_.serverId, entry.nsName, expectedChecksum, expectedDataCount, state.checksum, state.dataCount);
 					tryDropTmpNamespace();
 				}
-				sharedSyncState_.MarkSynchronized(entry.nsName);
-			} catch (const Error& err) {
-				lastError_ = err;
-				logError("%d: Unable to sync local namespace '%s': %s", cfg_.serverId, entry.nsName, lastError_.what());
+				if (!isCanceled() && sharedSyncState_.MarkSynchronized(entry.nsName, cfg_.epoch)) {
+					statsCollector_.OnNamespaceSynchronized(ReplicationStatCounter::kLeaderUID);
+				}
+			} catch (Error& err) {
+				// NOLINTNEXTLINE(bugprone-use-after-move) Each iteration catches a new exception.
+				lastError_ = std::move(err);
+				logError("{}: Unable to sync local namespace '{}': {}", cfg_.serverId, entry.nsName, lastError_.what());
 				tryDropTmpNamespace();
 			} catch (...) {
 				lastError_ = Error(errLogic, "Unexpected exception");
-				logError("%d: Unable to sync local namespace '%s': %s", cfg_.serverId, entry.nsName, lastError_.what());
+				logError("{}: Unable to sync local namespace '{}': {}", cfg_.serverId, entry.nsName, lastError_.what());
 				tryDropTmpNamespace();
 			}
 			syncQueue_.SyncDone(nodeId);
@@ -210,48 +262,68 @@ void LeaderSyncThread::sync() {
 }
 
 void LeaderSyncThread::syncNamespaceImpl(bool forced, const LeaderSyncQueue::Entry& syncEntry, std::string& tmpNsName) {
-	logInfo("%d: '%s'. Trying to synchronize namespace %s", cfg_.serverId, syncEntry.nsName, forced ? "forced" : "by wal");
+	logInfo("{}: '{}'. Trying to synchronize namespace {}", cfg_.serverId, syncEntry.nsName, forced ? "forced" : "by wal");
 	SyncTimeCounter timeCounter(SyncTimeCounter::Type::InitialWalSync, statsCollector_);
-	client::Snapshot snapshot;
-	auto err = client_.GetSnapshot(syncEntry.nsName, SnapshotOpts(forced ? ExtendedLsn() : syncEntry.localLsn, cfg_.maxWALDepthOnForceSync),
-								   snapshot);
-	if (!err.ok()) {
-		throw err;
-	}
-	if (const auto clStat = snapshot.ClusterizationStat(); clStat.has_value()) {
-		if (clStat->role != ClusterizationStatus::Role::ClusterReplica) {
-			throw Error(errReplParams, "Unable to sync leader's namespace %s via snapshot - target namespace has unexpected role: '%s'",
-						syncEntry.nsName, clStat->RoleStr());
-		}
-		if (clStat->leaderId != cfg_.serverId) {
-			throw Error(errReplParams,
-						"Unable to sync leader's namespace %s via snapshot - target namespace has unexpected leader: %d (%d was expected)",
-						syncEntry.nsName, clStat->leaderId, cfg_.serverId);
-		}
-	}
+	// ~Snapshot closes the remote snapshot with a coroutine RPC. resume/suspend is illegal while an exception is in flight, so the
+	// snapshot must be destroyed after the error is caught and before it is rethrown.
+	Error caught;
+	{
+		client::Snapshot snapshot;
+		try {
+			auto err = client_.GetSnapshot(
+				syncEntry.nsName, SnapshotOpts(forced ? ExtendedLsn() : syncEntry.localLsn, cfg_.maxWALDepthOnForceSync), snapshot);
+			if (!err.ok()) {
+				throw err;
+			}
+			checkCancellation();
+			const auto clStat = snapshot.ClusterOperationStat();
+			if (clStat.has_value()) {
+				if (clStat->role != ClusterOperationStatus::Role::ClusterReplica) {
+					throw Error(errReplParams,
+								"Unable to sync leader's namespace {} via snapshot - target namespace has unexpected role: '{}'",
+								syncEntry.nsName, clStat->RoleStr());
+				}
+				if (clStat->leaderId != cfg_.serverId) {
+					throw Error(errReplParams,
+								"Unable to sync leader's namespace {} via snapshot - target namespace has unexpected leader: {} ({} was "
+								"expected)",
+								syncEntry.nsName, clStat->leaderId, cfg_.serverId);
+				}
+			}
 
-	RdxContext ctx;
-	ctx.WithNoWaitSync();
-	auto ns = thisNode_.getNamespaceNoThrow(syncEntry.nsName, ctx);
-	if (!ns || snapshot.HasRawData()) {
-		timeCounter.SetType(SyncTimeCounter::Type::InitialForceSync);
-		// TODO: Allow tmp ns without storage via config
-		err = thisNode_.CreateTemporaryNamespace(syncEntry.nsName, tmpNsName, StorageOpts().Enabled(), syncEntry.latestLsn.NsVersion(),
-												 RdxContext());
-		if (!err.ok()) {
-			throw err;
-		}
-		ns = thisNode_.getNamespaceNoThrow(tmpNsName, ctx);
-		assert(ns);
-	}
+			RdxContext ctx;
+			ctx.WithNoWaitSync();
+			const RdxDeadlineContext deadlineCtx(kLocalCallsTimeout);
+			auto ns = thisNode_.getNamespaceNoThrow(syncEntry.nsName, ctx.WithCancelCtx(deadlineCtx));
+			if (!ns || snapshot.HasRawData()) {
+				checkCancellation();
+				timeCounter.SetType(SyncTimeCounter::Type::InitialForceSync);
+				// TODO: Allow tmp ns without storage via config
+				err = thisNode_.CreateTemporaryNamespace(syncEntry.nsName, tmpNsName, StorageOpts().Enabled(),
+														 syncEntry.latestLsn.NsVersion(), RdxContext());
+				if (!err.ok()) {
+					throw err;
+				}
+				ns = thisNode_.getNamespaceNoThrow(tmpNsName, ctx.WithCancelCtx(deadlineCtx));
+				assert(ns);
+			}
 
-	for (auto& ch : snapshot) {
-		if (terminate_) {
-			return;
+			for (auto& ch : snapshot) {
+				checkCancellation();
+				ns->ApplySnapshotChunk(ch.Chunk(), true, ctx.WithCancelCtx(deadlineCtx));
+			}
+			if (clStat.has_value()) {
+				checkCancellation();
+				// Namespace, replicated from the primary cluster, has to stay read-only on the new leader
+				ns->SetIsPrimary(IsPrimary(clStat->isPrimary), ctx.WithCancelCtx(deadlineCtx), clStat->sourceServerId);
+			}
+		} catch (std::exception& err) {
+			caught = Error(std::move(err));
 		}
-		ns->ApplySnapshotChunk(ch.Chunk(), true, ctx);
+	}
+	if (!caught.ok()) {
+		throw caught;
 	}
 }
 
-}  // namespace cluster
-}  // namespace reindexer
+}  // namespace reindexer::cluster

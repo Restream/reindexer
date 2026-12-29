@@ -1,15 +1,18 @@
 #include "tls.h"
+#include "tools/errors.h"
+
+#ifdef WITH_OPENSSL
 #include "net/ev/ev.h"
 #include "tools/crypt.h"
-#include "tools/errors.h"
 #include "tools/logger.h"
+#endif	// WITH_OPENSSL
 
 namespace reindexer::openssl {
 #ifdef WITH_OPENSSL
 
 #define SSL_ERROR_LOG(param)                                           \
 	Error err = Error(param, ERR_error_string(ERR_get_error(), NULL)); \
-	logPrintf(LogError, "%s", err.what());
+	logFmt(LogError, "{}", err.what());
 
 #define SSL_ERROR_LOG_THROW(param) SSL_ERROR_LOG(param) throw err;
 

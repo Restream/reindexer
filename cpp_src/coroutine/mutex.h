@@ -1,52 +1,58 @@
 #pragma once
 
-#include <deque>
-#include <set>
+#include <exception>
 #include "coroutine.h"
+#include "tools/assertrx.h"
+#include "waiters_queue.h"
 
-namespace reindexer {
-namespace coroutine {
+namespace reindexer::coroutine {
 
 /// @class Mutex for coroutines
-class mutex {
+class [[nodiscard]] mutex {
 public:
+	mutex() = default;
+	mutex(const mutex&) = delete;
+	mutex(mutex&&) = delete;
+	mutex& operator=(const mutex&) = delete;
+	mutex& operator=(mutex&&) = delete;
+
 	void lock() {
-		bool await = false;
 		const auto id = current();
-		assert(id);
-		assert(id != owner_);
+		waiters_queue::hook waiter(id);
+		assertrx(id);
+		assertrx(id != owner_);
 		while (owner_) {
-			await = true;
-			// waiters_.insert(id);
-			waiters_.emplace_back(id);
+			if (!waiter.linked()) {
+				waiters_.push_back(waiter);
+			}
 			suspend();
 		}
-		if (await) {
-			assert(owner_ != id);
-			// assert(waiters_.count(id) == 0);
+		// On wake the unlocking side has normally already removed us from the queue (waker-unlink); erase defensively in
+		// case we leave the wait for any other reason.
+		if (waiter.linked()) {
+			waiters_.erase(waiter);
 		}
 		owner_ = id;
 	}
 	void unlock() {
-		assert(owner_);
+		assertrx(owner_ && owner_ == current());
 		owner_ = 0;
-		// auto waiters = std::move(waiters_);
-		// waiters_.clear();
 		if (!waiters_.empty()) {
-			auto next = waiters_.front();
-			waiters_.pop_front();
-			resume(next);
+			waiters_queue::hook& waiter = waiters_.front_hook();
+			const auto next = waiter.id;
+			waiters_.erase(waiter);
+			if (std::uncaught_exceptions() > 0) {
+				defer_resume(next);
+			} else {
+				[[maybe_unused]] int res = resume(next);
+				assertrx_dbg(res == 0);
+			}
 		}
-		// for (auto id : waiters) {
-		//	resume(id);
-		//}
 	}
 
 private:
-	// std::set<routine_t> waiters_;
-	std::deque<routine_t> waiters_;
+	waiters_queue waiters_;
 	routine_t owner_ = 0;
 };
 
-}  // namespace coroutine
-}  // namespace reindexer
+}  // namespace reindexer::coroutine

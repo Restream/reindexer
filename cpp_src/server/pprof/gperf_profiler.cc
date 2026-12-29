@@ -1,13 +1,14 @@
 #include "gperf_profiler.h"
 
 #if REINDEX_WITH_GPERFTOOLS
+// NOLINTBEGIN(misc-include-cleaner)
 #include <gperftools/heap-profiler.h>
 #include <gperftools/malloc_extension.h>
 #include <gperftools/profiler.h>
+// NOLINTEND(misc-include-cleaner)
 #ifndef _WIN32
 #include <dlfcn.h>
 #include <stdlib.h>
-#include <mutex>
 #include "tools/alloc_ext/tc_malloc_extension.h"
 #endif	// _WIN32
 
